@@ -1,0 +1,180 @@
+package main
+
+/*
+#include <stdlib.h>
+*/
+import "C"
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+
+	"github.com/xtls/xray-core/core"
+	_ "github.com/xtls/xray-core/main/distro/all"
+)
+
+var (
+	mu      sync.Mutex
+	instance *core.Instance
+)
+
+// setTunFd передаёт Xray файловый дескриптор utun-интерфейса.
+// Нужно вызвать до startXray.
+//
+//export setTunFd
+func setTunFd(fd C.int) {
+	_ = os.Setenv("xray.tun.fd", fmt.Sprintf("%d", int(fd)))
+}
+
+// pingConfig проверяет сервер: поднимает временный инстанс Xray с конфигом
+// (inbounds заменяются на локальный socks), выполняет GET testURL через него
+// и возвращает задержку в миллисекундах. -1 при ошибке.
+//
+//export pingConfig
+func pingConfig(configJSON *C.char, testURL *C.char) C.longlong {
+	ms, err := pingOne(C.GoString(configJSON), C.GoString(testURL))
+	if err != nil {
+		return -1
+	}
+	return C.longlong(ms)
+}
+
+func pingOne(configJSON, testURL string) (int64, error) {
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+		return 0, err
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	cfg["inbounds"] = []any{map[string]any{
+		"tag":      "ping-socks",
+		"listen":   "127.0.0.1",
+		"port":     port,
+		"protocol": "socks",
+		"settings": map[string]any{"auth": "noauth", "udp": false},
+	}}
+	// балансировщики/observatory временного инстанса не нужны
+	delete(cfg, "observatory")
+	delete(cfg, "burstObservatory")
+
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return 0, err
+	}
+	config, err := core.LoadConfig("json", strings.NewReader(string(raw)))
+	if err != nil {
+		return 0, err
+	}
+	server, err := core.New(config)
+	if err != nil {
+		return 0, err
+	}
+	if err := server.Start(); err != nil {
+		_ = server.Close()
+		return 0, err
+	}
+	defer server.Close()
+
+	proxyURL, _ := url.Parse(fmt.Sprintf("socks5://127.0.0.1:%d", port))
+	client := &http.Client{
+		Timeout: 6 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			DisableKeepAlives: true,
+		},
+	}
+	start := time.Now()
+	resp, err := client.Get(testURL)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return 0, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return time.Since(start).Milliseconds(), nil
+}
+
+// startXray запускает Xray с переданным JSON-конфигом.
+// Возвращает nil при успехе или строку с ошибкой (освобождается через freeString).
+//
+//export startXray
+func startXray(configJSON *C.char) *C.char {
+	mu.Lock()
+	defer mu.Unlock()
+	if instance != nil {
+		return C.CString("xray is already running")
+	}
+	cfg := C.GoString(configJSON)
+	config, err := core.LoadConfig("json", strings.NewReader(cfg))
+	if err != nil {
+		return C.CString("load config: " + err.Error())
+	}
+	server, err := core.New(config)
+	if err != nil {
+		return C.CString("new instance: " + err.Error())
+	}
+	if err := server.Start(); err != nil {
+		_ = server.Close()
+		return C.CString("start: " + err.Error())
+	}
+	instance = server
+	return nil
+}
+
+// stopXray останавливает запущенный экземпляр.
+//
+//export stopXray
+func stopXray() {
+	mu.Lock()
+	defer mu.Unlock()
+	if instance != nil {
+		_ = instance.Close()
+		instance = nil
+	}
+}
+
+// xrayRunning возвращает 1, если экземпляр запущен.
+//
+//export xrayRunning
+func xrayRunning() C.int {
+	mu.Lock()
+	defer mu.Unlock()
+	if instance != nil {
+		return 1
+	}
+	return 0
+}
+
+// xrayVersion возвращает версию ядра (строка, освобождается через freeString).
+//
+//export xrayVersion
+func xrayVersion() *C.char {
+	v := core.Version()
+	return C.CString(v)
+}
+
+// freeString освобождает строку, возвращённую из Go.
+//
+//export freeString
+func freeString(s *C.char) {
+	C.free(unsafe.Pointer(s))
+}
+
+func main() {}

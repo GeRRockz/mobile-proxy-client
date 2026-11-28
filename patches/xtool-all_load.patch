@@ -1,0 +1,14 @@
+diff --git a/Sources/PackLib/Packer.swift b/Sources/PackLib/Packer.swift
+index 6506fe7..9d77f80 100644
+--- a/Sources/PackLib/Packer.swift
++++ b/Sources/PackLib/Packer.swift
+@@ -256,6 +256,9 @@ extension Plan.Product {
+             .unsafeFlags([
+                 // Set the entry point to Foundation`_NSExtensionMain
+                 "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain",
++                // Force-load static archives so NSExtension principal classes
++                // (looked up at runtime, not referenced) are not stripped
++                "-Xlinker", "-all_load",
+                 // Include frameworks that the host app may use
+                 "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../../Frameworks",
+                 // ...as well as our own

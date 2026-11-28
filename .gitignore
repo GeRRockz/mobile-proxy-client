@@ -1,0 +1,19 @@
+# Сборки и артефакты
+build/
+ne-test/.build/
+ne-test/xtool/
+ne-test/Frameworks/TunnelCore.xcframework/
+*.ipa
+
+# Go
+gopath/
+
+# Секреты и локальное
+test-config.json
+*.mobileprovision
+*.p12
+
+# Системное
+.DS_Store
+.kimi-code/
+AGENTS.md

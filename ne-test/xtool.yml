@@ -1,0 +1,7 @@
+version: 1
+bundleID: dev.netest.app
+product: NETest
+iconPath: Resources/AppIcon.png
+extensions:
+- product: PacketTunnel
+  infoPath: Support/PacketTunnel-Info.plist
