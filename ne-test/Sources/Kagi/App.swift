@@ -2037,14 +2037,19 @@ private struct QRScannerView: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> DataScannerViewController {
-        let scanner = DataScannerViewController(recognizedDataTypes: [
-            .barcode(symbologies: [.qr])
-        ])
+        let scanner = DataScannerViewController(
+            recognizedDataTypes: [.barcode(symbologies: [.qr])],
+            qualityLevel: .fast
+        )
         scanner.delegate = context.coordinator
         return scanner
     }
 
-    func updateUIViewController(_ uiViewController: DataScannerViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: DataScannerViewController, context: Context) {
+        if !uiViewController.isScanning {
+            try? uiViewController.startScanning()
+        }
+    }
 
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
         let onRecognize: (String) -> Void
