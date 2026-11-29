@@ -10,7 +10,13 @@ let package = Package(
         .library(name: "PacketTunnel", targets: ["PacketTunnel"]),
     ],
     targets: [
-        .target(name: "NETest"),
+        .target(
+            name: "NETest",
+            dependencies: ["TunnelCore"],
+            linkerSettings: [
+                .linkedLibrary("resolv"),
+            ]
+        ),
         .target(
             name: "PacketTunnel",
             dependencies: ["TunnelCore"],

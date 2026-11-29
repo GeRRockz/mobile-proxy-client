@@ -48,6 +48,29 @@ func pingConfig(configJSON *C.char, testURL *C.char) C.longlong {
 	return C.longlong(ms)
 }
 
+// pingConfig2 — то же, что pingConfig, но при ошибке дополнительно
+// возвращает текст ошибки через errOut (C.CString, освобождается через
+// freeString; nil при успехе).
+//
+//export pingConfig2
+func pingConfig2(configJSON *C.char, testURL *C.char, errOut **C.char) C.longlong {
+	ms, err := pingOne(C.GoString(configJSON), C.GoString(testURL))
+	if err != nil {
+		*errOut = C.CString(shortError(err.Error()))
+		return -1
+	}
+	*errOut = nil
+	return C.longlong(ms)
+}
+
+func shortError(s string) string {
+	r := []rune(s)
+	if len(r) > 300 {
+		return string(r[:300])
+	}
+	return s
+}
+
 func pingOne(configJSON, testURL string) (int64, error) {
 	var cfg map[string]any
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
@@ -68,15 +91,11 @@ func pingOne(configJSON, testURL string) (int64, error) {
 		"protocol": "socks",
 		"settings": map[string]any{"auth": "noauth", "udp": false},
 	}}
-	// балансировщики/observatory временного инстанса не нужны
-	delete(cfg, "observatory")
-	delete(cfg, "burstObservatory")
-
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return 0, err
 	}
-	config, err := core.LoadConfig("json", strings.NewReader(string(raw)))
+	config, err := core.LoadConfig("json", strings.NewReader(normalizeXHTTP(string(raw))))
 	if err != nil {
 		return 0, err
 	}
@@ -111,6 +130,57 @@ func pingOne(configJSON, testURL string) (int64, error) {
 	return time.Since(start).Milliseconds(), nil
 }
 
+// normalizeXHTTP переименовывает устаревшие ключи XHTTP extra
+// (sessionIDPlacement -> sessionPlacement, sessionIDKey -> sessionKey),
+// чтобы конфиги от панелей со старым именованием собирались в новом ядре.
+// При любой ошибке парсинга возвращает исходную строку без изменений.
+func normalizeXHTTP(configJSON string) string {
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+		return configJSON
+	}
+	changed := false
+	outbounds, _ := cfg["outbounds"].([]any)
+	for _, obAny := range outbounds {
+		ob, _ := obAny.(map[string]any)
+		if ob == nil {
+			continue
+		}
+		stream, _ := ob["streamSettings"].(map[string]any)
+		if stream == nil {
+			continue
+		}
+		xhttp, _ := stream["xhttpSettings"].(map[string]any)
+		if xhttp == nil {
+			continue
+		}
+		extra, _ := xhttp["extra"].(map[string]any)
+		if extra == nil {
+			continue
+		}
+		for old, new := range map[string]string{
+			"sessionIDPlacement": "sessionPlacement",
+			"sessionIDKey":       "sessionKey",
+		} {
+			if v, ok := extra[old]; ok {
+				if _, exists := extra[new]; !exists {
+					extra[new] = v
+				}
+				delete(extra, old)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return configJSON
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return configJSON
+	}
+	return string(b)
+}
+
 // startXray запускает Xray с переданным JSON-конфигом.
 // Возвращает nil при успехе или строку с ошибкой (освобождается через freeString).
 //
@@ -121,7 +191,7 @@ func startXray(configJSON *C.char) *C.char {
 	if instance != nil {
 		return C.CString("xray is already running")
 	}
-	cfg := C.GoString(configJSON)
+	cfg := normalizeXHTTP(C.GoString(configJSON))
 	config, err := core.LoadConfig("json", strings.NewReader(cfg))
 	if err != nil {
 		return C.CString("load config: " + err.Error())
