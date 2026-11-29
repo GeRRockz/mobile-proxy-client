@@ -1650,6 +1650,7 @@ struct ServersView: View {
         NavigationStack {
             List {
                 Section("Добавить подписку") {
+                    // Строка 1: поле ввода + очистка
                     HStack(spacing: 8) {
                         TextField("https://… или vless://…", text: $newSubURL)
                             .keyboardType(.URL)
@@ -1665,46 +1666,60 @@ struct ServersView: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 28, height: 28)
+                                    .frame(width: 32, height: 32)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
                             .accessibilityLabel("Очистить")
                         }
+                    }
+                    // Строка 2: действия
+                    HStack(spacing: 10) {
+                        if vm.addingSub {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                        } else {
+                            Button("Добавить") {
+                                addSubscriptionFromField()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .disabled(newSubURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
                         Button {
                             pasteFromClipboard()
                         } label: {
                             Image(systemName: "doc.on.clipboard")
-                                .frame(width: 28, height: 28)
+                                .frame(width: 40, height: 40)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Вставить из буфера")
                         Button {
                             showJSONImport = true
                         } label: {
-                            Image(systemName: "doc.text")
-                                .frame(width: 28, height: 28)
-                                .contentShape(Rectangle())
+                            ZStack(alignment: .bottom) {
+                                Image(systemName: "doc.text")
+                                    .offset(y: -3)
+                                Text("JSON")
+                                    .font(.system(size: 7, weight: .bold))
+                                    .offset(y: 4)
+                            }
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.bordered)
                         .accessibilityLabel("Импорт JSON-конфига")
                         Button {
                             showQRScan = true
                         } label: {
                             Image(systemName: "qrcode.viewfinder")
-                                .frame(width: 28, height: 28)
+                                .frame(width: 40, height: 40)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.bordered)
                         .accessibilityLabel("Сканировать QR")
-                        if vm.addingSub {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Button("Добавить") {
-                                addSubscriptionFromField()
-                            }
-                            .disabled(newSubURL.trimmingCharacters(in: .whitespaces).isEmpty)
-                        }
                     }
                     if let err = vm.errorText {
                         Text(err).foregroundStyle(.red).font(.footnote)
