@@ -98,7 +98,7 @@ struct Subscription: Identifiable, Codable {
         info = try c.decode(String.self, forKey: .info)
         announce = try c.decode(String.self, forKey: .announce)
         checkURL = try c.decodeIfPresent(String.self, forKey: .checkURL) ?? ""
-        lastUpdated = try c.decodeIfPresent(Date?.self, forKey: .lastUpdated)
+        lastUpdated = try c.decodeIfPresent(Date.self, forKey: .lastUpdated)
         updateIntervalHours = try c.decodeIfPresent(Int.self, forKey: .updateIntervalHours) ?? 0
         servers = try c.decode([SavedServer].self, forKey: .servers)
     }
