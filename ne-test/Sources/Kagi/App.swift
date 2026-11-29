@@ -626,7 +626,7 @@ struct FetchError: Error {
         // Коллизии: сохранённые outbound'ы с тегом "BALANCE*" переименовываем
         // в канонические direct/block, чтобы ни один не начинался с "BALANCE"
         var tagMap: [String: String] = [:]
-        var usedTags: Set<String> = rest.compactMap { $0["tag"] as? String }
+        var usedTags: Set<String> = Set(rest.compactMap { $0["tag"] as? String })
         for i in rest.indices {
             guard let tag = rest[i]["tag"] as? String, tag.hasPrefix("BALANCE") else { continue }
             let canonical = (rest[i]["protocol"] as? String) == "blackhole" ? "block" : "direct"
