@@ -709,8 +709,9 @@ struct FetchError: Error {
     nonisolated static func deviceModel() -> String {
         var sysinfo = utsname()
         uname(&sysinfo)
-        return withUnsafeBytes(of: sysinfo.machine) { raw in
-            String(cString: raw.bindMemory(to: CChar.self))
+        return withUnsafeBytes(of: sysinfo.machine) { raw -> String in
+            guard let ptr = raw.bindMemory(to: CChar.self).baseAddress else { return "unknown" }
+            return String(cString: ptr)
         }
     }
 
