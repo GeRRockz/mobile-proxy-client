@@ -129,6 +129,9 @@ struct FetchError: Error {
 }
 
 @MainActor final class VM: ObservableObject {
+    /// Псевдо-сервер «Авто»: автовыбор сервера балансиром Xray внутри туннеля
+    static let autoServerID = UUID(uuidString: "00000000-0000-0000-0000-0000000000A0")!
+
     @Published var vpnStatus: NEVPNStatus = .invalid
     @Published var subs: [Subscription] = [] {
         didSet { saveSubs() }
@@ -156,6 +159,22 @@ struct FetchError: Error {
     /// Режим проверки задержки: "core" (через ядро, точный) | "tcp" (TCPing, быстрый)
     @Published var pingMode: String {
         didSet { UserDefaults.standard.set(pingMode, forKey: "pingMode") }
+    }
+    /// Системное автоподнятие туннеля (NEOnDemandRuleConnect)
+    @Published var autoReconnect: Bool {
+        didSet {
+            UserDefaults.standard.set(autoReconnect, forKey: "autoReconnect")
+            guard let mgr = manager else { return }
+            mgr.isOnDemandEnabled = autoReconnect
+            mgr.onDemandRules = autoReconnect ? [NEOnDemandRuleConnect()] : nil
+            mgr.saveToPreferences { [weak self] error in
+                Task { @MainActor in
+                    if let error {
+                        self?.errorText = "save error: \(error.localizedDescription)"
+                    }
+                }
+            }
+        }
     }
 
     private var manager: NETunnelProviderManager?
@@ -185,6 +204,21 @@ struct FetchError: Error {
         servers.first { $0.id == selectedID }
     }
 
+    /// Псевдо-сервер «Авто»: nil, если нет ни одного сервера активной подписки
+    var autoServer: ServerItem? {
+        guard !activeServers.isEmpty else { return nil }
+        let subID = activeSubID ?? subs.first?.id ?? UUID()
+        return ServerItem(
+            id: Self.autoServerID,
+            subID: subID,
+            name: "🚀 Авто",
+            configJSON: "",
+            desc: "автовыбор: \(activeServers.count) серверов"
+        )
+    }
+
+    var isAutoSelected: Bool { selectedID == Self.autoServerID }
+
     var isConnected: Bool { vpnStatus == .connected }
     var isTransitioning: Bool {
         vpnStatus == .connecting || vpnStatus == .disconnecting || vpnStatus == .reasserting
@@ -195,6 +229,7 @@ struct FetchError: Error {
             ?? "https://www.gstatic.com/generate_204"
         let savedMode = UserDefaults.standard.string(forKey: "pingMode")
         pingMode = savedMode == "tcp" ? "tcp" : "core"
+        autoReconnect = UserDefaults.standard.bool(forKey: "autoReconnect")
         let legacyKeys = ["servers", "subURL", "subTitle", "subInfo"]
         var legacyMigrated = false
         if let data = UserDefaults.standard.data(forKey: "subscriptions") {
@@ -239,9 +274,11 @@ struct FetchError: Error {
         } else {
             activeSubID = subs.first?.id
         }
+        // «Авто» валиден, пока есть серверы; реальный сервер — пока он существует
+        let autoValid = !activeServers.isEmpty
         if let selString = UserDefaults.standard.string(forKey: "selectedServerID"),
            let selID = UUID(uuidString: selString),
-           servers.contains(where: { $0.id == selID })
+           (selID == Self.autoServerID && autoValid) || servers.contains(where: { $0.id == selID })
         {
             selectedID = selID
         } else if let savedSel = UserDefaults.standard.string(forKey: "selectedServer"),
@@ -397,11 +434,7 @@ struct FetchError: Error {
             sub.servers = newItems
             subs[index] = sub
             clearPings()
-            let newIDs = Set(newItems.map(\.id))
-            if let sel = selectedID, !newIDs.contains(sel), !servers.contains(where: { $0.id == sel }) {
-                // Текущий выбор пропал при обновлении — берём первый сервер этой подписки
-                setSelected(newItems.first?.id)
-            }
+            validateSelection()
         }
     }
 
@@ -419,7 +452,17 @@ struct FetchError: Error {
         if activeSubID == id {
             // Удалили активную подписку — активной становится первая оставшаяся
             setActiveSub(subs.first?.id)
-        } else if let sel = selectedID, !servers.contains(where: { $0.id == sel }) {
+        }
+        validateSelection()
+    }
+
+    /// Выбор «Авто» валиден, пока есть серверы; реальный сервер — пока он существует.
+    /// Иначе — первый сервер.
+    private func validateSelection() {
+        guard let sel = selectedID else { return }
+        let valid = (sel == Self.autoServerID && !activeServers.isEmpty)
+            || servers.contains(where: { $0.id == sel })
+        if !valid {
             setSelected(servers.first?.id)
         }
     }
@@ -532,6 +575,158 @@ struct FetchError: Error {
         return items
     }
 
+    /// Из каждого конфига берёт первый outbound с protocol != "freedom"/"blackhole"
+    /// и перезаписывает tag на "BALANCE-<порядковый номер>".
+    /// Отдельная функция: сюда же в будущем добавится outbound моста.
+    private static func collectBalancerOutbounds(from configs: [[String: Any]]) -> [[String: Any]] {
+        var result: [[String: Any]] = []
+        for config in configs {
+            guard let outbounds = config["outbounds"] as? [[String: Any]] else { continue }
+            guard let outbound = outbounds.first(where: {
+                let proto = $0["protocol"] as? String ?? ""
+                return proto != "freedom" && proto != "blackhole"
+            }) else { continue }
+            var copy = outbound
+            copy["tag"] = "BALANCE-\(result.count + 1)"
+            result.append(copy)
+        }
+        return result
+    }
+
+    /// Авто-конфиг: база — JSON первого сервера, outbounds — BALANCE-* всех серверов
+    /// + direct/block из базы, routing с балансиром "balance" (leastPing).
+    /// Любая ошибка парсинга/сборки -> nil.
+    func buildAutoConfig() -> String? {
+        guard let first = activeServers.first else { return nil }
+        guard let baseData = first.configJSON.data(using: .utf8),
+              var base = (try? JSONSerialization.jsonObject(with: baseData)) as? [String: Any]
+        else { return nil }
+
+        let configs: [[String: Any]] = activeServers.compactMap { item in
+            guard let data = item.configJSON.data(using: .utf8) else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+        let balanceOutbounds = Self.collectBalancerOutbounds(from: configs)
+        guard !balanceOutbounds.isEmpty else { return nil }
+
+        // Теги proxy-outbound'ов, которые будут удалены (их заменят BALANCE-*)
+        var removedTags: Set<String> = []
+        var rest: [[String: Any]] = []
+        if let outbounds = base["outbounds"] as? [[String: Any]] {
+            for outbound in outbounds {
+                let proto = outbound["protocol"] as? String ?? ""
+                if proto == "freedom" || proto == "blackhole" {
+                    rest.append(outbound)
+                } else if let tag = outbound["tag"] as? String {
+                    removedTags.insert(tag)
+                }
+            }
+        }
+
+        // Коллизии: сохранённые outbound'ы с тегом "BALANCE*" переименовываем
+        // в канонические direct/block, чтобы ни один не начинался с "BALANCE"
+        var tagMap: [String: String] = [:]
+        var usedTags: Set<String> = rest.compactMap { $0["tag"] as? String }
+        for i in rest.indices {
+            guard let tag = rest[i]["tag"] as? String, tag.hasPrefix("BALANCE") else { continue }
+            let canonical = (rest[i]["protocol"] as? String) == "blackhole" ? "block" : "direct"
+            var newName = canonical
+            var n = 2
+            while usedTags.contains(newName) {
+                newName = "\(canonical)-\(n)"
+                n += 1
+            }
+            tagMap[tag] = newName
+            rest[i]["tag"] = newName
+            usedTags.insert(newName)
+        }
+        base["outbounds"] = balanceOutbounds + rest
+
+        var routing = base["routing"] as? [String: Any] ?? [:]
+        var oldBalancerTags: Set<String> = []
+        if let balancers = routing["balancers"] as? [[String: Any]] {
+            for balancer in balancers {
+                if let tag = balancer["tag"] as? String {
+                    oldBalancerTags.insert(tag)
+                }
+            }
+        }
+        var rules = (routing["rules"] as? [[String: Any]]) ?? []
+        // Ссылки на удалённые outbound'ы и старые балансиры — на "balance";
+        // переименованные direct/block — на новые теги
+        for i in rules.indices {
+            var rule = rules[i]
+            var changed = false
+            if let tag = rule["outboundTag"] as? String {
+                if removedTags.contains(tag) {
+                    rule["outboundTag"] = nil
+                    rule["balancerTag"] = "balance"
+                    changed = true
+                } else if let renamed = tagMap[tag] {
+                    rule["outboundTag"] = renamed
+                    changed = true
+                }
+            }
+            if let tag = rule["balancerTag"] as? String, oldBalancerTags.contains(tag) {
+                rule["balancerTag"] = "balance"
+                changed = true
+            }
+            if changed { rules[i] = rule }
+        }
+        // Терминальное catch-all: type field, network tcp,udp и без других матчеров
+        let matcherKeys: Set<String> = [
+            "domain", "ip", "port", "sourcePort", "protocol",
+            "inboundTag", "user", "attrs", "source",
+        ]
+        let isCatchAll: ([String: Any]) -> Bool = { rule in
+            guard rule["type"] as? String == "field" else { return false }
+            let network = rule["network"] as? String ?? ""
+            guard network.contains("tcp"), network.contains("udp") else { return false }
+            let others = Set(rule.keys).subtracting(["type", "network", "outboundTag", "balancerTag"])
+            return others.isDisjoint(with: matcherKeys)
+        }
+        if let i = rules.lastIndex(where: isCatchAll) {
+            var rule = rules[i]
+            rule["outboundTag"] = nil
+            rule["balancerTag"] = "balance"
+            rules[i] = rule
+        } else {
+            rules.append(["type": "field", "network": "tcp,udp", "balancerTag": "balance"])
+        }
+        routing["rules"] = rules
+        routing["balancers"] = [[
+            "tag": "balance",
+            "selector": ["BALANCE"],
+            "strategy": ["type": "leastPing"],
+            "fallbackTag": "BALANCE-1",
+        ]]
+        base["routing"] = routing
+
+        // Старый observatory перехватил бы leastPing — оставляем только burstObservatory
+        base["observatory"] = nil
+
+        var destination = "https://www.gstatic.com/generate_204"
+        if let url = URL(string: pingTestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+           url.scheme?.hasPrefix("http") == true
+        {
+            destination = url.absoluteString
+        }
+        base["burstObservatory"] = [
+            "pingConfig": [
+                "timeout": "5s",
+                "interval": "1m",
+                "sampling": 2,
+                "destination": destination,
+            ],
+            "subjectSelector": ["BALANCE"],
+        ]
+
+        guard let data = try? JSONSerialization.data(withJSONObject: base),
+              let json = String(data: data, encoding: .utf8)
+        else { return nil }
+        return json
+    }
+
     /// Сброс результатов пинга: id серверов после обновления подписки могут смениться
     private func clearPings() {
         pingGeneration += 1
@@ -564,9 +759,14 @@ struct FetchError: Error {
             UserDefaults.standard.removeObject(forKey: "activeSubID")
         }
         guard let id, let sub = subs.first(where: { $0.id == id }) else { return }
-        if selectedID == nil || !sub.servers.contains(where: { $0.id == selectedID }) {
+        if selectedID == nil
+            || (selectedID != Self.autoServerID
+                && !sub.servers.contains(where: { $0.id == selectedID }))
+        {
             setSelected(sub.servers.first?.id)
         }
+        // Пустая активная подписка: выбор «Авто» сбрасывается (autoServer == nil)
+        validateSelection()
     }
 
     /// Свёрнуть/развернуть секцию подписки (ServersView)
@@ -583,18 +783,19 @@ struct FetchError: Error {
     func pingAll() {
         guard !pinging, !servers.isEmpty else { return }
         let useTcp = pingMode == "tcp"
-        // URL проверки нужен только для core-пути (hysteria всегда проверяется через ядро)
+        // Core-путь (hysteria / не распарсился адрес) всегда нужен URL.
+        // В tcp-режиме некорректный пользовательский URL не блокирует проверку —
+        // молча берём дефолтный, в core-режиме показываем ошибку.
         let testURL: String
-        if !useTcp {
-            guard let url = URL(string: pingTestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  url.scheme?.hasPrefix("http") == true
-            else {
-                errorText = "Некорректный URL проверки (Настройки)"
-                return
-            }
+        if let url = URL(string: pingTestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+           url.scheme?.hasPrefix("http") == true
+        {
             testURL = url.absoluteString
+        } else if useTcp {
+            testURL = "https://www.gstatic.com/generate_204"
         } else {
-            testURL = ""
+            errorText = "Некорректный URL проверки (Настройки)"
+            return
         }
         pingGeneration += 1
         let gen = pingGeneration
@@ -645,17 +846,18 @@ struct FetchError: Error {
     func pingServer(_ server: ServerItem) {
         guard !pingingIDs.contains(server.id) else { return }
         let useTcp = pingMode == "tcp"
+        // Core-путь (hysteria / не распарсился адрес) всегда нужен URL:
+        // в tcp-режиме некорректный пользовательский URL заменяем дефолтным.
         let testURL: String
-        if !useTcp {
-            guard let url = URL(string: pingTestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  url.scheme?.hasPrefix("http") == true
-            else {
-                errorText = "Некорректный URL проверки (Настройки)"
-                return
-            }
+        if let url = URL(string: pingTestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+           url.scheme?.hasPrefix("http") == true
+        {
             testURL = url.absoluteString
+        } else if useTcp {
+            testURL = "https://www.gstatic.com/generate_204"
         } else {
-            testURL = ""
+            errorText = "Некорректный URL проверки (Настройки)"
+            return
         }
         let gen = pingGeneration
         pingingIDs.insert(server.id)
@@ -841,26 +1043,55 @@ struct FetchError: Error {
 
     func toggle() {
         if isConnected || isTransitioning {
-            manager?.connection.stopVPNTunnel()
-            refresh()
+            // Ручное выключение: сначала сохраняем снятие onDemand,
+            // иначе система сразу поднимет туннель обратно
+            if let mgr = manager {
+                mgr.isOnDemandEnabled = false
+                mgr.onDemandRules = nil
+                mgr.saveToPreferences { [weak self] error in
+                    Task { @MainActor in
+                        if let error {
+                            self?.errorText = "save error: \(error.localizedDescription)"
+                        }
+                        // Туннель останавливаем в любом случае
+                        mgr.connection.stopVPNTunnel()
+                        self?.refresh()
+                    }
+                }
+            }
         } else {
             start()
         }
     }
 
     func start() {
-        guard let server = selectedServer else {
-            errorText = "Выберите сервер"
-            return
+        let config: String
+        let name: String
+        if isAutoSelected {
+            guard let auto = buildAutoConfig() else {
+                errorText = "Не удалось собрать авто-конфиг"
+                return
+            }
+            config = auto
+            name = "Авто"
+        } else {
+            guard let server = selectedServer else {
+                errorText = "Выберите сервер"
+                return
+            }
+            config = server.configJSON
+            name = server.name
         }
         let mgr = manager ?? NETunnelProviderManager()
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = "ru.gerrockz.kagi.PacketTunnel"
-        proto.serverAddress = server.name
-        proto.providerConfiguration = ["config": server.configJSON]
+        proto.serverAddress = name
+        proto.providerConfiguration = ["config": config]
         mgr.protocolConfiguration = proto
         mgr.localizedDescription = "Kagi"
         mgr.isEnabled = true
+        mgr.isOnDemandEnabled = autoReconnect
+        mgr.onDemandRules = autoReconnect ? [NEOnDemandRuleConnect()] : nil
 
         let box = UnsafeBox(value: mgr)
         mgr.saveToPreferences { [weak self] error in
@@ -972,13 +1203,30 @@ struct HomeView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(vm.selectedServer == nil && !vm.isConnected)
+                .disabled((vm.selectedServer == nil && !vm.isAutoSelected) && !vm.isConnected)
 
                 Text(statusText(vm.vpnStatus))
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(ringColor)
 
-                if let server = vm.selectedServer, !vm.activeServers.isEmpty {
+                if vm.isAutoSelected, let auto = vm.autoServer {
+                    Button {
+                        showServerPicker = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "server.rack")
+                            Text(auto.name)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(.quaternary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else if let server = vm.selectedServer, !vm.activeServers.isEmpty {
                     Button {
                         showServerPicker = true
                     } label: {
@@ -1038,6 +1286,32 @@ struct ServerPickerView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let auto = vm.autoServer {
+                    Section {
+                        Button {
+                            vm.select(auto)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(auto.name)
+                                        .foregroundStyle(.primary)
+                                    if let desc = auto.desc, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                if vm.isAutoSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(Theme.accent)
+                                }
+                            }
+                        }
+                    }
+                }
                 Section {
                     ForEach(vm.activeServers) { server in
                         Button {
@@ -1450,6 +1724,12 @@ struct SettingsView: View {
                             .font(.system(.footnote, design: .monospaced))
                     }
                     Text("Через этот URL измеряется задержка до серверов")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    Toggle("Автопереподключение", isOn: $vm.autoReconnect)
+                    Text("Система будет автоматически поднимать VPN при обрыве")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
