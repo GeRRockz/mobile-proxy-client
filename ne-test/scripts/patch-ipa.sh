@@ -20,6 +20,7 @@ for app_plist in glob.glob(os.path.join(tmp, "Payload", "*.app", "Info.plist")) 
         info = plistlib.load(f)
     info["CFBundleVersion"] = build
     if app_plist.endswith(".app/Info.plist"):
+        info["NSCameraUsageDescription"] = "Камера нужна для сканирования QR-кодов подписок"
         icon_base = "AppIcon"
         info["CFBundleIcons"] = {
             "CFBundlePrimaryIcon": {

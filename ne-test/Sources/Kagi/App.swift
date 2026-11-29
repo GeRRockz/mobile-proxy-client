@@ -3,6 +3,7 @@
 import SwiftUI
 import TunnelCore
 import UniformTypeIdentifiers
+import VisionKit
 
 @main struct KagiApp: App {
     var body: some Scene {
@@ -1643,6 +1644,7 @@ struct ServersView: View {
     @EnvironmentObject private var vm: VM
     @State private var newSubURL = ""
     @State private var showJSONImport = false
+    @State private var showQRScan = false
 
     var body: some View {
         NavigationStack {
@@ -1655,6 +1657,7 @@ struct ServersView: View {
                             .disableAutocorrection(true)
                             .font(.system(.footnote, design: .monospaced))
                             .submitLabel(.done)
+                            .layoutPriority(1)
                             .onSubmit { addSubscriptionFromField() }
                         if !newSubURL.isEmpty {
                             Button {
@@ -1662,20 +1665,38 @@ struct ServersView: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.borderless)
                             .accessibilityLabel("Очистить")
                         }
                         Button {
                             pasteFromClipboard()
                         } label: {
                             Image(systemName: "doc.on.clipboard")
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.borderless)
                         Button {
                             showJSONImport = true
                         } label: {
                             Image(systemName: "doc.text")
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.borderless)
                         .accessibilityLabel("Импорт JSON-конфига")
+                        Button {
+                            showQRScan = true
+                        } label: {
+                            Image(systemName: "qrcode.viewfinder")
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Сканировать QR")
                         if vm.addingSub {
                             ProgressView().controlSize(.mini)
                         } else {
@@ -1879,6 +1900,12 @@ struct ServersView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showQRScan) {
+                QRScannerSheet { text in
+                    newSubURL = text
+                    showQRScan = false
+                }
+            }
         }
     }
 
@@ -1997,6 +2024,104 @@ private struct JSONImportSheet: View {
                     text = string
                 }
             }
+        }
+    }
+}
+
+/// Обёртка VisionKit DataScannerViewController (iOS 16+) — живой сканер QR через камеру
+private struct QRScannerView: UIViewControllerRepresentable {
+    let onRecognize: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onRecognize: onRecognize)
+    }
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let scanner = DataScannerViewController(recognizedDataTypes: [
+            .barcode(symbologies: [.qr])
+        ])
+        scanner.delegate = context.coordinator
+        return scanner
+    }
+
+    func updateUIViewController(_ uiViewController: DataScannerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let onRecognize: (String) -> Void
+
+        init(onRecognize: @escaping (String) -> Void) {
+            self.onRecognize = onRecognize
+        }
+
+        func dataScanner(
+            _ dataScanner: DataScannerViewController,
+            didAdd addedItems: [RecognizedItem],
+            allItems: [RecognizedItem]
+        ) {
+            for item in addedItems {
+                if case .barcode(let barcode) = item, let payload = barcode.payloadStringValue {
+                    onRecognize(payload)
+                }
+            }
+        }
+    }
+}
+
+/// Sheet со сканером QR: ссылка http(s) или share-схема подставляется в поле ввода,
+/// прочее содержимое — подсказка внизу, сканирование продолжается
+private struct QRScannerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var message: String?
+    /// Вызывается с распознанной строкой; после вызова sheet закрывается
+    let onResult: (String) -> Void
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                if DataScannerViewController.isAvailable {
+                    QRScannerView { text in
+                        handle(text)
+                    }
+                    .ignoresSafeArea()
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.white.opacity(0.9), lineWidth: 2)
+                        .frame(width: 220, height: 220)
+                        .allowsHitTesting(false)
+                } else {
+                    Text("Сканирование недоступно: нет камеры или сканер отключён")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding()
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let message {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .padding(.bottom, 8)
+                }
+            }
+            .navigationTitle("QR-код")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func handle(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://"]
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
+            || shareSchemes.contains(where: { lower.hasPrefix($0) })
+        {
+            onResult(trimmed)
+        } else {
+            message = "QR не содержит ссылки подписки/сервера"
         }
     }
 }
