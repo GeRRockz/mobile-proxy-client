@@ -2,6 +2,7 @@
 @preconcurrency import NetworkExtension
 import SwiftUI
 import TunnelCore
+import UniformTypeIdentifiers
 
 @main struct KagiApp: App {
     var body: some Scene {
@@ -143,6 +144,9 @@ struct FetchError: Error {
 @MainActor final class VM: ObservableObject {
     /// Псевдо-сервер «Авто»: автовыбор сервера балансиром Xray внутри туннеля
     static let autoServerID = UUID(uuidString: "00000000-0000-0000-0000-0000000000A0")!
+
+    /// Специальная подписка «Вручную»: серверы, добавленные вручную (share-ссылки, JSON)
+    static let manualSubID = UUID(uuidString: "00000000-0000-0000-0000-0000000000B0")!
 
     @Published var vpnStatus: NEVPNStatus = .invalid
     @Published var subs: [Subscription] = [] {
@@ -396,15 +400,108 @@ struct FetchError: Error {
         return true
     }
 
+    // MARK: Ручное добавление (подписка «Вручную»)
+
+    /// Подписка «Вручную» — контейнер для серверов, добавленных вручную.
+    /// Создаётся при первом обращении; возвращает её индекс в subs.
+    func ensureManualSub() -> Int {
+        if let index = subs.firstIndex(where: { $0.id == Self.manualSubID }) {
+            return index
+        }
+        let sub = Subscription(
+            id: Self.manualSubID,
+            url: "",
+            title: "Вручную",
+            info: "",
+            announce: "",
+            checkURL: "",
+            lastUpdated: nil,
+            updateIntervalHours: 0,
+            servers: []
+        )
+        subs.append(sub)
+        return subs.count - 1
+    }
+
+    /// Одиночная share-ссылка (vless://, trojan://, ss://, vmess://, hysteria2://, hy2://)
+    /// -> сервер в подписке «Вручную». false + errorText — ссылка не распознана.
+    func addServerFromLink(_ link: String) -> Bool {
+        guard let server = Self.makeSavedServerFromShareLink(link) else {
+            errorText = "Не удалось распознать ссылку"
+            return false
+        }
+        let index = ensureManualSub()
+        subs[index].servers.append(server)
+        validateSelection()
+        return true
+    }
+
+    /// JSON-конфиг Xray: одиночный объект или массив объектов.
+    /// Все конфиги валидируются до добавления (без частичного состояния).
+    func addServerFromJSON(_ text: String) -> Bool {
+        guard let data = text.data(using: .utf8) else {
+            errorText = "Невалидный JSON"
+            return false
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let configs: [[String: Any]]
+        if trimmed.hasPrefix("["),
+           let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+           !array.isEmpty
+        {
+            configs = array
+        } else if trimmed.hasPrefix("{"),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        {
+            configs = [object]
+        } else {
+            errorText = "Невалидный JSON: ожидается объект или массив объектов"
+            return false
+        }
+        // Валидация: у каждого конфига должен быть реальный outbound (не freedom/blackhole)
+        for config in configs {
+            guard let outbounds = config["outbounds"] as? [[String: Any]],
+                  outbounds.contains(where: {
+                      let proto = $0["protocol"] as? String ?? ""
+                      return proto != "freedom" && proto != "blackhole"
+                  })
+            else {
+                errorText = "В конфиге нет outbounds с реальным outbound"
+                return false
+            }
+        }
+        let index = ensureManualSub()
+        for (i, config) in configs.enumerated() {
+            guard let server = Self.makeSavedServer(config, fallbackName: "JSON-конфиг \(i + 1)") else { continue }
+            subs[index].servers.append(server)
+        }
+        validateSelection()
+        return true
+    }
+
+    /// Удаление сервера из подписки «Вручную» + очистка пингов
+    func deleteManualServer(_ id: UUID) {
+        guard let subIndex = subs.firstIndex(where: { $0.id == Self.manualSubID }),
+              let serverIndex = subs[subIndex].servers.firstIndex(where: { $0.id == id })
+        else { return }
+        subs[subIndex].servers.remove(at: serverIndex)
+        pings[id] = nil
+        pingErrors[id] = nil
+        validateSelection()
+    }
+
     func refreshSubscription(_ id: UUID) {
-        guard refreshingSubID == nil, subs.contains(where: { $0.id == id }) else { return }
+        guard refreshingSubID == nil,
+              let sub = subs.first(where: { $0.id == id }),
+              !sub.url.isEmpty
+        else { return }
         refreshingSubID = id
         Task { await self.refreshSubscriptionAsync(id) }
     }
 
     func refreshAllSubscriptions() {
         guard refreshingSubID == nil, !subs.isEmpty else { return }
-        let ids = subs.map(\.id)
+        let ids = subs.filter { !$0.url.isEmpty }.map(\.id)
         Task {
             for id in ids {
                 guard self.refreshingSubID == nil else { break }
@@ -419,6 +516,7 @@ struct FetchError: Error {
     func refreshStaleSubscriptions() {
         guard refreshingSubID == nil, !subs.isEmpty else { return }
         let staleIDs = subs.filter { sub in
+            guard !sub.url.isEmpty else { return false }
             let interval = sub.updateIntervalHours > 0 ? sub.updateIntervalHours : 24
             if let last = sub.lastUpdated {
                 return Date().timeIntervalSince(last) > TimeInterval(interval * 3600)
@@ -438,6 +536,11 @@ struct FetchError: Error {
     private func refreshSubscriptionAsync(_ id: UUID) async {
         guard let index = subs.firstIndex(where: { $0.id == id }) else { return }
         let url = subs[index].url
+        // Подписки без URL («Вручную») не обновляются
+        guard !url.isEmpty else {
+            refreshingSubID = nil
+            return
+        }
         guard Self.normalizedSubURL(url) != nil else {
             errorText = "Некорректный URL подписки"
             refreshingSubID = nil
@@ -630,22 +733,54 @@ struct FetchError: Error {
         return []
     }
 
+    /// Xray-конфиг -> SavedServer: инъекция tun-inbound + сериализация.
+    /// Имя — remarks, иначе fallbackName; desc — meta.serverDescription.
+    /// nil — конфиг не сериализуется.
+    private static func makeSavedServer(_ config: [String: Any], fallbackName: String) -> SavedServer? {
+        let name = config["remarks"] as? String ?? fallbackName
+        let desc = (config["meta"] as? [String: Any])?["serverDescription"] as? String
+        var config = config
+        config["inbounds"] = [[
+            "tag": "tun",
+            "port": 0,
+            "protocol": "tun",
+            "settings": ["mtu": 1500, "name": "utun9"],
+        ]]
+        guard let serialized = try? JSONSerialization.data(withJSONObject: config),
+              let jsonString = String(data: serialized, encoding: .utf8)
+        else { return nil }
+        return SavedServer(name: name, json: jsonString, desc: desc)
+    }
+
+    /// Share-ссылка (vless://, trojan://, ss://, vmess://, hysteria2://, hy2://)
+    /// -> полный Xray-конфиг с proxy/direct/block + routing + tun-inbound.
+    /// nil — ссылка не распознана.
+    private static func makeSavedServerFromShareLink(_ link: String) -> SavedServer? {
+        guard let parsed = ShareLinkParser.parse(link) else { return nil }
+        let proxy = ShareLinkParser.proxyOutboundWithTag(parsed.proxyOutbound)
+        let config: [String: Any] = [
+            "remarks": parsed.name,
+            "outbounds": [
+                proxy,
+                ["tag": "direct", "protocol": "freedom", "settings": ["domainStrategy": "UseIPv4"]],
+                ["tag": "block", "protocol": "blackhole"],
+            ],
+            "routing": [
+                "rules": [
+                    ["type": "field", "network": "tcp,udp", "outboundTag": "proxy"],
+                ],
+            ],
+        ]
+        return makeSavedServer(config, fallbackName: parsed.name)
+    }
+
     /// XRAY_JSON: массив конфигов -> серверы со стабильными id
     private static func parseXrayConfigArray(_ array: [[String: Any]]) -> [SavedServer] {
         var items: [SavedServer] = []
-        for var config in array {
-            let name = config["remarks"] as? String ?? "Сервер \(items.count + 1)"
-            let desc = (config["meta"] as? [String: Any])?["serverDescription"] as? String
-            config["inbounds"] = [[
-                "tag": "tun",
-                "port": 0,
-                "protocol": "tun",
-                "settings": ["mtu": 1500, "name": "utun9"],
-            ]]
-            guard let serialized = try? JSONSerialization.data(withJSONObject: config),
-                  let jsonString = String(data: serialized, encoding: .utf8)
-            else { continue }
-            items.append(SavedServer(name: name, json: jsonString, desc: desc))
+        for config in array {
+            if let server = makeSavedServer(config, fallbackName: "Сервер \(items.count + 1)") {
+                items.append(server)
+            }
         }
         return items
     }
@@ -656,31 +791,9 @@ struct FetchError: Error {
         for line in body.split(whereSeparator: { $0.isNewline }) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard trimmed.contains("://") else { continue }
-            guard let parsed = ShareLinkParser.parse(trimmed) else { continue }
-            let proxy = ShareLinkParser.proxyOutboundWithTag(parsed.proxyOutbound)
-            let config: [String: Any] = [
-                "remarks": parsed.name,
-                "outbounds": [
-                    proxy,
-                    ["tag": "direct", "protocol": "freedom", "settings": ["domainStrategy": "UseIPv4"]],
-                    ["tag": "block", "protocol": "blackhole"],
-                ],
-                "routing": [
-                    "rules": [
-                        ["type": "field", "network": "tcp,udp", "outboundTag": "proxy"],
-                    ],
-                ],
-                "inbounds": [[
-                    "tag": "tun",
-                    "port": 0,
-                    "protocol": "tun",
-                    "settings": ["mtu": 1500, "name": "utun9"],
-                ]],
-            ]
-            guard let serialized = try? JSONSerialization.data(withJSONObject: config),
-                  let jsonString = String(data: serialized, encoding: .utf8)
-            else { continue }
-            items.append(SavedServer(name: parsed.name, json: jsonString, desc: nil))
+            if let server = makeSavedServerFromShareLink(trimmed) {
+                items.append(server)
+            }
         }
         return items
     }
@@ -1484,6 +1597,13 @@ struct ServerPickerView: View {
                             } label: {
                                 Label("Проверить пинг", systemImage: "antenna.radiowaves.left.and.right")
                             }
+                            if server.subID == VM.manualSubID {
+                                Button(role: .destructive) {
+                                    vm.deleteManualServer(server.id)
+                                } label: {
+                                    Label("Удалить", systemImage: "trash")
+                                }
+                            }
                         }
                     }
                 } header: {
@@ -1522,24 +1642,40 @@ struct ServerPickerView: View {
 struct ServersView: View {
     @EnvironmentObject private var vm: VM
     @State private var newSubURL = ""
+    @State private var showJSONImport = false
 
     var body: some View {
         NavigationStack {
             List {
                 Section("Добавить подписку") {
                     HStack(spacing: 8) {
-                        TextField("https://…", text: $newSubURL)
+                        TextField("https://… или vless://…", text: $newSubURL)
                             .keyboardType(.URL)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
                             .font(.system(.footnote, design: .monospaced))
                             .submitLabel(.done)
                             .onSubmit { addSubscriptionFromField() }
+                        if !newSubURL.isEmpty {
+                            Button {
+                                newSubURL = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .accessibilityLabel("Очистить")
+                        }
                         Button {
                             pasteFromClipboard()
                         } label: {
                             Image(systemName: "doc.on.clipboard")
                         }
+                        Button {
+                            showJSONImport = true
+                        } label: {
+                            Image(systemName: "doc.text")
+                        }
+                        .accessibilityLabel("Импорт JSON-конфига")
                         if vm.addingSub {
                             ProgressView().controlSize(.mini)
                         } else {
@@ -1641,6 +1777,13 @@ struct ServersView: View {
                                         } label: {
                                             Label("Проверить пинг", systemImage: "antenna.radiowaves.left.and.right")
                                         }
+                                        if item.subID == VM.manualSubID {
+                                            Button(role: .destructive) {
+                                                vm.deleteManualServer(item.id)
+                                            } label: {
+                                                Label("Удалить", systemImage: "trash")
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1671,16 +1814,18 @@ struct ServersView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Активная подписка")
-                                Button {
-                                    vm.refreshSubscription(sub.id)
-                                } label: {
-                                    if vm.refreshingSubID == sub.id {
-                                        ProgressView().controlSize(.mini)
-                                    } else {
-                                        Image(systemName: "arrow.clockwise")
+                                if !sub.url.isEmpty {
+                                    Button {
+                                        vm.refreshSubscription(sub.id)
+                                    } label: {
+                                        if vm.refreshingSubID == sub.id {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "arrow.clockwise")
+                                        }
                                     }
+                                    .disabled(vm.refreshingSubID != nil)
                                 }
-                                .disabled(vm.refreshingSubID != nil)
                                 Button {
                                     vm.deleteSubscription(sub.id)
                                 } label: {
@@ -1727,12 +1872,32 @@ struct ServersView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showJSONImport) {
+                JSONImportSheet { text in
+                    if vm.addServerFromJSON(text) {
+                        showJSONImport = false
+                    }
+                }
+            }
         }
     }
 
+    /// Диспетчеризация поля ввода: share-ссылка -> «Вручную», http(s) -> подписка
     private func addSubscriptionFromField() {
-        if vm.addSubscription(url: newSubURL) {
-            newSubURL = ""
+        let text = newSubURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let lower = text.lowercased()
+        let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://"]
+        if shareSchemes.contains(where: { lower.hasPrefix($0) }) {
+            if vm.addServerFromLink(text) {
+                newSubURL = ""
+            }
+        } else if text.hasPrefix("http://") || text.hasPrefix("https://") {
+            if vm.addSubscription(url: text) {
+                newSubURL = ""
+            }
+        } else {
+            vm.errorText = "Введите URL подписки или ссылку vless://…"
         }
     }
 
@@ -1762,6 +1927,77 @@ struct ServersView: View {
         default: word = "серверов"
         }
         return "\(count) \(word)"
+    }
+}
+
+/// Импорт JSON-конфига Xray: вставка из буфера, выбор файла или ручной ввод
+private struct JSONImportSheet: View {
+    @EnvironmentObject private var vm: VM
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var showFileImporter = false
+    /// Вызывается с текстом JSON; если вернул успех — sheet закрывается
+    let onAdd: (String) -> Void
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 8) {
+                TextEditor(text: $text)
+                    .font(.system(.caption, design: .monospaced))
+                    .autocorrectionDisabled(true)
+                    .frame(minHeight: 200)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.3))
+                    )
+                HStack(spacing: 8) {
+                    Button("Вставить из буфера") {
+                        if let pasteboard = UIPasteboard.general.string {
+                            text = pasteboard
+                        }
+                    }
+                    .disabled(UIPasteboard.general.string?.isEmpty ?? true)
+                    Button("Выбрать файл") {
+                        showFileImporter = true
+                    }
+                    Spacer()
+                }
+                if let err = vm.errorText {
+                    Text(err).foregroundStyle(.red).font(.footnote)
+                }
+            }
+            .padding()
+            .navigationTitle("JSON-конфиг")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Добавить") {
+                        onAdd(text)
+                    }
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [UTType.json],
+                allowsMultipleSelection: false
+            ) { result in
+                guard case .success(let urls) = result, let url = urls.first else { return }
+                // security-scoped доступ к файлу из Documents
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { url.stopAccessingSecurityScopedResource() }
+                }
+                if let data = try? Data(contentsOf: url),
+                   let string = String(data: data, encoding: .utf8)
+                {
+                    text = string
+                }
+            }
+        }
     }
 }
 
