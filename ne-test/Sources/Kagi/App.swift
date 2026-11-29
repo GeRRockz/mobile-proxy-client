@@ -4,6 +4,7 @@ import SwiftUI
 import TunnelCore
 import UniformTypeIdentifiers
 import VisionKit
+import CryptoKit
 
 @main struct KagiApp: App {
     var body: some Scene {
@@ -615,14 +616,19 @@ struct FetchError: Error {
         }
     }
 
-    /// Запрос подписки (UA "Happ/1.0" -> формат XRAY_JSON) + разбор заголовков
+    /// Запрос подписки (UA "Kagi/1.0" + X-HWID/X-Device-Model/X-Ver-OS/X-Device-Locale) + разбор заголовков
     private func fetchSubscriptionData(url: String) async -> Result<(SubscriptionHeaders, Data), FetchError> {
         guard let url = URL(string: url) else {
             return .failure(FetchError(message: "Некорректный URL подписки"))
         }
         var request = URLRequest(url: url)
         // UA, при котором сервер подписок отдаёт формат XRAY_JSON
-        request.setValue("Happ/1.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("Kagi/1.0", forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.hwid(), forHTTPHeaderField: "X-HWID")
+        request.setValue(Self.deviceModel(), forHTTPHeaderField: "X-Device-Model")
+        request.setValue("\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
+                         forHTTPHeaderField: "X-Ver-OS")
+        request.setValue(Locale.current.identifier, forHTTPHeaderField: "X-Device-Locale")
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await URLSession.shared.data(for: request)
@@ -684,6 +690,28 @@ struct FetchError: Error {
         s += path
         if let query = url.query { s += "?" + query }
         return s
+    }
+
+    /// Стабильный HWID: SHA256-hex от IDFV; при первом запуске генерируется и кэшируется в UserDefaults
+    nonisolated static func hwid() -> String {
+        let key = "hwid"
+        if let stored = UserDefaults.standard.string(forKey: key), !stored.isEmpty {
+            return stored
+        }
+        let source = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+        let digest = SHA256.hash(data: Data(source.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        UserDefaults.standard.set(hex, forKey: key)
+        return hex
+    }
+
+    /// Модель устройства (utsname machine, например "iPhone15,2")
+    nonisolated static func deviceModel() -> String {
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        return withUnsafeBytes(of: sysinfo.machine) { raw in
+            String(cString: raw.bindMemory(to: CChar.self))
+        }
     }
 
     static func userInfoLine(_ raw: String?) -> String {
