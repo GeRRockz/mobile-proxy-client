@@ -628,6 +628,7 @@ struct FetchError: Error {
         request.setValue(Self.deviceModel(), forHTTPHeaderField: "X-Device-Model")
         request.setValue("\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
                          forHTTPHeaderField: "X-Ver-OS")
+        request.setValue("iOS", forHTTPHeaderField: "X-Device-OS")
         request.setValue(Locale.current.identifier, forHTTPHeaderField: "X-Device-Locale")
         let (data, response): (Data, URLResponse)
         do {
