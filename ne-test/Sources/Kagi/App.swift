@@ -670,13 +670,20 @@ struct FetchError: Error {
         return raw
     }
 
-    /// Нормализация URL подписки (scheme://host, строчные) для сравнения дубликатов; nil = некорректный
+    /// Нормализация URL подписки (scheme/host строчные, порт, полный path без trailing slash, query)
+    /// для сравнения дубликатов; nil = некорректный
     static func normalizedSubURL(_ raw: String) -> String? {
         guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
               url.scheme == "http" || url.scheme == "https",
               let host = url.host, !host.isEmpty
         else { return nil }
-        return url.scheme!.lowercased() + "://" + host.lowercased()
+        var s = url.scheme!.lowercased() + "://" + host.lowercased()
+        if let port = url.port { s += ":\(port)" }
+        var path = url.path
+        if path.hasSuffix("/") { path = String(path.dropLast()) }
+        s += path
+        if let query = url.query { s += "?" + query }
+        return s
     }
 
     static func userInfoLine(_ raw: String?) -> String {
