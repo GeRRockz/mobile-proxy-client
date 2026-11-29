@@ -1,6 +1,6 @@
 version: 1
-bundleID: dev.netest.app
-product: NETest
+bundleID: ru.gerrockz.kagi
+product: Kagi
 iconPath: Resources/AppIcon.png
 extensions:
 - product: PacketTunnel

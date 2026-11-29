@@ -3,7 +3,7 @@ import os.log
 import TunnelCore
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-    private let log = OSLog(subsystem: "dev.netest.app", category: "tunnel")
+    private let log = OSLog(subsystem: "ru.gerrockz.kagi", category: "tunnel")
 
     override func startTunnel(
         options: [String: NSObject]?,
@@ -17,7 +17,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         else {
             os_log("no config in providerConfiguration", log: log, type: .error)
             completionHandler(NSError(
-                domain: "dev.netest.app", code: 1,
+                domain: "ru.gerrockz.kagi", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "Конфиг не задан"]
             ))
             return
@@ -41,7 +41,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let fd = self.findUtunFd() else {
                 os_log("utun fd not found", log: self.log, type: .error)
                 completionHandler(NSError(
-                    domain: "dev.netest.app", code: 2,
+                    domain: "ru.gerrockz.kagi", code: 2,
                     userInfo: [NSLocalizedDescriptionKey: "utun fd не найден"]
                 ))
                 return
@@ -59,7 +59,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if let errStr {
                 os_log("startXray failed: %{public}@", log: self.log, type: .error, errStr)
                 completionHandler(NSError(
-                    domain: "dev.netest.app", code: 3,
+                    domain: "ru.gerrockz.kagi", code: 3,
                     userInfo: [NSLocalizedDescriptionKey: errStr]
                 ))
                 return

@@ -3,15 +3,15 @@
 import PackageDescription
 
 let package = Package(
-    name: "NETest",
+    name: "Kagi",
     platforms: [.iOS(.v17)],
     products: [
-        .library(name: "NETest", targets: ["NETest"]),
+        .library(name: "Kagi", targets: ["Kagi"]),
         .library(name: "PacketTunnel", targets: ["PacketTunnel"]),
     ],
     targets: [
         .target(
-            name: "NETest",
+            name: "Kagi",
             dependencies: ["TunnelCore"],
             linkerSettings: [
                 .linkedLibrary("resolv"),

@@ -2,7 +2,7 @@
 import SwiftUI
 import TunnelCore
 
-@main struct NETestApp: App {
+@main struct KagiApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -91,6 +91,8 @@ struct FetchError: Error {
         didSet { saveSubs() }
     }
     @Published var selectedID: UUID?
+    /// Активная подписка (Home / ServerPickerView); nil — все серверы
+    @Published var activeSubID: UUID?
     @Published var addingSub = false
     @Published var refreshingSubID: UUID?
     @Published var errorText: String?
@@ -99,6 +101,8 @@ struct FetchError: Error {
     /// Тексты ошибок ping-check для серверов с ms == -1
     @Published var pingErrors: [UUID: String] = [:]
     @Published var pinging = false
+    /// Серверы, для которых сейчас идёт одиночный пинг (pingServer)
+    @Published var pingingIDs: Set<UUID> = []
     /// Свёрнутые секции подписок (ServersView); по умолчанию все развёрнуты
     @Published var collapsedSubs: Set<UUID> {
         didSet { saveCollapsedSubs() }
@@ -110,12 +114,23 @@ struct FetchError: Error {
     private var manager: NETunnelProviderManager?
     private var pingGeneration = 0
 
-    /// Плоский список серверов из всех подписок (для Home / ServerPickerView)
+    /// Плоский список серверов из всех подписок (ping, сортировка, валидация выбора)
     var servers: [ServerItem] {
         subs.flatMap { sub in
             sub.servers.map {
                 ServerItem(id: $0.id, subID: sub.id, name: $0.name, configJSON: $0.json, desc: $0.desc)
             }
+        }
+    }
+
+    /// Серверы активной подписки (Home / ServerPickerView);
+    /// если активной нет — все серверы (fallback для старых данных)
+    var activeServers: [ServerItem] {
+        guard let id = activeSubID, let sub = subs.first(where: { $0.id == id }) else {
+            return servers
+        }
+        return sub.servers.map {
+            ServerItem(id: $0.id, subID: sub.id, name: $0.name, configJSON: $0.json, desc: $0.desc)
         }
     }
 
@@ -166,6 +181,13 @@ struct FetchError: Error {
         )
         if legacyMigrated {
             saveSubs()
+        }
+        let activeID = UserDefaults.standard.string(forKey: "activeSubID")
+            .flatMap { UUID(uuidString: $0) }
+        if let id = activeID, subs.contains(where: { $0.id == id }) {
+            activeSubID = id
+        } else {
+            activeSubID = subs.first?.id
         }
         if let selString = UserDefaults.standard.string(forKey: "selectedServerID"),
            let selID = UUID(uuidString: selString),
@@ -256,8 +278,9 @@ struct FetchError: Error {
                 )
                 self.subs.append(sub)
                 self.clearPings()
-                if self.selectedID == nil {
-                    self.setSelected(self.servers.first?.id)
+                if self.activeSubID == nil {
+                    // Первая подписка — сразу активная
+                    self.setActiveSub(sub.id)
                 }
             }
         }
@@ -341,7 +364,10 @@ struct FetchError: Error {
             pingErrors[sid] = nil
         }
         if servers.isEmpty { pinging = false }
-        if let sel = selectedID, !servers.contains(where: { $0.id == sel }) {
+        if activeSubID == id {
+            // Удалили активную подписку — активной становится первая оставшаяся
+            setActiveSub(subs.first?.id)
+        } else if let sel = selectedID, !servers.contains(where: { $0.id == sel }) {
             setSelected(servers.first?.id)
         }
     }
@@ -475,6 +501,21 @@ struct FetchError: Error {
         }
     }
 
+    /// Сделать подписку активной (Home / ServerPickerView) и сохранить выбор;
+    /// если выбранный сервер не принадлежит ей — берём первый сервер этой подписки
+    func setActiveSub(_ id: UUID?) {
+        activeSubID = id
+        if let id {
+            UserDefaults.standard.set(id.uuidString, forKey: "activeSubID")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "activeSubID")
+        }
+        guard let id, let sub = subs.first(where: { $0.id == id }) else { return }
+        if selectedID == nil || !sub.servers.contains(where: { $0.id == selectedID }) {
+            setSelected(sub.servers.first?.id)
+        }
+    }
+
     /// Свёрнуть/развернуть секцию подписки (ServersView)
     func toggleCollapsed(_ id: UUID) {
         if collapsedSubs.contains(id) {
@@ -531,6 +572,35 @@ struct FetchError: Error {
                 guard let self, self.pingGeneration == gen else { return }
                 self.sortServersByPing()
                 self.pinging = false
+            }
+        }
+    }
+
+    /// Пинг одного сервера (swipe/context menu).
+    /// Не отменяет и не отменён общим pingAll — параллельно, записи по id не конфликтуют.
+    func pingServer(_ server: ServerItem) {
+        guard !pingingIDs.contains(server.id) else { return }
+        guard let url = URL(string: pingTestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme?.hasPrefix("http") == true
+        else {
+            errorText = "Некорректный URL проверки (Настройки)"
+            return
+        }
+        let gen = pingGeneration
+        pingingIDs.insert(server.id)
+        let testURL = url.absoluteString
+        Task.detached { [weak self] in
+            let (ms, err) = await Self.ping(configJSON: server.configJSON, testURL: testURL)
+            await MainActor.run {
+                guard let self else { return }
+                self.pingingIDs.remove(server.id)
+                guard self.pingGeneration == gen else { return }
+                self.pings[server.id] = ms
+                if ms == -1, let err {
+                    self.pingErrors[server.id] = err
+                } else {
+                    self.pingErrors[server.id] = nil
+                }
             }
         }
     }
@@ -602,11 +672,11 @@ struct FetchError: Error {
         }
         let mgr = manager ?? NETunnelProviderManager()
         let proto = NETunnelProviderProtocol()
-        proto.providerBundleIdentifier = "dev.netest.app.PacketTunnel"
+        proto.providerBundleIdentifier = "ru.gerrockz.kagi.PacketTunnel"
         proto.serverAddress = server.name
         proto.providerConfiguration = ["config": server.configJSON]
         mgr.protocolConfiguration = proto
-        mgr.localizedDescription = "NETest"
+        mgr.localizedDescription = "Kagi"
         mgr.isEnabled = true
 
         let box = UnsafeBox(value: mgr)
@@ -725,7 +795,7 @@ struct HomeView: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(ringColor)
 
-                if let server = vm.selectedServer {
+                if let server = vm.selectedServer, !vm.activeServers.isEmpty {
                     Button {
                         showServerPicker = true
                     } label: {
@@ -759,7 +829,7 @@ struct HomeView: View {
                 Spacer()
                 Spacer()
             }
-            .navigationTitle("VPN")
+            .navigationTitle("Kagi")
             .sheet(isPresented: $showServerPicker) {
                 ServerPickerView()
                     .environmentObject(vm)
@@ -774,38 +844,73 @@ struct ServerPickerView: View {
     @EnvironmentObject private var vm: VM
     @Environment(\.dismiss) private var dismiss
 
+    private var activeSub: Subscription? {
+        vm.subs.first { $0.id == vm.activeSubID }
+    }
+
+    private func hostOf(_ url: String) -> String {
+        URL(string: url)?.host ?? url
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                ForEach(vm.servers) { server in
-                    Button {
-                        vm.select(server)
-                        dismiss()
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(server.name)
-                                    .foregroundStyle(.primary)
-                                if let desc = server.desc, !desc.isEmpty {
-                                    Text(desc)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                Section {
+                    ForEach(vm.activeServers) { server in
+                        Button {
+                            vm.select(server)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(server.name)
+                                        .foregroundStyle(.primary)
+                                    if let desc = server.desc, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    if let err = vm.pingErrors[server.id] {
+                                        Text(err)
+                                            .font(.caption2)
+                                            .foregroundStyle(.red.opacity(0.8))
+                                            .lineLimit(2)
+                                    }
                                 }
-                                if let err = vm.pingErrors[server.id] {
-                                    Text(err)
-                                        .font(.caption2)
-                                        .foregroundStyle(.red.opacity(0.8))
-                                        .lineLimit(2)
+                                Spacer()
+                                PingBadge(
+                                    ms: vm.pings[server.id],
+                                    pinging: vm.pingingIDs.contains(server.id)
+                                        || (vm.pinging && vm.pings[server.id] == nil)
+                                )
+                                if server.id == vm.selectedID {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(Theme.accent)
                                 }
-                            }
-                            Spacer()
-                            PingBadge(ms: vm.pings[server.id], pinging: vm.pinging)
-                            if server.id == vm.selectedID {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(Theme.accent)
                             }
                         }
+                        .swipeActions(edge: .trailing) {
+                            Button {
+                                vm.pingServer(server)
+                            } label: {
+                                Label("Пинг", systemImage: "antenna.radiowaves.left.and.right")
+                            }
+                            .tint(.blue)
+                        }
+                        .contextMenu {
+                            Button {
+                                vm.pingServer(server)
+                            } label: {
+                                Label("Проверить пинг", systemImage: "antenna.radiowaves.left.and.right")
+                            }
+                        }
+                    }
+                } header: {
+                    if let sub = activeSub {
+                        Text(sub.title.isEmpty ? hostOf(sub.url) : sub.title)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -931,11 +1036,30 @@ struct ServersView: View {
                                                 }
                                             }
                                             Spacer()
-                                            PingBadge(ms: vm.pings[item.id], pinging: vm.pinging)
+                                            PingBadge(
+                                                ms: vm.pings[item.id],
+                                                pinging: vm.pingingIDs.contains(item.id)
+                                                    || (vm.pinging && vm.pings[item.id] == nil)
+                                            )
                                             if item.id == vm.selectedID {
                                                 Image(systemName: "checkmark.circle.fill")
                                                     .foregroundStyle(Theme.accent)
                                             }
+                                        }
+                                    }
+                                    .swipeActions(edge: .trailing) {
+                                        Button {
+                                            vm.pingServer(item)
+                                        } label: {
+                                            Label("Пинг", systemImage: "antenna.radiowaves.left.and.right")
+                                        }
+                                        .tint(.blue)
+                                    }
+                                    .contextMenu {
+                                        Button {
+                                            vm.pingServer(item)
+                                        } label: {
+                                            Label("Проверить пинг", systemImage: "antenna.radiowaves.left.and.right")
                                         }
                                     }
                                 }
@@ -956,6 +1080,17 @@ struct ServersView: View {
                                 }
                                 .buttonStyle(.plain)
                                 Spacer()
+                                Button {
+                                    vm.setActiveSub(sub.id)
+                                } label: {
+                                    Image(systemName: vm.activeSubID == sub.id
+                                        ? "checkmark.circle.fill" : "circle")
+                                        .font(.caption)
+                                        .foregroundStyle(vm.activeSubID == sub.id
+                                            ? Theme.accent : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Активная подписка")
                                 Button {
                                     vm.refreshSubscription(sub.id)
                                 } label: {
@@ -1055,15 +1190,52 @@ struct ServersView: View {
 struct SettingsView: View {
     @EnvironmentObject private var vm: VM
 
+    private struct PingPreset: Identifiable {
+        let name: String
+        let url: String
+        var id: String { url }
+    }
+
+    private static let pingPresets: [PingPreset] = [
+        PingPreset(name: "Google (gstatic)", url: "https://www.gstatic.com/generate_204"),
+        PingPreset(name: "Cloudflare", url: "https://cp.cloudflare.com/generate_204"),
+        PingPreset(name: "Apple", url: "https://captive.apple.com/hotspot-detect.html"),
+        PingPreset(name: "Microsoft", url: "http://www.msftconnecttest.com/connecttest.txt"),
+        PingPreset(name: "AdGuard", url: "https://adguard.com/generate_204"),
+    ]
+
+    /// URL выбранного пресета; nil — «Свой вариант» (произвольный URL)
+    @State private var selectedPreset: String?
+
+    init() {
+        let url = UserDefaults.standard.string(forKey: "pingTestURL")
+            ?? "https://www.gstatic.com/generate_204"
+        _selectedPreset = State(initialValue: Self.pingPresets.first { $0.url == url }?.url)
+    }
+
     var body: some View {
         NavigationStack {
             List {
                 Section("Проверка серверов") {
-                    TextField("URL проверки", text: $vm.pingTestURL)
-                        .keyboardType(.URL)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                        .font(.system(.footnote, design: .monospaced))
+                    Picker("URL проверки", selection: $selectedPreset) {
+                        ForEach(Self.pingPresets) { preset in
+                            Text(preset.name).tag(Optional(preset.url))
+                        }
+                        Text("Свой вариант").tag(String?.none)
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: selectedPreset) { _, newValue in
+                        if let newValue {
+                            vm.pingTestURL = newValue
+                        }
+                    }
+                    if selectedPreset == nil {
+                        TextField("URL проверки", text: $vm.pingTestURL)
+                            .keyboardType(.URL)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .font(.system(.footnote, design: .monospaced))
+                    }
                     Text("Через этот URL измеряется задержка до серверов")
                         .font(.caption)
                         .foregroundStyle(.secondary)
