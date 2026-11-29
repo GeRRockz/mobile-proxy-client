@@ -182,6 +182,10 @@ struct FetchError: Error {
     @Published var autoUpdateSubs: Bool {
         didSet { UserDefaults.standard.set(autoUpdateSubs, forKey: "autoUpdateSubs") }
     }
+    /// Маршрутизация/DNS (panel | globalProxy)
+    @Published var routingDNS: RoutingDNSSettings {
+        didSet { routingDNS.save() }
+    }
     /// Системное автоподнятие туннеля (NEOnDemandRuleConnect)
     @Published var autoReconnect: Bool {
         didSet {
@@ -253,6 +257,7 @@ struct FetchError: Error {
         pingMode = savedMode == "tcp" ? "tcp" : "core"
         autoReconnect = UserDefaults.standard.bool(forKey: "autoReconnect")
         autoUpdateSubs = UserDefaults.standard.object(forKey: "autoUpdateSubs") as? Bool ?? true
+        routingDNS = RoutingDNSSettings.load()
         let legacyKeys = ["servers", "subURL", "subTitle", "subInfo"]
         var legacyMigrated = false
         if let data = UserDefaults.standard.data(forKey: "subscriptions") {
@@ -1326,7 +1331,7 @@ struct FetchError: Error {
     }
 
     func start() {
-        let config: String
+        var config: String
         let name: String
         if isAutoSelected {
             guard let auto = buildAutoConfig() else {
@@ -1343,6 +1348,13 @@ struct FetchError: Error {
             config = server.configJSON
             name = server.name
         }
+        // Маршрутизация/DNS: трансформируем конфиг ядром (prepareXrayConfig).
+        let prepared = Self.prepareConfig(config, routingDNS: routingDNS, isAuto: isAutoSelected)
+        if let err = prepared.error {
+            errorText = err
+            return
+        }
+        config = prepared.config
         let mgr = manager ?? NETunnelProviderManager()
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = "ru.gerrockz.kagi.PacketTunnel"
@@ -1376,6 +1388,45 @@ struct FetchError: Error {
                 }
             }
         }
+    }
+
+    /// Маршрутизация/DNS: применяет prepareXrayConfig к собранному конфигу.
+    /// Возвращает (config, error): при ошибке config — исходный, error — текст.
+    private static func prepareConfig(
+        _ config: String,
+        routingDNS: RoutingDNSSettings,
+        isAuto: Bool
+    ) -> (config: String, error: String?) {
+        guard routingDNS.mode != "panel" else { return (config, nil) }
+        var options: [String: Any] = ["mode": routingDNS.mode]
+        if isAuto { options["proxyBalancerTag"] = "balance" }
+        options["managedDNS"] = ["preset": routingDNS.remoteDNSPreset]
+        guard let data = try? JSONSerialization.data(withJSONObject: options),
+              let optionsJSON = String(data: data, encoding: .utf8)
+        else { return (config, "Не удалось подготовить конфиг маршрутизации") }
+
+        let (outPtr, errPtr) = config.withCString { cfgPtr in
+            optionsJSON.withCString { optsPtr in
+                var err: UnsafeMutablePointer<CChar>?
+                let out = prepareXrayConfig(
+                    UnsafeMutablePointer(mutating: cfgPtr),
+                    UnsafeMutablePointer(mutating: optsPtr),
+                    &err
+                )
+                return (out, err)
+            }
+        }
+        var errText: String?
+        if let errPtr {
+            errText = String(cString: errPtr)
+            freeString(errPtr)
+        }
+        if let outPtr {
+            let prepared = String(cString: outPtr)
+            freeString(outPtr)
+            return (prepared, nil)
+        }
+        return (config, errText ?? "prepareXrayConfig failed")
     }
 }
 
@@ -2275,6 +2326,16 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                     Toggle("Обновлять подписки при открытии", isOn: $vm.autoUpdateSubs)
                     Text("Устаревшие подписки (старше интервала из profile-update-interval) обновляются автоматически")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section("Маршрутизация") {
+                    Picker("Маршрутизация", selection: $vm.routingDNS.mode) {
+                        Text("Как в конфиге панели").tag("panel")
+                        Text("Всё через VPN").tag("globalProxy")
+                    }
+                    .pickerStyle(.menu)
+                    Text("Применяется при следующем подключении")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
