@@ -12,8 +12,8 @@ import (
 
 // prepareOptions — опции prepareXrayConfig (optionsJSON).
 type prepareOptions struct {
-	Mode             string            `json:"mode"`
-	ProxyBalancerTag string            `json:"proxyBalancerTag"`
+	Mode             string              `json:"mode"`
+	ProxyBalancerTag string              `json:"proxyBalancerTag"`
 	ManagedDNS       *managedDNSSettings `json:"managedDNS"`
 }
 
@@ -57,12 +57,29 @@ func transformXrayConfig(configJSON, optionsJSON string) (string, error) {
 		return configJSON, nil
 	case "globalProxy":
 		return applyGlobalProxy(cfg, opts)
+	case "ruDirect":
+		return applyRU(cfg, opts, true)
+	case "ruProxy":
+		return applyRU(cfg, opts, false)
 	default:
 		return "", fmt.Errorf("unknown routing mode: %s", mode)
 	}
 }
 
-func applyGlobalProxy(cfg map[string]any, opts prepareOptions) (string, error) {
+// preparedBase — общий результат prepareBase: теги добавленных outbound'ов,
+// цель прокси, TUN-инбаунд и routing-мапа (та же, что теперь в cfg["routing"]).
+type preparedBase struct {
+	dnsOutTag   string
+	directTag   string
+	tunTag      string
+	proxyTarget map[string]any
+	routing     map[string]any
+}
+
+// prepareBase — общий setup для режимов globalProxy/ruDirect/ruProxy:
+// добавляет outbound'ы kagi-dns-out/kagi-direct, sniffing на TUN-инбаунде,
+// DNS-секцию (Cloudflare DoH), очищает routing.script.
+func prepareBase(cfg map[string]any, opts prepareOptions) (*preparedBase, error) {
 	outbounds, _ := cfg["outbounds"].([]any)
 	if outbounds == nil {
 		outbounds = []any{}
@@ -86,13 +103,13 @@ func applyGlobalProxy(cfg map[string]any, opts prepareOptions) (string, error) {
 
 	proxyTarget, err := findProxyTarget(outbounds, routing, opts.ProxyBalancerTag)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	dnsOutTag := uniqueTag("kagi-dns-out", usedTags)
 	directTag := uniqueTag("kagi-direct", usedTags)
 
-	// Инserter DNS-перехватчика и freedom перед первым freedom/blackhole.
+	// Вставка DNS-перехватчика и freedom перед первым freedom/blackhole.
 	dnsOut := map[string]any{"tag": dnsOutTag, "protocol": "dns"}
 	direct := map[string]any{"tag": directTag, "protocol": "freedom"}
 	var newOutbounds []any
@@ -130,25 +147,6 @@ func applyGlobalProxy(cfg map[string]any, opts prepareOptions) (string, error) {
 		}
 	}
 
-	// Правила: перехват TUN DNS -> kagi-dns-out, затем терминальное -> proxy.
-	dnsRule := map[string]any{
-		"type":        "field",
-		"port":        "53",
-		"network":     "tcp,udp",
-		"outboundTag": dnsOutTag,
-	}
-	if tunTag != "" {
-		dnsRule["inboundTag"] = []any{tunTag}
-	}
-	terminal := map[string]any{"type": "field", "network": "tcp,udp"}
-	for k, v := range proxyTarget {
-		terminal[k] = v
-	}
-	routing["rules"] = []any{dnsRule, terminal}
-	delete(routing, "script")
-	routing["domainStrategy"] = "AsIs"
-	cfg["routing"] = routing
-
 	// DNS: единый пресет cloudflare (DoH).
 	cfg["dns"] = map[string]any{
 		"servers": []any{
@@ -157,6 +155,96 @@ func applyGlobalProxy(cfg map[string]any, opts prepareOptions) (string, error) {
 		"queryStrategy": "UseIPv4",
 	}
 
+	delete(routing, "script")
+	cfg["routing"] = routing
+
+	return &preparedBase{
+		dnsOutTag:   dnsOutTag,
+		directTag:   directTag,
+		tunTag:      tunTag,
+		proxyTarget: proxyTarget,
+		routing:     routing,
+	}, nil
+}
+
+// dnsRule — правило перехвата TUN-DNS (:53 tcp,udp) в kagi-dns-out.
+func dnsRule(base *preparedBase) map[string]any {
+	rule := map[string]any{
+		"type":        "field",
+		"port":        "53",
+		"network":     "tcp,udp",
+		"outboundTag": base.dnsOutTag,
+	}
+	if base.tunTag != "" {
+		rule["inboundTag"] = []any{base.tunTag}
+	}
+	return rule
+}
+
+// mergeRule — базовое правило (type=field) + поля match + поля цели
+// (outboundTag или balancerTag).
+func mergeRule(match map[string]any, target map[string]any) map[string]any {
+	rule := map[string]any{"type": "field"}
+	for k, v := range match {
+		rule[k] = v
+	}
+	for k, v := range target {
+		rule[k] = v
+	}
+	return rule
+}
+
+func applyGlobalProxy(cfg map[string]any, opts prepareOptions) (string, error) {
+	base, err := prepareBase(cfg, opts)
+	if err != nil {
+		return "", err
+	}
+	terminal := mergeRule(
+		map[string]any{"network": "tcp,udp"},
+		base.proxyTarget,
+	)
+	base.routing["rules"] = []any{dnsRule(base), terminal}
+	base.routing["domainStrategy"] = "AsIs"
+	return marshalCfg(cfg)
+}
+
+// applyRU — режимы ruDirect (RU напрямую, остальное через VPN) и
+// ruProxy (RU через VPN, остальное напрямую). Правила строго по порядку:
+// (1) TUN-DNS :53 tcp,udp -> kagi-dns-out,
+// (2) geoip:private -> kagi-direct,
+// (3) geosite:category-ru -> сторона RU,
+// (4) geoip:ru -> сторона RU,
+// (5) терминальное tcp,udp -> противоположная сторона.
+// Сторона RU: ruDirect -> kagi-direct, ruProxy -> proxy (балансир/первый
+// proxy-outbound); терминал — зеркально.
+func applyRU(cfg map[string]any, opts prepareOptions, ruToDirect bool) (string, error) {
+	base, err := prepareBase(cfg, opts)
+	if err != nil {
+		return "", err
+	}
+
+	var ruSide, terminalSide map[string]any
+	if ruToDirect {
+		ruSide = map[string]any{"outboundTag": base.directTag}
+		terminalSide = base.proxyTarget
+	} else {
+		ruSide = base.proxyTarget
+		terminalSide = map[string]any{"outboundTag": base.directTag}
+	}
+
+	base.routing["rules"] = []any{
+		dnsRule(base),
+		mergeRule(map[string]any{"ip": []any{"geoip:private"}},
+			map[string]any{"outboundTag": base.directTag}),
+		mergeRule(map[string]any{"domain": []any{"geosite:category-ru"}}, ruSide),
+		mergeRule(map[string]any{"ip": []any{"geoip:ru"}}, ruSide),
+		mergeRule(map[string]any{"network": "tcp,udp"}, terminalSide),
+	}
+	base.routing["domainStrategy"] = "IPIfNonMatch"
+	return marshalCfg(cfg)
+}
+
+func marshalCfg(cfg map[string]any) (string, error) {
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return "", err

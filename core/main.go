@@ -35,6 +35,14 @@ func setTunFd(fd C.int) {
 	_ = os.Setenv("xray.tun.fd", fmt.Sprintf("%d", int(fd)))
 }
 
+// setXrayAssetPath задаёт каталог с geoip.dat/geosite.dat для geosite/geoip
+// правил маршрутизации. Нужно вызвать до startXray.
+//
+//export setXrayAssetPath
+func setXrayAssetPath(path *C.char) {
+	_ = os.Setenv("xray.location.asset", C.GoString(path))
+}
+
 // pingConfig проверяет сервер: поднимает временный инстанс Xray с конфигом
 // (inbounds заменяются на локальный socks), выполняет GET testURL через него
 // и возвращает задержку в миллисекундах. -1 при ошибке.

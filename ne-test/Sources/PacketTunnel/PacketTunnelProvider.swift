@@ -50,6 +50,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             setTunFd(fd)
 
+            // Геобазы Xray из App Group (если загружены) — путь к каталогу current
+            let fm = FileManager.default
+            let appGroupID = "group.ru.gerrockz.kagi"
+            if let container = fm.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
+                let current = container.appendingPathComponent("GeoData/current")
+                let geoip = current.appendingPathComponent("geoip.dat")
+                let geosite = current.appendingPathComponent("geosite.dat")
+                if fm.fileExists(atPath: geoip.path), fm.fileExists(atPath: geosite.path) {
+                    current.path.withCString { cstr in
+                        setXrayAssetPath(UnsafeMutablePointer(mutating: cstr))
+                    }
+                    os_log("xray asset path set: %{public}@", log: self.log, type: .info, current.path)
+                }
+            }
+
             let errStr: String? = config.withCString { cstr in
                 guard let err = startXray(UnsafeMutablePointer(mutating: cstr)) else { return nil }
                 defer { freeString(err) }

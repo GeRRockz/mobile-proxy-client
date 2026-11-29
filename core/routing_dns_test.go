@@ -236,3 +236,200 @@ func TestPrepareInvalidJSON(t *testing.T) {
 		t.Fatalf("expected error for invalid options JSON")
 	}
 }
+
+func TestPrepareRUDirect(t *testing.T) {
+	out, err := transformXrayConfig(testConfig, `{"mode":"ruDirect"}`)
+	if err != nil {
+		t.Fatalf("ruDirect: %v", err)
+	}
+	cfg := mustParse(t, out)
+
+	routing := cfg["routing"].(map[string]any)
+	if routing["domainStrategy"] != "IPIfNonMatch" {
+		t.Fatalf("domainStrategy must be IPIfNonMatch, got %v", routing["domainStrategy"])
+	}
+	if _, ok := routing["script"]; ok {
+		t.Fatalf("routing.script must be removed")
+	}
+	rules := routing["rules"].([]any)
+	if len(rules) != 5 {
+		t.Fatalf("expected 5 rules, got %d", len(rules))
+	}
+
+	var dnsOutTag, directTag string
+	for _, obAny := range cfg["outbounds"].([]any) {
+		ob := obAny.(map[string]any)
+		if ob["protocol"] == "dns" {
+			dnsOutTag = ob["tag"].(string)
+		}
+		if ob["protocol"] == "freedom" && ob["tag"] != "direct" {
+			directTag = ob["tag"].(string)
+		}
+	}
+	if dnsOutTag == "" {
+		t.Fatalf("no dns outbound added")
+	}
+	if directTag == "" {
+		t.Fatalf("no kagi-direct outbound added")
+	}
+
+	// (1) TUN-DNS :53 tcp,udp -> kagi-dns-out
+	dnsRule := rules[0].(map[string]any)
+	if dnsRule["port"] != "53" || dnsRule["network"] != "tcp,udp" {
+		t.Fatalf("rule1 must be :53 tcp,udp, got %v", dnsRule)
+	}
+	if dnsRule["outboundTag"] != dnsOutTag {
+		t.Fatalf("rule1 must point to dns outbound, got %v", dnsRule["outboundTag"])
+	}
+	if inb, _ := dnsRule["inboundTag"].([]any); len(inb) != 1 || inb[0] != "tun" {
+		t.Fatalf("rule1 must be scoped to tun inbound, got %v", dnsRule["inboundTag"])
+	}
+
+	// (2) geoip:private -> kagi-direct
+	privateRule := rules[1].(map[string]any)
+	if ip, _ := privateRule["ip"].([]any); len(ip) != 1 || ip[0] != "geoip:private" {
+		t.Fatalf("rule2 must be geoip:private, got %v", privateRule["ip"])
+	}
+	if privateRule["outboundTag"] != directTag {
+		t.Fatalf("rule2 must point to kagi-direct, got %v", privateRule["outboundTag"])
+	}
+
+	// (3) geosite:category-ru -> kagi-direct (ruDirect: RU напрямую)
+	ruDomain := rules[2].(map[string]any)
+	if d, _ := ruDomain["domain"].([]any); len(d) != 1 || d[0] != "geosite:category-ru" {
+		t.Fatalf("rule3 must be geosite:category-ru, got %v", ruDomain["domain"])
+	}
+	if ruDomain["outboundTag"] != directTag {
+		t.Fatalf("ruDirect rule3 must point to kagi-direct, got %v", ruDomain["outboundTag"])
+	}
+
+	// (4) geoip:ru -> kagi-direct
+	ruIP := rules[3].(map[string]any)
+	if ip, _ := ruIP["ip"].([]any); len(ip) != 1 || ip[0] != "geoip:ru" {
+		t.Fatalf("rule4 must be geoip:ru, got %v", ruIP["ip"])
+	}
+	if ruIP["outboundTag"] != directTag {
+		t.Fatalf("ruDirect rule4 must point to kagi-direct, got %v", ruIP["outboundTag"])
+	}
+
+	// (5) терминал tcp,udp -> proxy (ruDirect: остальное через VPN)
+	terminal := rules[4].(map[string]any)
+	if terminal["network"] != "tcp,udp" {
+		t.Fatalf("rule5 network must be tcp,udp")
+	}
+	if terminal["outboundTag"] != "proxy" {
+		t.Fatalf("ruDirect terminal must point to proxy, got %v", terminal["outboundTag"])
+	}
+
+	// DNS-секция (Cloudflare DoH) и sniffing — как в globalProxy.
+	dns := cfg["dns"].(map[string]any)
+	servers := dns["servers"].([]any)
+	srv := servers[0].(map[string]any)
+	if srv["address"] != "https://1.1.1.1/dns-query" {
+		t.Fatalf("dns server must be cloudflare DoH, got %v", srv["address"])
+	}
+	inbounds := cfg["inbounds"].([]any)
+	ib := inbounds[0].(map[string]any)
+	sniff, ok := ib["sniffing"].(map[string]any)
+	if !ok || sniff["routeOnly"] != true {
+		t.Fatalf("tun inbound sniffing.routeOnly must be true")
+	}
+}
+
+func TestPrepareRUProxy(t *testing.T) {
+	out, err := transformXrayConfig(testConfig, `{"mode":"ruProxy"}`)
+	if err != nil {
+		t.Fatalf("ruProxy: %v", err)
+	}
+	cfg := mustParse(t, out)
+
+	routing := cfg["routing"].(map[string]any)
+	if routing["domainStrategy"] != "IPIfNonMatch" {
+		t.Fatalf("domainStrategy must be IPIfNonMatch, got %v", routing["domainStrategy"])
+	}
+	rules := routing["rules"].([]any)
+	if len(rules) != 5 {
+		t.Fatalf("expected 5 rules, got %d", len(rules))
+	}
+
+	var directTag string
+	for _, obAny := range cfg["outbounds"].([]any) {
+		ob := obAny.(map[string]any)
+		if ob["protocol"] == "freedom" && ob["tag"] != "direct" {
+			directTag = ob["tag"].(string)
+		}
+	}
+	if directTag == "" {
+		t.Fatalf("no kagi-direct outbound added")
+	}
+
+	// (2) geoip:private -> kagi-direct
+	privateRule := rules[1].(map[string]any)
+	if privateRule["outboundTag"] != directTag {
+		t.Fatalf("ruProxy rule2 must point to kagi-direct, got %v", privateRule["outboundTag"])
+	}
+
+	// (3) geosite:category-ru -> proxy (ruProxy: RU через VPN)
+	ruDomain := rules[2].(map[string]any)
+	if d, _ := ruDomain["domain"].([]any); len(d) != 1 || d[0] != "geosite:category-ru" {
+		t.Fatalf("rule3 must be geosite:category-ru, got %v", ruDomain["domain"])
+	}
+	if ruDomain["outboundTag"] != "proxy" {
+		t.Fatalf("ruProxy rule3 must point to proxy, got %v", ruDomain["outboundTag"])
+	}
+
+	// (4) geoip:ru -> proxy
+	ruIP := rules[3].(map[string]any)
+	if ip, _ := ruIP["ip"].([]any); len(ip) != 1 || ip[0] != "geoip:ru" {
+		t.Fatalf("rule4 must be geoip:ru, got %v", ruIP["ip"])
+	}
+	if ruIP["outboundTag"] != "proxy" {
+		t.Fatalf("ruProxy rule4 must point to proxy, got %v", ruIP["outboundTag"])
+	}
+
+	// (5) терминал tcp,udp -> kagi-direct (ruProxy: остальное напрямую)
+	terminal := rules[4].(map[string]any)
+	if terminal["network"] != "tcp,udp" {
+		t.Fatalf("rule5 network must be tcp,udp")
+	}
+	if terminal["outboundTag"] != directTag {
+		t.Fatalf("ruProxy terminal must point to kagi-direct, got %v", terminal["outboundTag"])
+	}
+}
+
+func TestPrepareRUBalancer(t *testing.T) {
+	cfg2 := mustParse(t, testConfig)
+	cfg2["routing"] = map[string]any{
+		"rules":     []any{},
+		"balancers": []any{map[string]any{"tag": "balance", "selector": []any{"BALANCE"}}},
+	}
+	cfg2JSON, _ := json.Marshal(cfg2)
+
+	// ruDirect: терминал -> balance
+	out, err := transformXrayConfig(string(cfg2JSON), `{"mode":"ruDirect","proxyBalancerTag":"balance"}`)
+	if err != nil {
+		t.Fatalf("ruDirect balancer: %v", err)
+	}
+	parsed := mustParse(t, out)
+	rules := parsed["routing"].(map[string]any)["rules"].([]any)
+	terminal := rules[4].(map[string]any)
+	if terminal["balancerTag"] != "balance" {
+		t.Fatalf("ruDirect terminal must use balancerTag balance, got %v", terminal)
+	}
+
+	// ruProxy: RU-правила -> balance
+	out2, err := transformXrayConfig(string(cfg2JSON), `{"mode":"ruProxy","proxyBalancerTag":"balance"}`)
+	if err != nil {
+		t.Fatalf("ruProxy balancer: %v", err)
+	}
+	parsed2 := mustParse(t, out2)
+	rules2 := parsed2["routing"].(map[string]any)["rules"].([]any)
+	ruDomain := rules2[2].(map[string]any)
+	if ruDomain["balancerTag"] != "balance" {
+		t.Fatalf("ruProxy rule3 must use balancerTag balance, got %v", ruDomain)
+	}
+	ruIP := rules2[3].(map[string]any)
+	if ruIP["balancerTag"] != "balance" {
+		t.Fatalf("ruProxy rule4 must use balancerTag balance, got %v", ruIP)
+	}
+}

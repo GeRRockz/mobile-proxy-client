@@ -2,6 +2,8 @@ version: 1
 bundleID: ru.gerrockz.kagi
 product: Kagi
 iconPath: Resources/AppIcon.png
+entitlementsPath: Support/Kagi.entitlements
 extensions:
 - product: PacketTunnel
   infoPath: Support/PacketTunnel-Info.plist
+  entitlementsPath: Support/PacketTunnel.entitlements

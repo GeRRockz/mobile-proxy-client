@@ -182,10 +182,12 @@ struct FetchError: Error {
     @Published var autoUpdateSubs: Bool {
         didSet { UserDefaults.standard.set(autoUpdateSubs, forKey: "autoUpdateSubs") }
     }
-    /// Маршрутизация/DNS (panel | globalProxy)
+    /// Маршрутизация/DNS (panel | globalProxy | ruDirect | ruProxy)
     @Published var routingDNS: RoutingDNSSettings {
         didSet { routingDNS.save() }
     }
+    /// Геобазы Xray (geoip.dat / geosite.dat) — App Group
+    @Published var geo = GeoDataManager()
     /// Системное автоподнятие туннеля (NEOnDemandRuleConnect)
     @Published var autoReconnect: Bool {
         didSet {
@@ -1348,6 +1350,13 @@ struct FetchError: Error {
             config = server.configJSON
             name = server.name
         }
+        // RU-режимы требуют геобаз в App Group (geoip.dat + geosite.dat)
+        if routingDNS.mode == "ruDirect" || routingDNS.mode == "ruProxy" {
+            guard geo.isReady else {
+                errorText = "Сначала загрузите геобазы в настройках"
+                return
+            }
+        }
         // Маршрутизация/DNS: трансформируем конфиг ядром (prepareXrayConfig).
         let prepared = Self.prepareConfig(config, routingDNS: routingDNS, isAuto: isAutoSelected)
         if let err = prepared.error {
@@ -1451,7 +1460,7 @@ struct RootView: View {
                 .tabItem { Label("Главная", systemImage: "power") }
             ServersView()
                 .tabItem { Label("Серверы", systemImage: "server.rack") }
-            SettingsView()
+            SettingsView(geo: vm.geo)
                 .tabItem { Label("Настройки", systemImage: "gearshape") }
         }
         .tint(Theme.accent)
@@ -2238,7 +2247,8 @@ private struct QRScannerSheet: View {
 
 struct SettingsView: View {
     @EnvironmentObject private var vm: VM
-
+    @ObservedObject var geo: GeoDataManager
+    
     private struct PingPreset: Identifiable {
         let name: String
         let url: String
@@ -2269,10 +2279,51 @@ struct SettingsView: View {
         return list
     }
 
-    init() {
+    init(geo: GeoDataManager) {
+        self.geo = geo
         let url = UserDefaults.standard.string(forKey: "pingTestURL")
             ?? "https://www.gstatic.com/generate_204"
         _selectedPreset = State(initialValue: Self.pingPresets.first { $0.url == url }?.url)
+    }
+
+    /// Секция «Геобазы»: версия/дата/размеры, обновление, автообновление
+    @ViewBuilder
+    private var geoSection: some View {
+        Section("Геобазы") {
+            let m = vm.geo.current
+            if let m {
+                LabeledContent("Версия", value: m.releaseTag)
+                LabeledContent("Обновлено", value: m.downloadedAt.formatted(date: .abbreviated, time: .shortened))
+                ForEach(m.files.sorted(by: { $0.key < $1.key }), id: \.key) { name, meta in
+                    LabeledContent(name, value: "\(meta.size) байт")
+                }
+            } else if vm.routingDNS.mode == "ruDirect" || vm.routingDNS.mode == "ruProxy" {
+                Text("Списки не загружены")
+                    .foregroundStyle(.red)
+            } else {
+                Text("Геобазы не загружены")
+                    .foregroundStyle(.secondary)
+            }
+            if case .downloading = vm.geo.state {
+                ProgressView("Загрузка списков…")
+                    .progressViewStyle(.linear)
+            } else {
+                Button("Обновить списки") { vm.geo.refresh() }
+            }
+            if case .error(let msg) = vm.geo.state {
+                Text(msg)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            Toggle("Автообновление", isOn: $vm.routingDNS.geoAutoUpdate)
+            if vm.routingDNS.geoAutoUpdate {
+                Stepper("Интервал: \(vm.routingDNS.geoUpdateIntervalDays) дн.",
+                        value: $vm.routingDNS.geoUpdateIntervalDays, in: 1...90)
+            }
+        }
+        .onAppear {
+            vm.geo.fromSettingsAppear(intervalDays: vm.routingDNS.geoUpdateIntervalDays, autoUpdate: vm.routingDNS.geoAutoUpdate)
+        }
     }
 
     var body: some View {
@@ -2333,12 +2384,15 @@ struct SettingsView: View {
                     Picker("Маршрутизация", selection: $vm.routingDNS.mode) {
                         Text("Как в конфиге панели").tag("panel")
                         Text("Всё через VPN").tag("globalProxy")
+                        Text("RU напрямую, остальное через VPN").tag("ruDirect")
+                        Text("RU через VPN, остальное напрямую").tag("ruProxy")
                     }
                     .pickerStyle(.menu)
                     Text("Применяется при следующем подключении")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                geoSection
                 Section("О приложении") {
                     LabeledContent("Версия", value: "0.1 (прототип)")
                     LabeledContent("Ядро", value: "Xray-core")
