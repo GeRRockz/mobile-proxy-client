@@ -1,3 +1,4 @@
+@preconcurrency import Network
 @preconcurrency import NetworkExtension
 import SwiftUI
 import TunnelCore
@@ -58,7 +59,39 @@ struct Subscription: Identifiable, Codable {
     var info: String
     /// Заголовок-описание из заголовка announce
     var announce: String
+    /// URL проверки из заголовка check-url-via-proxy ("" — не задан)
+    var checkURL: String
     var servers: [SavedServer]
+
+    init(
+        id: UUID,
+        url: String,
+        title: String,
+        info: String,
+        announce: String,
+        checkURL: String,
+        servers: [SavedServer]
+    ) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.info = info
+        self.announce = announce
+        self.checkURL = checkURL
+        self.servers = servers
+    }
+
+    /// Совместимость со старыми данными без checkURL
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        url = try c.decode(String.self, forKey: .url)
+        title = try c.decode(String.self, forKey: .title)
+        info = try c.decode(String.self, forKey: .info)
+        announce = try c.decode(String.self, forKey: .announce)
+        checkURL = try c.decodeIfPresent(String.self, forKey: .checkURL) ?? ""
+        servers = try c.decode([SavedServer].self, forKey: .servers)
+    }
 }
 
 struct ServerItem: Identifiable {
@@ -73,11 +106,21 @@ struct UnsafeBox<T>: @unchecked Sendable {
     let value: T
 }
 
+/// Состояние TCPing-замера: однократный resume continuation + точка отсчёта RTT.
+/// @unchecked Sendable: все изменения — на одной очереди (queue),
+/// continuation resume'ится ровно один раз (guard `resumed`).
+private final class TcpPingState: @unchecked Sendable {
+    var resumed = false
+    let start = Date()
+    var continuation: CheckedContinuation<(Int, String?), Never>?
+}
+
 /// Заголовки подписки, извлечённые из ответа сервера
 struct SubscriptionHeaders {
     let title: String
     let info: String
     let announce: String
+    let checkURL: String
 }
 
 /// Ошибка загрузки подписки
@@ -109,6 +152,10 @@ struct FetchError: Error {
     }
     @Published var pingTestURL: String {
         didSet { UserDefaults.standard.set(pingTestURL, forKey: "pingTestURL") }
+    }
+    /// Режим проверки задержки: "core" (через ядро, точный) | "tcp" (TCPing, быстрый)
+    @Published var pingMode: String {
+        didSet { UserDefaults.standard.set(pingMode, forKey: "pingMode") }
     }
 
     private var manager: NETunnelProviderManager?
@@ -146,6 +193,8 @@ struct FetchError: Error {
     init() {
         pingTestURL = UserDefaults.standard.string(forKey: "pingTestURL")
             ?? "https://www.gstatic.com/generate_204"
+        let savedMode = UserDefaults.standard.string(forKey: "pingMode")
+        pingMode = savedMode == "tcp" ? "tcp" : "core"
         let legacyKeys = ["servers", "subURL", "subTitle", "subInfo"]
         var legacyMigrated = false
         if let data = UserDefaults.standard.data(forKey: "subscriptions") {
@@ -167,6 +216,7 @@ struct FetchError: Error {
                     title: UserDefaults.standard.string(forKey: "subTitle") ?? "",
                     info: UserDefaults.standard.string(forKey: "subInfo") ?? "",
                     announce: "",
+                    checkURL: "",
                     servers: saved
                 )]
                 legacyMigrated = true
@@ -274,6 +324,7 @@ struct FetchError: Error {
                     title: headers.title,
                     info: headers.info,
                     announce: headers.announce,
+                    checkURL: headers.checkURL,
                     servers: items
                 )
                 self.subs.append(sub)
@@ -342,6 +393,7 @@ struct FetchError: Error {
             sub.title = headers.title
             sub.info = headers.info
             sub.announce = headers.announce
+            sub.checkURL = headers.checkURL
             sub.servers = newItems
             subs[index] = sub
             clearPings()
@@ -396,7 +448,7 @@ struct FetchError: Error {
     /// Заголовки profile-title / subscription-userinfo / announce из ответа сервера подписок
     private static func parseSubscriptionHeaders(_ response: HTTPURLResponse?) -> SubscriptionHeaders {
         guard let fields = response?.allHeaderFields else {
-            return SubscriptionHeaders(title: "", info: "", announce: "")
+            return SubscriptionHeaders(title: "", info: "", announce: "", checkURL: "")
         }
         var headers: [String: String] = [:]
         for (k, v) in fields {
@@ -407,7 +459,8 @@ struct FetchError: Error {
         return SubscriptionHeaders(
             title: decodeTitle(headers["profile-title"]),
             info: userInfoLine(headers["subscription-userinfo"]),
-            announce: decodeTitle(headers["announce"])
+            announce: decodeTitle(headers["announce"]),
+            checkURL: headers["check-url-via-proxy"] ?? ""
         )
     }
 
@@ -525,15 +578,23 @@ struct FetchError: Error {
         }
     }
 
-    /// Пингует все серверы параллельно (не более 3 одновременно).
-    /// Таймаут 6 с зашит в Go-части (pingConfig).
+    /// Пингует все серверы параллельно: до 3 одновременно в core-режиме, до 6 в tcp-режиме.
+    /// Таймаут 6 с зашит в Go-части (pingConfig); TCPing — 4 с.
     func pingAll() {
         guard !pinging, !servers.isEmpty else { return }
-        guard let url = URL(string: pingTestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-              url.scheme?.hasPrefix("http") == true
-        else {
-            errorText = "Некорректный URL проверки (Настройки)"
-            return
+        let useTcp = pingMode == "tcp"
+        // URL проверки нужен только для core-пути (hysteria всегда проверяется через ядро)
+        let testURL: String
+        if !useTcp {
+            guard let url = URL(string: pingTestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  url.scheme?.hasPrefix("http") == true
+            else {
+                errorText = "Некорректный URL проверки (Настройки)"
+                return
+            }
+            testURL = url.absoluteString
+        } else {
+            testURL = ""
         }
         pingGeneration += 1
         let gen = pingGeneration
@@ -541,18 +602,21 @@ struct FetchError: Error {
         pings = [:]
         pingErrors = [:]
         let items = servers
-        let testURL = url.absoluteString
+        let maxConcurrent = useTcp ? 6 : 3
         Task.detached { [weak self] in
             await withTaskGroup(of: (UUID, Int, String?).self) { group in
                 var queue = items
                 var inFlight = 0
-                let maxConcurrent = 3
                 while !queue.isEmpty || inFlight > 0 {
                     while inFlight < maxConcurrent, !queue.isEmpty {
                         let server = queue.removeFirst()
                         inFlight += 1
-                        group.addTask {
-                            let (ms, err) = await Self.ping(configJSON: server.configJSON, testURL: testURL)
+                        group.addTask { [server, testURL, useTcp] in
+                            let (ms, err) = await Self.measure(
+                                configJSON: server.configJSON,
+                                testURL: testURL,
+                                tcp: useTcp
+                            )
                             return (server.id, ms, err)
                         }
                     }
@@ -580,17 +644,27 @@ struct FetchError: Error {
     /// Не отменяет и не отменён общим pingAll — параллельно, записи по id не конфликтуют.
     func pingServer(_ server: ServerItem) {
         guard !pingingIDs.contains(server.id) else { return }
-        guard let url = URL(string: pingTestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-              url.scheme?.hasPrefix("http") == true
-        else {
-            errorText = "Некорректный URL проверки (Настройки)"
-            return
+        let useTcp = pingMode == "tcp"
+        let testURL: String
+        if !useTcp {
+            guard let url = URL(string: pingTestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  url.scheme?.hasPrefix("http") == true
+            else {
+                errorText = "Некорректный URL проверки (Настройки)"
+                return
+            }
+            testURL = url.absoluteString
+        } else {
+            testURL = ""
         }
         let gen = pingGeneration
         pingingIDs.insert(server.id)
-        let testURL = url.absoluteString
         Task.detached { [weak self] in
-            let (ms, err) = await Self.ping(configJSON: server.configJSON, testURL: testURL)
+            let (ms, err) = await Self.measure(
+                configJSON: server.configJSON,
+                testURL: testURL,
+                tcp: useTcp
+            )
             await MainActor.run {
                 guard let self else { return }
                 self.pingingIDs.remove(server.id)
@@ -627,12 +701,121 @@ struct FetchError: Error {
         }
     }
 
+    /// Выбрать способ замера: tcp-режим и не UDP-only -> TCPing, иначе ядро.
+    nonisolated private static func measure(
+        configJSON: String,
+        testURL: String,
+        tcp: Bool
+    ) async -> (Int, String?) {
+        if tcp, let target = Self.tcpTarget(from: configJSON), !target.udpOnly {
+            return await Self.tcpPing(address: target.address, port: target.port)
+        }
+        return await Self.ping(configJSON: configJSON, testURL: testURL)
+    }
+
     nonisolated private static func ping(configJSON: String, testURL: String) async -> (Int, String?) {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(returning: pingBlocking(configJSON: configJSON, testURL: testURL))
             }
         }
+    }
+
+    /// Адрес и порт первого не-freedom/blackhole outbound из конфига Xray.
+    /// udpOnly = true (hysteria) — TCPing неприменим, только ядро.
+    nonisolated private static func tcpTarget(from configJSON: String) -> (address: String, port: Int, udpOnly: Bool)? {
+        guard
+            let data = configJSON.data(using: .utf8),
+            let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+            let outbounds = root["outbounds"] as? [[String: Any]]
+        else { return nil }
+
+        var protocolName = ""
+        var address = ""
+        var port = 0
+        var streamNetwork = ""
+        for outbound in outbounds {
+            let proto = (outbound["protocol"] as? String) ?? ""
+            if proto == "freedom" || proto == "blackhole" { continue }
+            protocolName = proto
+            if let settings = outbound["settings"] as? [String: Any] {
+                if let vnext = settings["vnext"] as? [[String: Any]],
+                   let first = vnext.first,
+                   let addrs = first["address"] as? [String],
+                   let addr = addrs.first
+                {
+                    address = addr
+                    port = Int((first["port"] as? Int) ?? 0)
+                } else if let vnext = settings["vnext"] as? [[String: Any]],
+                          let first = vnext.first,
+                          let addr = first["address"] as? String
+                {
+                    address = addr
+                    port = Int((first["port"] as? Int) ?? 0)
+                } else if let servers = settings["servers"] as? [[String: Any]],
+                          let first = servers.first
+                {
+                    address = (first["address"] as? String) ?? ""
+                    port = Int((first["port"] as? Int) ?? 0)
+                } else if let addr = settings["address"] as? String {
+                    address = addr
+                    port = Int((settings["port"] as? Int) ?? 0)
+                }
+            }
+            if let stream = outbound["streamSettings"] as? [String: Any],
+               let network = stream["network"] as? String
+            {
+                streamNetwork = network
+            }
+            break
+        }
+        guard !address.isEmpty, port > 0 else { return nil }
+        let udpOnly = protocolName == "hysteria" || streamNetwork == "hysteria"
+        return (address, port, udpOnly)
+    }
+
+    /// TCPing: RTT до TCP-порта (мс), без ядра. Таймаут 4 с.
+    /// NWConnection живёт на одной очереди; continuation resume'ится один раз.
+    nonisolated private static func tcpPing(address: String, port: Int) async -> (Int, String?) {
+        await withCheckedContinuation { continuation in
+            let state = TcpPingState()
+            state.continuation = continuation
+            let queue = DispatchQueue.global(qos: .userInitiated)
+            queue.async {
+                let connection = NWConnection(
+                    host: NWEndpoint.Host(address),
+                    port: NWEndpoint.Port(rawValue: UInt16(port))!,
+                    using: .tcp
+                )
+                // NWConnection non-Sendable: замыкания-обработчики живут на той же очереди
+                let box = UnsafeBox(value: connection)
+                connection.start(queue: queue)
+                connection.stateUpdateHandler = { connState in
+                    switch connState {
+                    case .ready:
+                        Self.finishTcpPing(state: state, ms: Int(Date().timeIntervalSince(state.start) * 1000), connection: box.value)
+                    case .failed:
+                        Self.finishTcpPing(state: state, ms: -1, connection: box.value)
+                    default:
+                        break
+                    }
+                }
+                queue.asyncAfter(deadline: .now() + 4) {
+                    Self.finishTcpPing(state: state, ms: -1, connection: box.value)
+                }
+            }
+        }
+    }
+
+    private static func finishTcpPing(state: TcpPingState, ms: Int, connection: NWConnection) {
+        guard !state.resumed else {
+            connection.cancel()
+            return
+        }
+        state.resumed = true
+        connection.cancel()
+        state.continuation?.resume(returning: (ms, ms == -1 ? "TCPing: таймаут или отказ порта" : nil))
+        state.continuation = nil
     }
 
     private static func pingBlocking(configJSON: String, testURL: String) -> (Int, String?) {
@@ -1207,6 +1390,19 @@ struct SettingsView: View {
     /// URL выбранного пресета; nil — «Свой вариант» (произвольный URL)
     @State private var selectedPreset: String?
 
+    /// Первый непустой check-url-via-proxy из подписок (пресет «Из подписки»)
+    private var subCheckURL: String? {
+        vm.subs.first { !$0.checkURL.isEmpty }?.checkURL
+    }
+
+    private var presets: [PingPreset] {
+        var list = Self.pingPresets
+        if let url = subCheckURL {
+            list.append(PingPreset(name: "Из подписки", url: url))
+        }
+        return list
+    }
+
     init() {
         let url = UserDefaults.standard.string(forKey: "pingTestURL")
             ?? "https://www.gstatic.com/generate_204"
@@ -1217,8 +1413,18 @@ struct SettingsView: View {
         NavigationStack {
             List {
                 Section("Проверка серверов") {
+                    Picker("Режим проверки", selection: $vm.pingMode) {
+                        Text("Через ядро (точный)").tag("core")
+                        Text("TCPing (быстрый)").tag("tcp")
+                    }
+                    .pickerStyle(.menu)
+                    if vm.pingMode == "tcp" {
+                        Text("TCPing измеряет только время отклика порта; Hysteria2 всегда проверяется через ядро")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Picker("URL проверки", selection: $selectedPreset) {
-                        ForEach(Self.pingPresets) { preset in
+                        ForEach(presets) { preset in
                             Text(preset.name).tag(Optional(preset.url))
                         }
                         Text("Свой вариант").tag(String?.none)
@@ -1227,6 +1433,13 @@ struct SettingsView: View {
                     .onChange(of: selectedPreset) { _, newValue in
                         if let newValue {
                             vm.pingTestURL = newValue
+                        }
+                    }
+                    .onAppear {
+                        // Пресет «Из подписки» недоступен в init() (нет vm) —
+                        // синхронизируем выбор, если сохранённый URL совпал с ним
+                        if selectedPreset == nil, let url = subCheckURL, vm.pingTestURL == url {
+                            selectedPreset = url
                         }
                     }
                     if selectedPreset == nil {
