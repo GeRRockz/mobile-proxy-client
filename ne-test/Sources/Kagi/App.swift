@@ -61,6 +61,10 @@ struct Subscription: Identifiable, Codable {
     var announce: String
     /// URL проверки из заголовка check-url-via-proxy ("" — не задан)
     var checkURL: String
+    /// Когда подписка успешно загрузилась в последний раз (автообновление)
+    var lastUpdated: Date?
+    /// Интервал автообновления в часах (0 — дефолт 24)
+    var updateIntervalHours: Int
     var servers: [SavedServer]
 
     init(
@@ -70,6 +74,8 @@ struct Subscription: Identifiable, Codable {
         info: String,
         announce: String,
         checkURL: String,
+        lastUpdated: Date? = nil,
+        updateIntervalHours: Int = 0,
         servers: [SavedServer]
     ) {
         self.id = id
@@ -78,10 +84,12 @@ struct Subscription: Identifiable, Codable {
         self.info = info
         self.announce = announce
         self.checkURL = checkURL
+        self.lastUpdated = lastUpdated
+        self.updateIntervalHours = updateIntervalHours
         self.servers = servers
     }
 
-    /// Совместимость со старыми данными без checkURL
+    /// Совместимость со старыми данными без checkURL/lastUpdated/updateIntervalHours
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
@@ -90,6 +98,8 @@ struct Subscription: Identifiable, Codable {
         info = try c.decode(String.self, forKey: .info)
         announce = try c.decode(String.self, forKey: .announce)
         checkURL = try c.decodeIfPresent(String.self, forKey: .checkURL) ?? ""
+        lastUpdated = try c.decodeIfPresent(Date?.self, forKey: .lastUpdated)
+        updateIntervalHours = try c.decodeIfPresent(Int.self, forKey: .updateIntervalHours) ?? 0
         servers = try c.decode([SavedServer].self, forKey: .servers)
     }
 }
@@ -121,6 +131,8 @@ struct SubscriptionHeaders {
     let info: String
     let announce: String
     let checkURL: String
+    /// profile-update-interval (часы); 0 — не задан (дефолт 24)
+    let updateIntervalHours: Int
 }
 
 /// Ошибка загрузки подписки
@@ -159,6 +171,10 @@ struct FetchError: Error {
     /// Режим проверки задержки: "core" (через ядро, точный) | "tcp" (TCPing, быстрый)
     @Published var pingMode: String {
         didSet { UserDefaults.standard.set(pingMode, forKey: "pingMode") }
+    }
+    /// Автообновление подписок при открытии приложения (сценарий .active)
+    @Published var autoUpdateSubs: Bool {
+        didSet { UserDefaults.standard.set(autoUpdateSubs, forKey: "autoUpdateSubs") }
     }
     /// Системное автоподнятие туннеля (NEOnDemandRuleConnect)
     @Published var autoReconnect: Bool {
@@ -230,6 +246,7 @@ struct FetchError: Error {
         let savedMode = UserDefaults.standard.string(forKey: "pingMode")
         pingMode = savedMode == "tcp" ? "tcp" : "core"
         autoReconnect = UserDefaults.standard.bool(forKey: "autoReconnect")
+        autoUpdateSubs = UserDefaults.standard.object(forKey: "autoUpdateSubs") as? Bool ?? true
         let legacyKeys = ["servers", "subURL", "subTitle", "subInfo"]
         var legacyMigrated = false
         if let data = UserDefaults.standard.data(forKey: "subscriptions") {
@@ -252,6 +269,8 @@ struct FetchError: Error {
                     info: UserDefaults.standard.string(forKey: "subInfo") ?? "",
                     announce: "",
                     checkURL: "",
+                    lastUpdated: nil,
+                    updateIntervalHours: 0,
                     servers: saved
                 )]
                 legacyMigrated = true
@@ -350,9 +369,9 @@ struct FetchError: Error {
             case .failure(let error):
                 self.errorText = error.message
             case .success(let headers, let data):
-                let items = Self.parseXrayJSON(data)
+                let items = Self.parseSubscriptionData(data)
                 guard !items.isEmpty else {
-                    self.errorText = "В подписке нет конфигов"
+                    self.errorText = "Неизвестный формат подписки"
                     return
                 }
                 let sub = Subscription(
@@ -362,6 +381,8 @@ struct FetchError: Error {
                     info: headers.info,
                     announce: headers.announce,
                     checkURL: headers.checkURL,
+                    lastUpdated: Date(),
+                    updateIntervalHours: headers.updateIntervalHours > 0 ? headers.updateIntervalHours : 24,
                     servers: items
                 )
                 self.subs.append(sub)
@@ -393,6 +414,27 @@ struct FetchError: Error {
         }
     }
 
+    /// Автообновление: подписки, у которых lastUpdated == nil или старше
+    /// updateIntervalHours (0 — дефолт 24ч). Сериализованно через refreshingSubID.
+    func refreshStaleSubscriptions() {
+        guard refreshingSubID == nil, !subs.isEmpty else { return }
+        let staleIDs = subs.filter { sub in
+            let interval = sub.updateIntervalHours > 0 ? sub.updateIntervalHours : 24
+            if let last = sub.lastUpdated {
+                return Date().timeIntervalSince(last) > TimeInterval(interval * 3600)
+            }
+            return true
+        }.map(\.id)
+        guard !staleIDs.isEmpty else { return }
+        Task {
+            for id in staleIDs {
+                guard self.refreshingSubID == nil else { break }
+                self.refreshingSubID = id
+                await self.refreshSubscriptionAsync(id)
+            }
+        }
+    }
+
     private func refreshSubscriptionAsync(_ id: UUID) async {
         guard let index = subs.firstIndex(where: { $0.id == id }) else { return }
         let url = subs[index].url
@@ -410,9 +452,9 @@ struct FetchError: Error {
         case .failure(let error):
             errorText = error.message
         case .success(let headers, let data):
-            let items = Self.parseXrayJSON(data)
+            let items = Self.parseSubscriptionData(data)
             guard !items.isEmpty else {
-                errorText = "В подписке нет конфигов"
+                errorText = "Неизвестный формат подписки"
                 return
             }
             var sub = subs[index]
@@ -431,6 +473,8 @@ struct FetchError: Error {
             sub.info = headers.info
             sub.announce = headers.announce
             sub.checkURL = headers.checkURL
+            sub.lastUpdated = Date()
+            sub.updateIntervalHours = headers.updateIntervalHours > 0 ? headers.updateIntervalHours : 24
             sub.servers = newItems
             subs[index] = sub
             clearPings()
@@ -488,10 +532,11 @@ struct FetchError: Error {
         return .success((headers, data))
     }
 
-    /// Заголовки profile-title / subscription-userinfo / announce из ответа сервера подписок
+    /// Заголовки profile-title / subscription-userinfo / announce /
+    /// profile-update-interval из ответа сервера подписок
     private static func parseSubscriptionHeaders(_ response: HTTPURLResponse?) -> SubscriptionHeaders {
         guard let fields = response?.allHeaderFields else {
-            return SubscriptionHeaders(title: "", info: "", announce: "", checkURL: "")
+            return SubscriptionHeaders(title: "", info: "", announce: "", checkURL: "", updateIntervalHours: 0)
         }
         var headers: [String: String] = [:]
         for (k, v) in fields {
@@ -499,11 +544,14 @@ struct FetchError: Error {
                 headers[key.lowercased()] = value
             }
         }
+        // profile-update-interval: часы (int); 0/не задан — дефолт 24 при сохранении
+        let interval = Int((headers["profile-update-interval"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
         return SubscriptionHeaders(
             title: decodeTitle(headers["profile-title"]),
             info: userInfoLine(headers["subscription-userinfo"]),
             announce: decodeTitle(headers["announce"]),
-            checkURL: headers["check-url-via-proxy"] ?? ""
+            checkURL: headers["check-url-via-proxy"] ?? "",
+            updateIntervalHours: interval
         )
     }
 
@@ -552,11 +600,38 @@ struct FetchError: Error {
         return line
     }
 
-    /// Парсинг XRAY_JSON: массив конфигов -> серверы со стабильными id
-    static func parseXrayJSON(_ data: Data) -> [SavedServer] {
-        guard let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return []
+    /// base64/base64url -> Data (весь body, допуская whitespace/переносы).
+    /// -_ заменяет на +/, паддинг добиваем.
+    static func base64Decode(_ data: Data) -> Data? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        return ShareLinkParser.base64Decode(text)
+    }
+
+    /// Парсинг тела подписки: XRAY_JSON-массив конфигов ИЛИ «классические»
+    /// share-ссылки (vless/trojan/ss/vmess/hysteria2) в base64/тексте.
+    /// Возвращает [] если формат не распознан.
+    static func parseSubscriptionData(_ data: Data) -> [SavedServer] {
+        // 1) XRAY_JSON: массив конфигов
+        if let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            return parseXrayConfigArray(array)
         }
+        // 2) Классические подписки:
+        //    a) тело как текст (строки со ссылками xxx://)
+        //    b) тело как base64 (весь body, допуская whitespace/переносы) -> текст со ссылками
+        if let text = String(data: data, encoding: .utf8) {
+            let items = parseShareLinks(text)
+            if !items.isEmpty { return items }
+        }
+        if let decoded = base64Decode(data),
+           let text = String(data: decoded, encoding: .utf8)
+        {
+            return parseShareLinks(text)
+        }
+        return []
+    }
+
+    /// XRAY_JSON: массив конфигов -> серверы со стабильными id
+    private static func parseXrayConfigArray(_ array: [[String: Any]]) -> [SavedServer] {
         var items: [SavedServer] = []
         for var config in array {
             let name = config["remarks"] as? String ?? "Сервер \(items.count + 1)"
@@ -571,6 +646,41 @@ struct FetchError: Error {
                   let jsonString = String(data: serialized, encoding: .utf8)
             else { continue }
             items.append(SavedServer(name: name, json: jsonString, desc: desc))
+        }
+        return items
+    }
+
+    /// Строки с share-ссылками (xxx://) -> серверы в формате Xray-конфига
+    private static func parseShareLinks(_ body: String) -> [SavedServer] {
+        var items: [SavedServer] = []
+        for line in body.split(whereSeparator: { $0.isNewline }) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.contains("://") else { continue }
+            guard let parsed = ShareLinkParser.parse(trimmed) else { continue }
+            let proxy = ShareLinkParser.proxyOutboundWithTag(parsed.proxyOutbound)
+            let config: [String: Any] = [
+                "remarks": parsed.name,
+                "outbounds": [
+                    proxy,
+                    ["tag": "direct", "protocol": "freedom", "settings": ["domainStrategy": "UseIPv4"]],
+                    ["tag": "block", "protocol": "blackhole"],
+                ],
+                "routing": [
+                    "rules": [
+                        ["type": "field", "network": "tcp,udp", "outboundTag": "proxy"],
+                    ],
+                ],
+                "inbounds": [[
+                    "tag": "tun",
+                    "port": 0,
+                    "protocol": "tun",
+                    "settings": ["mtu": 1500, "name": "utun9"],
+                ]],
+            ]
+            guard let serialized = try? JSONSerialization.data(withJSONObject: config),
+                  let jsonString = String(data: serialized, encoding: .utf8)
+            else { continue }
+            items.append(SavedServer(name: parsed.name, json: jsonString, desc: nil))
         }
         return items
     }
@@ -1131,6 +1241,7 @@ enum Theme {
 
 struct RootView: View {
     @StateObject private var vm = VM()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         TabView {
@@ -1143,6 +1254,18 @@ struct RootView: View {
         }
         .tint(Theme.accent)
         .environmentObject(vm)
+        .onAppear {
+            // Автообновление подписок при первом открытии
+            if vm.autoUpdateSubs {
+                vm.refreshStaleSubscriptions()
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            // Возврат в .active — обновляем устаревшие подписки
+            if newPhase == .active, vm.autoUpdateSubs {
+                vm.refreshStaleSubscriptions()
+            }
+        }
     }
 }
 
@@ -1730,6 +1853,10 @@ struct SettingsView: View {
                 Section {
                     Toggle("Автопереподключение", isOn: $vm.autoReconnect)
                     Text("Система будет автоматически поднимать VPN при обрыве")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle("Обновлять подписки при открытии", isOn: $vm.autoUpdateSubs)
+                    Text("Устаревшие подписки (старше интервала из profile-update-interval) обновляются автоматически")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

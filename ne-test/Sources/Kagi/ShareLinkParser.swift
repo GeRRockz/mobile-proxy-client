@@ -1,0 +1,467 @@
+import Foundation
+
+/// Парсер «классических» share-ссылок (vless/trojan/ss/vmess/hysteria2) в
+/// outbound-секцию конфига Xray. Чистый Foundation: компилируется без
+/// SwiftUI/NetworkExtension (можно юзать в тестах на Linux).
+///
+/// Форматы:
+/// - vless://uuid@host:port?params#name
+/// - trojan://password@host:port?params#name
+/// - ss://[base64url(method:password)|method:password]@host:port#name
+/// - vmess://base64(json v2rayN)
+/// - hysteria2://[auth@]host:port?params#name, hy2:// — то же самое
+///
+/// Имя сервера: из #fragment (URL-decoded), иначе host.
+enum ShareLinkParser {
+
+    /// proxyOutbound + tag "proxy" (для outbounds-массива готового конфига).
+    static func proxyOutboundWithTag(_ outbound: [String: Any]) -> [String: Any] {
+        var copy = outbound
+        copy["tag"] = "proxy"
+        return copy
+    }
+
+    /// Результат: имя сервера + готовая outbound-секция (settings/streamSettings).
+    static func parse(_ link: String) -> (name: String, proxyOutbound: [String: Any])? {
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("://") else { return nil }
+        // Схема сравниваем в нижнем регистре, но саму ссылку передаём как есть
+        // (uuid/пароли/ключи case-sensitive)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("vless://") {
+            return parseVless(trimmed)
+        } else if lower.hasPrefix("trojan://") {
+            return parseTrojan(trimmed)
+        } else if lower.hasPrefix("ss://") {
+            return parseSS(trimmed)
+        } else if lower.hasPrefix("vmess://") {
+            return parseVmess(trimmed)
+        } else if lower.hasPrefix("hysteria2://") || lower.hasPrefix("hy2://") {
+            return parseHysteria2(trimmed)
+        }
+        return nil
+    }
+
+    // MARK: - Вспомогательные
+
+    /// Разбивает "scheme://rest" на (scheme, rest) по первой "://".
+    private static func splitScheme(_ link: String) -> (scheme: String, rest: String)? {
+        guard let idx = link.range(of: "://") else { return nil }
+        let scheme = String(link[link.startIndex..<idx.lowerBound])
+        let rest = String(link[idx.upperBound...])
+        return (scheme, rest)
+    }
+
+    /// Фрагмент (#...) в конце ссылки, URL-decoded; "" если нет.
+    private static func fragment(_ link: String) -> String {
+        guard let hash = link.range(of: "#") else { return "" }
+        let raw = String(link[hash.upperBound...])
+        return raw.removingPercentEncoding ?? raw
+    }
+
+    /// Имя сервера: fragment, иначе host.
+    private static func nameFromLink(_ link: String, host: String) -> String {
+        let frag = fragment(link)
+        return frag.isEmpty ? host : frag
+    }
+
+    /// base64/base64url -> Data. Паддинг добиваем, -_ заменяем на +/.
+    static func base64Decode(_ raw: String) -> Data? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.replacingOccurrences(of: "-", with: "+")
+        s = s.replacingOccurrences(of: "_", with: "/")
+        if s.count % 4 != 0 {
+            s.append(String(repeating: "=", count: 4 - s.count % 4))
+        }
+        return Data(base64Encoded: s)
+    }
+
+    /// Запросы вида "?a=b&c=d" -> словарь (последнее значение побеждает).
+    private static func queryParams(_ link: String) -> [String: String] {
+        guard let q = link.range(of: "?") else { return [:] }
+        var query = String(link[q.upperBound...])
+        // Фрагмент не часть query
+        if let hash = query.range(of: "#") {
+            query = String(query[..<hash.lowerBound])
+        }
+        var params: [String: String] = [:]
+        for pair in query.split(separator: "&") {
+            guard let eq = pair.range(of: "=") else {
+                let key = String(pair)
+                if !key.isEmpty { params[key] = "" }
+                continue
+            }
+            let key = String(pair[..<eq.lowerBound])
+            let value = String(pair[eq.upperBound...])
+            params[key] = value
+        }
+        return params
+    }
+
+    /// Значение query-параметра с percent-decoding (если закодировано).
+    private static func param(_ params: [String: String], _ key: String) -> String {
+        guard let raw = params[key] else { return "" }
+        if raw.contains("%") {
+            return raw.removingPercentEncoding ?? raw
+        }
+        return raw
+    }
+
+    /// alpn="a,b" -> ["a","b"]
+    private static func alpnList(_ raw: String) -> [String] {
+        raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// ws/grpc/tcp настройки streamSettings по общим параметрам.
+    private static func wsGrpcTcpSettings(
+        network: String,
+        path: String,
+        host: String,
+        serviceName: String,
+        mode: String,
+        authority: String
+    ) -> [String: Any]? {
+        switch network {
+        case "ws":
+            var ws: [String: Any] = [:]
+            if !path.isEmpty { ws["path"] = path }
+            if !host.isEmpty { ws["headers"] = ["Host": host] }
+            return ws
+        case "grpc":
+            guard !serviceName.isEmpty else { return nil }
+            return ["serviceName": serviceName]
+        case "xhttp":
+            var x: [String: Any] = [:]
+            if !path.isEmpty { x["path"] = path }
+            if !host.isEmpty { x["host"] = host }
+            if !mode.isEmpty { x["mode"] = mode }
+            if !authority.isEmpty { x["authority"] = authority }
+            return x
+        default:
+            return nil
+        }
+    }
+
+    /// streamSettings целиком (network + security + tls/reality + ws/grpc/xhttp).
+    private static func streamSettings(
+        network: String,
+        security: String,
+        sni: String,
+        alpn: [String],
+        fingerprint: String,
+        pbk: String,
+        sid: String,
+        spx: String,
+        path: String,
+        host: String,
+        serviceName: String,
+        mode: String,
+        authority: String
+    ) -> [String: Any]? {
+        var stream: [String: Any] = ["network": network]
+        switch security {
+        case "tls":
+            stream["security"] = "tls"
+            var tls: [String: Any] = ["serverName": sni]
+            if !alpn.isEmpty { tls["alpn"] = alpn }
+            if !fingerprint.isEmpty { tls["fingerprint"] = fingerprint }
+            stream["tlsSettings"] = tls
+        case "reality":
+            stream["security"] = "reality"
+            var reality: [String: Any] = ["serverName": sni, "publicKey": pbk]
+            if !sid.isEmpty { reality["shortId"] = sid }
+            if !spx.isEmpty { reality["spiderX"] = spx }
+            if !fingerprint.isEmpty { reality["fingerprint"] = fingerprint }
+            stream["realitySettings"] = reality
+        default:
+            break
+        }
+        if let extra = wsGrpcTcpSettings(
+            network: network, path: path, host: host,
+            serviceName: serviceName, mode: mode, authority: authority
+        ) {
+            let key = network + "Settings"
+            stream[key] = extra
+        }
+        return stream
+    }
+
+    // MARK: - vless://
+
+    private static func parseVless(_ link: String) -> (name: String, proxyOutbound: [String: Any])? {
+        guard let parts = splitScheme(link) else { return nil }
+        guard let atIdx = parts.rest.range(of: "@") else { return nil }
+        let uuid = String(parts.rest[..<atIdx.lowerBound])
+        var hostPortPart = String(parts.rest[atIdx.upperBound...])
+        if let q = hostPortPart.range(of: "?") {
+            hostPortPart = String(hostPortPart[..<q.lowerBound])
+        }
+        guard let url = URL(string: "//" + hostPortPart),
+              let host = url.host, !host.isEmpty
+        else { return nil }
+        let port = url.port ?? 443
+        let params = queryParams(link)
+
+        let security = param(params, "security").lowercased()
+        let sni = param(params, "sni")
+        let fingerprint = param(params, "fp")
+        let pbk = param(params, "pbk")
+        let sid = param(params, "sid")
+        let spx = param(params, "spx")
+        let flow = param(params, "flow")
+        let network = param(params, "type").lowercased()
+        let path = param(params, "path")
+        let wsHost = param(params, "host")
+        let serviceName = param(params, "serviceName")
+        let mode = param(params, "mode")
+        let authority = param(params, "authority")
+        let alpn = alpnList(param(params, "alpn"))
+        let encryption = param(params, "encryption").lowercased()
+
+        var user: [String: Any] = [
+            "id": uuid,
+            "encryption": encryption.isEmpty ? "none" : encryption,
+        ]
+        if !flow.isEmpty { user["flow"] = flow }
+
+        var settings: [String: Any] = [
+            "vnext": [[
+                "address": host,
+                "port": port,
+                "users": [user],
+            ]]
+        ]
+        if let stream = streamSettings(
+            network: network.isEmpty ? "tcp" : network,
+            security: security,
+            sni: sni, alpn: alpn, fingerprint: fingerprint,
+            pbk: pbk, sid: sid, spx: spx,
+            path: path, host: wsHost, serviceName: serviceName,
+            mode: mode, authority: authority
+        ) {
+            settings["streamSettings"] = stream
+        }
+
+        let outbound: [String: Any] = ["protocol": "vless", "settings": settings]
+        return (nameFromLink(link, host: host), outbound)
+    }
+
+    // MARK: - trojan://
+
+    private static func parseTrojan(_ link: String) -> (name: String, proxyOutbound: [String: Any])? {
+        guard let parts = splitScheme(link) else { return nil }
+        guard let atIdx = parts.rest.range(of: "@") else { return nil }
+        let password = String(parts.rest[..<atIdx.lowerBound])
+        var hostPortPart = String(parts.rest[atIdx.upperBound...])
+        if let q = hostPortPart.range(of: "?") {
+            hostPortPart = String(hostPortPart[..<q.lowerBound])
+        }
+        guard let url = URL(string: "//" + hostPortPart),
+              let host = url.host, !host.isEmpty
+        else { return nil }
+        let port = url.port ?? 443
+        let params = queryParams(link)
+
+        let security = param(params, "security").lowercased()
+        let sni = param(params, "sni")
+        let fingerprint = param(params, "fp")
+        let network = param(params, "type").lowercased()
+        let path = param(params, "path")
+        let wsHost = param(params, "host")
+        let serviceName = param(params, "serviceName")
+        let alpn = alpnList(param(params, "alpn"))
+
+        var settings: [String: Any] = [
+            "servers": [[
+                "address": host,
+                "port": port,
+                "password": password,
+            ]]
+        ]
+        if let stream = streamSettings(
+            network: network.isEmpty ? "tcp" : network,
+            security: security,
+            sni: sni, alpn: alpn, fingerprint: fingerprint,
+            pbk: "", sid: "", spx: "",
+            path: path, host: wsHost, serviceName: serviceName,
+            mode: "", authority: ""
+        ) {
+            settings["streamSettings"] = stream
+        }
+
+        let outbound: [String: Any] = ["protocol": "trojan", "settings": settings]
+        return (nameFromLink(link, host: host), outbound)
+    }
+
+    // MARK: - ss:// (SIP002)
+
+    private static func parseSS(_ link: String) -> (name: String, proxyOutbound: [String: Any])? {
+        guard let parts = splitScheme(link) else { return nil }
+        let rest = parts.rest
+
+        // userinfo до "@", host:port после
+        guard let atIdx = rest.range(of: "@") else { return nil }
+        let userinfo = String(rest[..<atIdx.lowerBound])
+        let hostPort = String(rest[atIdx.upperBound...])
+
+        // method:password — userinfo может быть целиком base64url
+        var method = "", password = ""
+        if let decoded = base64Decode(userinfo),
+           let text = String(data: decoded, encoding: .utf8)
+        {
+            (method, password) = splitMethodPassword(text)
+        } else {
+            (method, password) = splitMethodPassword(userinfo)
+        }
+        guard !method.isEmpty, !password.isEmpty else { return nil }
+
+        // host:port (без "?"/"#")
+        var hostPortPart = hostPort
+        if let q = hostPortPart.range(of: "?") {
+            hostPortPart = String(hostPortPart[..<q.lowerBound])
+        }
+        guard let url = URL(string: "//" + hostPortPart),
+              let host = url.host, !host.isEmpty
+        else { return nil }
+        let port = url.port ?? 8388
+
+        let settings: [String: Any] = [
+            "servers": [[
+                "address": host,
+                "port": port,
+                "method": method,
+                "password": password,
+            ]]
+        ]
+        let outbound: [String: Any] = ["protocol": "shadowsocks", "settings": settings]
+        return (nameFromLink(link, host: host), outbound)
+    }
+
+    /// "method:password" -> (method, password); password может содержать ":".
+    private static func splitMethodPassword(_ s: String) -> (String, String) {
+        guard let colon = s.range(of: ":") else { return ("", "") }
+        return (String(s[..<colon.lowerBound]), String(s[colon.upperBound...]))
+    }
+
+    // MARK: - vmess://base64(json)
+
+    private static func parseVmess(_ link: String) -> (name: String, proxyOutbound: [String: Any])? {
+        guard let parts = splitScheme(link) else { return nil }
+        let raw = String(parts.rest.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let data = base64Decode(raw),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+
+        guard let add = json["add"] as? String, !add.isEmpty,
+              let port = (json["port"] as? String).flatMap({ Int($0) }) ?? (json["port"] as? Int)
+        else { return nil }
+        let id = json["id"] as? String ?? ""
+        guard !id.isEmpty else { return nil }
+        let aid = (json["aid"] as? String).flatMap({ Int($0) }) ?? (json["aid"] as? Int) ?? 0
+        let net = (json["net"] as? String ?? "tcp").lowercased()
+        let host = json["host"] as? String ?? ""
+        let path = json["path"] as? String ?? ""
+        let tls = (json["tls"] as? String ?? "").lowercased()
+        let sni = json["sni"] as? String ?? ""
+        let scy = json["scy"] as? String ?? "auto"
+        let ps = json["ps"] as? String ?? ""
+        let name = ps.isEmpty ? add : ps
+
+        let user: [String: Any] = [
+            "id": id,
+            "alterId": aid,
+            "security": scy.isEmpty ? "auto" : scy,
+        ]
+        var settings: [String: Any] = [
+            "vnext": [[
+                "address": add,
+                "port": port,
+                "users": [user],
+            ]]
+        ]
+
+        var stream: [String: Any] = ["network": net]
+        if tls == "tls" {
+            stream["security"] = "tls"
+            let tlsSettings: [String: Any] = ["serverName": sni.isEmpty ? host : sni]
+            stream["tlsSettings"] = tlsSettings
+        }
+        if let extra = wsGrpcTcpSettings(
+            network: net, path: path, host: host,
+            serviceName: "", mode: "", authority: ""
+        ) {
+            stream[net + "Settings"] = extra
+        }
+        settings["streamSettings"] = stream
+
+        let outbound: [String: Any] = ["protocol": "vmess", "settings": settings]
+        return (name, outbound)
+    }
+
+    // MARK: - hysteria2:// / hy2://
+
+    private static func parseHysteria2(_ link: String) -> (name: String, proxyOutbound: [String: Any])? {
+        guard let parts = splitScheme(link) else { return nil }
+        let rest = parts.rest
+
+        // [auth@]host:port
+        var hostPort = rest
+        var auth = ""
+        if let atIdx = rest.range(of: "@") {
+            auth = String(rest[..<atIdx.lowerBound])
+            hostPort = String(rest[atIdx.upperBound...])
+        }
+        var hostPortPart = hostPort
+        if let q = hostPortPart.range(of: "?") {
+            hostPortPart = String(hostPortPart[..<q.lowerBound])
+        }
+        guard let url = URL(string: "//" + hostPortPart),
+              let host = url.host, !host.isEmpty
+        else { return nil }
+        let port = url.port ?? 443
+        let params = queryParams(link)
+
+        let sni = param(params, "sni")
+        let insecure = param(params, "insecure") == "1"
+        let obfs = param(params, "obfs").lowercased()
+        let obfsPassword = param(params, "obfs-password")
+        let alpnRaw = param(params, "alpn")
+
+        var stream: [String: Any] = ["network": "hysteria"]
+        var hysteria: [String: Any] = ["version": 2]
+        if !auth.isEmpty { hysteria["auth"] = auth }
+        stream["hysteriaSettings"] = hysteria
+        stream["security"] = "tls"
+
+        var tls: [String: Any] = [
+            "serverName": sni.isEmpty ? host : sni,
+            "allowInsecure": insecure,
+        ]
+        let alpn = alpnRaw.isEmpty ? ["h3"] : alpnList(alpnRaw)
+        tls["alpn"] = alpn
+        stream["tlsSettings"] = tls
+
+        if obfs == "salamander" {
+            var finalmask: [String: Any] = [:]
+            var salamander: [String: Any] = ["type": "salamander"]
+            if !obfsPassword.isEmpty {
+                salamander["settings"] = ["password": obfsPassword]
+            }
+            finalmask["udp"] = [salamander]
+            stream["finalmask"] = finalmask
+        }
+
+        let settings: [String: Any] = [
+            "address": host,
+            "port": port,
+            "version": 2,
+        ]
+        let outbound: [String: Any] = [
+            "protocol": "hysteria",
+            "settings": settings,
+            "streamSettings": stream,
+        ]
+        return (nameFromLink(link, host: host), outbound)
+    }
+}
