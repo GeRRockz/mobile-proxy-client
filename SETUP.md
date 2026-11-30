@@ -65,14 +65,14 @@ swift sdk list   # должно показать: darwin
 ./core/scripts/build-ios.sh
 # результат: build/ios/TunnelCore.xcframework
 # скопировать в приложение:
-rm -rf ne-test/Frameworks/TunnelCore.xcframework
-cp -r build/ios/TunnelCore.xcframework ne-test/Frameworks/
+rm -rf apps/ios/Frameworks/TunnelCore.xcframework
+cp -r build/ios/TunnelCore.xcframework apps/ios/Frameworks/
 ```
 
 ## 7. Сборка IPA
 
 ```bash
-cd ne-test
+cd apps/ios
 xtool dev build --ipa          # НЕ release: release-конфиг swiftbuild собирает пустые dylib/артефакты
 ./scripts/patch-ipa.sh xtool/NETest.ipa
 # результат: xtool/NETest-<дата>.ipa (с иконкой CFBundleIcons и уникальной версией)

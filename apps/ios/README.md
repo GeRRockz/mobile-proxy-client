@@ -20,7 +20,7 @@
 
 ```bash
 export PATH="$HOME/bin:$HOME/swift/usr/bin:$PATH"
-cd ne-test
+cd apps/ios
 xtool dev build --configuration release --ipa
 # результат: bundle/Kagi.ipa (неподписанный)
 ```

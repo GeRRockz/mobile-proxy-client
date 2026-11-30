@@ -1,8 +1,8 @@
 # Сборки и артефакты
 build/
-ne-test/.build/
-ne-test/xtool/
-ne-test/Frameworks/TunnelCore.xcframework/
+apps/ios/.build/
+apps/ios/xtool/
+apps/ios/Frameworks/TunnelCore.xcframework/
 *.ipa
 
 # Go

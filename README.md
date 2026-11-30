@@ -4,7 +4,7 @@ iOS-клиент VPN с мультипротокольными ядрами. С�
 
 ## Стек
 
-- **SwiftUI** — UI приложения (`ne-test/Sources/NETest/`)
+- **SwiftUI** — UI приложения (`apps/ios/Sources/Kagi/`)
 - **Network Extension (PacketTunnel)** — системный VPN-туннель
 - **Xray-core** — ядро, обёрнутое в Go-библиотеку (`core/`), собирается в XCFramework
 - **xtool** — кросс-сборка IPA на Linux, патч `-all_load` для app extensions (`patches/`)
@@ -13,7 +13,7 @@ iOS-клиент VPN с мультипротокольными ядрами. С�
 
 | Путь | Назначение |
 |------|------------|
-| `ne-test/` | SwiftUI-приложение: главная, серверы, настройки; PacketTunnel-провайдер |
+| `apps/ios/` | SwiftUI-приложение: главная, серверы, настройки; PacketTunnel-провайдер |
 | `core/` | Go-обёртка над Xray-core (c-archive → XCFramework) |
 | `core/scripts/build-ios.sh` | Кросс-сборка ядра на Linux |
 | `patches/` | Патч xtool |
