@@ -166,6 +166,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler(Data("pong".utf8))
         }
         logTunnelEvent("handleAppMessage")
+        // Наблюдаемый side-эффект доставки: сообщение дошло — ядро перезапустится,
+        // пользователь увидит краткий просад трафика (os_log в нашей подписи мёртв)
+        if let config = savedConfig {
+            restartXray(config: config)
+        }
     }
     
     private func handleNetworkPathChange() {
