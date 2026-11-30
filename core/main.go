@@ -210,7 +210,8 @@ func startXray(configJSON *C.char) *C.char {
 
 // startXrayInternal запускает экземпляр Xray из JSON-конфига cfg
 // (cfg должен быть уже нормализован через normalizeXHTTP).
-// startXray и startNaiveTunnel (naive.go) пользуются одной точкой входа.
+// startXray и startNaiveTunnel / startMieruTunnel (naive.go / mieru.go)
+// пользуются одной точкой входа.
 func startXrayInternal(cfg string) error {
 	mu.Lock()
 	defer mu.Unlock()
@@ -238,6 +239,7 @@ func startXrayInternal(cfg string) error {
 //export stopXray
 func stopXray() {
 	naiveStop()
+	mieruStop()
 	mu.Lock()
 	defer mu.Unlock()
 	if instance != nil {

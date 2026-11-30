@@ -12,6 +12,9 @@ import Foundation
 /// - hysteria2://[auth@]host:port?params#name, hy2:// — то же самое
 /// - naive+https://user:pass@host[:port], naive://user:pass@host[:port] —
 ///   профиль naive (parseNaiveLink, обёртка {"naive":{...}} вместо outbound)
+/// - mierus://user:pass@host?profile=..&port=..&protocol=.. — простой профиль
+///   mieru; mieru://base64 — полный конфиг (parseMieruLink, обёртка
+///   {"mieru":{"url":...}} вместо outbound)
 ///
 /// Имя сервера: из #fragment (URL-decoded), иначе host.
 enum ShareLinkParser {
@@ -516,6 +519,43 @@ enum ShareLinkParser {
                 "password": password,
             ],
             "remarks": host,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
+              let json = String(data: data, encoding: .utf8)
+        else { return nil }
+        return json
+    }
+
+    // MARK: - mieru:// / mierus://
+
+    /// mierus://user:pass@host?profile=..&port=..&protocol=.. (человекочитаемый
+    /// профиль) и mieru://base64 (полный ClientConfig) -> JSON-обёртка профиля
+    /// mieru: {"mieru":{"url":...},"remarks":name}. Имя — #fragment
+    /// (percent-decoded), иначе "Mieru". Fragment срезается ДО сохранения:
+    /// для mieru:// всё после схемы — base64, "#..." в ядре сломал бы декод.
+    /// В отличие от parse(), возвращает не outbound, а готовую обёртку
+    /// (Xray-конфиг из неё строит ядро, startMieruTunnel). nil — не mieru-ссылка.
+    static func parseMieruLink(_ link: String) -> String? {
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("mierus://") || lower.hasPrefix("mieru://") else { return nil }
+
+        // Fragment "#..." срезаем: он не входит ни в профиль, ни в base64
+        var urlPart = trimmed
+        var name = "Mieru"
+        if let hash = urlPart.range(of: "#") {
+            let fragment = String(urlPart[hash.upperBound...])
+            urlPart = String(urlPart[..<hash.lowerBound])
+            if let decoded = fragment.removingPercentEncoding, !decoded.isEmpty {
+                name = decoded
+            } else if !fragment.isEmpty {
+                name = fragment
+            }
+        }
+
+        let wrapper: [String: Any] = [
+            "mieru": ["url": urlPart],
+            "remarks": name,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
               let json = String(data: data, encoding: .utf8)

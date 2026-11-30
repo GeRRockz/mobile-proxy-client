@@ -99,12 +99,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
 
                 let isNaive = config.contains("\"naive\"")
+                let isMieru = config.contains("\"mieru\"")
 
                 let errStr: String? = config.withCString { cstr in
                     let err: UnsafeMutablePointer<CChar>?
-                    if isNaive {
+                    if isNaive || isMieru {
                         var errOut: UnsafeMutablePointer<CChar>? = nil
-                        let res = startNaiveTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                        let res: UnsafeMutablePointer<CChar>?
+                        if isMieru {
+                            res = startMieruTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                        } else {
+                            res = startNaiveTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                        }
                         if let res { freeString(res) }
                         err = errOut
                     } else {
@@ -188,11 +194,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func restartXray(config: String) {
         os_log("restarting xray due to network change", log: log, type: .default)
 
-        // Сохранённый конфиг может быть naive-обёрткой: startXray её не примет,
-        // поэтому глушим и поднимаем через naive-точки входа
+        // Сохранённый конфиг может быть обёрткой naive/mieru: startXray её
+        // не примет, поэтому глушим и поднимаем через профильные точки входа
         let isNaive = config.contains("\"naive\"")
-        if isNaive {
-            stopNaive()
+        let isMieru = config.contains("\"mieru\"")
+        if isNaive || isMieru {
+            if isMieru {
+                stopMieru()
+            } else {
+                stopNaive()
+            }
         } else {
             stopXray()
         }
@@ -200,9 +211,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // Перезапуск с тем же конфигом; C-API потокобезопасен, Swift-состояние не мутируется
         let errStr: String? = config.withCString { cstr in
             let err: UnsafeMutablePointer<CChar>?
-            if isNaive {
+            if isNaive || isMieru {
                 var errOut: UnsafeMutablePointer<CChar>? = nil
-                let res = startNaiveTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                let res: UnsafeMutablePointer<CChar>?
+                if isMieru {
+                    res = startMieruTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                } else {
+                    res = startNaiveTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                }
                 if let res { freeString(res) }
                 err = errOut
             } else {

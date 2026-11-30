@@ -114,9 +114,10 @@ struct ServerItem: Identifiable {
     let configJSON: String
     let desc: String?
 
-    /// Протокол для бейджа: "naive" для обёртки, иначе первый outbound != freedom/blackhole.
+    /// Протокол для бейджа: "naive"/"mieru" для обёрток, иначе первый outbound != freedom/blackhole.
     var protocolName: String {
         if configJSON.contains("\"naive\"") { return "naive" }
+        if configJSON.contains("\"mieru\"") { return "mieru" }
         guard let data = configJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let outbounds = root["outbounds"] as? [[String: Any]] else { return "xray" }
@@ -467,7 +468,8 @@ struct FetchError: Error {
     }
 
     /// Одиночная share-ссылка (vless://, trojan://, ss://, vmess://, hysteria2://, hy2://,
-    /// naive+https://, naive://) -> сервер в подписке «Вручную». false + errorText — ссылка не распознана.
+    /// naive+https://, naive://, mieru://, mierus://) -> сервер в подписке
+    /// «Вручную». false + errorText — ссылка не распознана.
     func addServerFromLink(_ link: String) -> Bool {
         guard let server = Self.makeSavedServerFromShareLink(link) else {
             errorText = "Не удалось распознать ссылку"
@@ -819,7 +821,7 @@ struct FetchError: Error {
     }
 
     /// Парсинг тела подписки: XRAY_JSON-массив конфигов ИЛИ «классические»
-    /// share-ссылки (vless/trojan/ss/vmess/hysteria2/naive) в base64/тексте.
+    /// share-ссылки (vless/trojan/ss/vmess/hysteria2/naive/mieru) в base64/тексте.
     /// Возвращает [] если формат не распознан.
     static func parseSubscriptionData(_ data: Data) -> [SavedServer] {
         // 1) XRAY_JSON: массив конфигов
@@ -862,12 +864,14 @@ struct FetchError: Error {
 
     /// Share-ссылка -> сервер. vless/trojan/ss/vmess/hysteria2 -> полный
     /// Xray-конфиг с proxy/direct/block + routing + tun-inbound;
-    /// naive+https:// / naive:// -> JSON-обёртка {"naive":{...}} (Xray-конфиг
-    /// из неё строит ядро, startNaiveTunnel).
+    /// naive+https:// / naive:// -> JSON-обёртка {"naive":{...}};
+    /// mieru:// / mierus:// -> JSON-обёртка {"mieru":{...}} (Xray-конфиг
+    /// из неё строит ядро, startNaiveTunnel / startMieruTunnel).
     /// nil — ссылка не распознана.
     private static func makeSavedServerFromShareLink(_ link: String) -> SavedServer? {
-        // naive-профили: конфиг остаётся обёрткой, tun-inbound не инъектируем
-        if let wrapperJSON = ShareLinkParser.parseNaiveLink(link) {
+        // naive- и mieru-профили: конфиг остаётся обёрткой, tun-inbound не инъектируем
+        let wrapperJSON = ShareLinkParser.parseNaiveLink(link) ?? ShareLinkParser.parseMieruLink(link)
+        if let wrapperJSON {
             var name = "Naive"
             if let data = wrapperJSON.data(using: .utf8),
                let wrapper = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1258,7 +1262,7 @@ struct FetchError: Error {
         tcp: Bool
     ) async -> (Int, String?) {
         var tcp = tcp
-        if configJSON.contains("\"naive\"") { tcp = true }
+        if configJSON.contains("\"naive\"") || configJSON.contains("\"mieru\"") { tcp = true }
         if tcp, let target = Self.tcpTarget(from: configJSON), !target.udpOnly {
             return await Self.tcpPing(address: target.address, port: target.port)
         }
@@ -1274,7 +1278,9 @@ struct FetchError: Error {
     }
 
     /// Адрес и порт для TCPing: naive-обёртка {"naive":{server,port}} (пингуем
-    /// сам naive-сервер) либо первый не-freedom/blackhole outbound из конфига Xray.
+    /// сам naive-сервер), mieru-обёртка {"mieru":{url}} — только mierus://
+    /// (host + порт из query "port"; mieru:// — base64-конфиг, TCPing недоступен),
+    /// либо первый не-freedom/blackhole outbound из конфига Xray.
     /// udpOnly = true (hysteria) — TCPing неприменим, только ядро.
     nonisolated private static func tcpTarget(from configJSON: String) -> (address: String, port: Int, udpOnly: Bool)? {
         if let data = configJSON.data(using: .utf8),
@@ -1284,6 +1290,22 @@ struct FetchError: Error {
            let port = naive["port"] as? Int, port > 0
         {
             return (server, port, false)
+        }
+        // Обёртка mieru: TCPing только для mierus:// — host и порт из query "port".
+        // Порт не задан или диапазон ("8000-9000") — TCPing недоступен.
+        if let data = configJSON.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+           let mieru = root["mieru"] as? [String: Any],
+           let urlStr = mieru["url"] as? String, !urlStr.isEmpty
+        {
+            guard urlStr.lowercased().hasPrefix("mierus://") else { return nil }
+            guard let comps = URLComponents(string: urlStr),
+                  let host = comps.host, !host.isEmpty,
+                  let items = comps.queryItems,
+                  let portStr = items.first(where: { $0.name == "port" })?.value,
+                  let port = Int(portStr), port > 0, port <= 65535
+            else { return nil }
+            return (host, port, false)
         }
         guard
             let data = configJSON.data(using: .utf8),
@@ -1480,9 +1502,10 @@ struct FetchError: Error {
             return
         }
         // Маршрутизация/DNS: трансформируем конфиг ядром (prepareXrayConfig).
-        // naive-профили (обёртка {"naive":{...}}) не трогаем: ядро само построит
-        // Xray-конфиг из обёртки (startNaiveTunnel внутри туннеля).
-        if !config.contains("\"naive\"") {
+        // naive- и mieru-профили (обёртки {"naive":{...}} / {"mieru":{...}})
+        // не трогаем: ядро само построит Xray-конфиг из обёртки
+        // (startNaiveTunnel / startMieruTunnel внутри туннеля).
+        if !config.contains("\"naive\"") && !config.contains("\"mieru\"") {
             let prepared = Self.prepareConfig(config, routingDNS: routingDNS, isAuto: isAutoSelected)
             if let err = prepared.error {
                 errorText = err
@@ -1652,6 +1675,7 @@ struct ProtocolBadge: View {
     private var color: Color {
         switch name {
         case "naive": return .orange
+        case "mieru": return .teal
         case "vless": return .blue
         case "vmess": return .cyan
         case "trojan": return .green
@@ -2212,7 +2236,7 @@ struct ServersView: View {
         let text = newSubURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let lower = text.lowercased()
-        let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://", "naive://", "naive+https://"]
+        let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://", "naive://", "naive+https://", "mieru://", "mierus://"]
         if shareSchemes.contains(where: { lower.hasPrefix($0) }) {
             if vm.addServerFromLink(text) {
                 newSubURL = ""
@@ -2222,7 +2246,7 @@ struct ServersView: View {
                 newSubURL = ""
             }
         } else {
-            vm.errorText = "Введите URL подписки или ссылку сервера (vless://, naive+https://…)"
+            vm.errorText = "Введите URL подписки или ссылку сервера (vless://, naive+https://, mierus://…)"
         }
     }
 

@@ -441,7 +441,7 @@ func startNaiveTunnel(wrapperJSON *C.char, errOut **C.char) *C.char {
 		return nil
 	}
 
-	raw, err := json.Marshal(naiveXrayConfig(host, port))
+	raw, err := json.Marshal(tunnelSocksXrayConfig(host, port, false))
 	if err != nil {
 		naiveStop()
 		*errOut = C.CString(shortError("startNaiveTunnel: " + err.Error()))
@@ -456,13 +456,24 @@ func startNaiveTunnel(wrapperJSON *C.char, errOut **C.char) *C.char {
 	return C.CString("ok")
 }
 
-// naiveXrayConfig — Xray-конфиг туннеля naive: TUN-инбаунд (utun9, sniffing
-// routeOnly) + SOCKS5-outbound на локальный адаптер (tag "proxy"), freedom
-// ("direct"), blackhole ("block") и dns-out, перехват TUN-DNS (:53 tcp,udp)
-// в dns-out первым правилом, затем блокировка прочего UDP (QUIC и т.п. —
-// naive-путь TCP-only: SOCKS5 без UDP ASSOCIATE, сервер только HTTP/2),
-// terminal-правило tcp,udp -> proxy, DNS-over-HTTPS Cloudflare в IPv4.
-func naiveXrayConfig(socksHost string, socksPort int) map[string]any {
+// tunnelSocksXrayConfig — протокольно-нейтральный Xray-конфиг туннеля для
+// локальных SOCKS5-адаптеров (naive и mieru): TUN-инбаунд (utun9, sniffing
+// routeOnly) + SOCKS5-outbound на адаптер (tag "proxy"), freedom ("direct"),
+// blackhole ("block") и dns-out, перехват TUN-DNS (:53 tcp,udp) в dns-out
+// первым правилом, terminal-правило tcp,udp -> proxy, DNS-over-HTTPS
+// Cloudflare в IPv4. Параметр udpProxy:
+// false (naive — сервер HTTP/2, путь TCP-only): вторым правилом весь
+// прочий UDP (QUIC и т.п.) глушится в block;
+// true (mieru — адаптер обслуживает UDP ASSOCIATE): правило block для UDP
+// не добавляется, UDP уходит в proxy по terminal-правилу.
+func tunnelSocksXrayConfig(socksHost string, socksPort int, udpProxy bool) map[string]any {
+	rules := []any{
+		map[string]any{"type": "field", "inboundTag": []any{"tun"}, "port": "53", "network": "tcp,udp", "outboundTag": "dns-out"},
+	}
+	if !udpProxy {
+		rules = append(rules, map[string]any{"type": "field", "network": "udp", "outboundTag": "block"})
+	}
+	rules = append(rules, map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "proxy"})
 	return map[string]any{
 		"inbounds": []any{
 			map[string]any{
@@ -491,13 +502,7 @@ func naiveXrayConfig(socksHost string, socksPort int) map[string]any {
 			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"domainStrategy": "UseIPv4"}},
 			map[string]any{"tag": "block", "protocol": "blackhole"},
 		},
-		"routing": map[string]any{
-			"rules": []any{
-				map[string]any{"type": "field", "inboundTag": []any{"tun"}, "port": "53", "network": "tcp,udp", "outboundTag": "dns-out"},
-				map[string]any{"type": "field", "network": "udp", "outboundTag": "block"},
-				map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "proxy"},
-			},
-		},
+		"routing": map[string]any{"rules": rules},
 		"dns": map[string]any{
 			"servers": []any{
 				map[string]any{"address": "https://1.1.1.1/dns-query", "queryStrategy": "UseIPv4"},
