@@ -2231,13 +2231,16 @@ struct ServersView: View {
         }
     }
 
+    /// Схемы share-ссылок для поля ввода и вставки из буфера (единый список,
+    /// чтобы диспетчеризация и paste не расходились).
+    private static let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://", "naive://", "naive+https://", "mieru://", "mierus://"]
+
     /// Диспетчеризация поля ввода: share-ссылка -> «Вручную», http(s) -> подписка
     private func addSubscriptionFromField() {
         let text = newSubURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let lower = text.lowercased()
-        let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://", "naive://", "naive+https://", "mieru://", "mierus://"]
-        if shareSchemes.contains(where: { lower.hasPrefix($0) }) {
+        if Self.shareSchemes.contains(where: { lower.hasPrefix($0) }) {
             if vm.addServerFromLink(text) {
                 newSubURL = ""
             }
@@ -2251,14 +2254,19 @@ struct ServersView: View {
     }
 
     private func pasteFromClipboard() {
-        guard let text = UIPasteboard.general.string,
-              let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
-              url.scheme?.hasPrefix("http") == true
-        else {
-            vm.errorText = "В буфере нет URL подписки"
+        let trimmed = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else {
+            vm.errorText = "Буфер обмена пуст"
             return
         }
-        newSubURL = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let isSubscription = trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
+        let isShareLink = Self.shareSchemes.contains(where: { lower.hasPrefix($0) })
+        guard isSubscription || isShareLink else {
+            vm.errorText = "В буфере нет URL подписки или ссылки сервера"
+            return
+        }
+        newSubURL = trimmed
         vm.errorText = nil
     }
 
