@@ -101,6 +101,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return String(cString: v)
                 }()
                 logger.info("xray started, version \(version, privacy: .public)")
+                let memStats: String = {
+                    guard let s = coreMemStats() else { return "unknown" }
+                    defer { freeString(s) }
+                    return String(cString: s)
+                }()
+                logger.info("core mem stats: \(memStats, privacy: .public)")
                 handler(nil)
             }
         }

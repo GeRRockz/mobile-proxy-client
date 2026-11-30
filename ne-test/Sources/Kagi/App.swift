@@ -151,6 +151,12 @@ struct FetchError: Error {
     static let manualSubID = UUID(uuidString: "00000000-0000-0000-0000-0000000000B0")!
 
     @Published var vpnStatus: NEVPNStatus = .invalid
+    /// Баннер «конфиг изменился при работающем туннеле» (смена сервера на лету)
+    @Published var pendingReconnect = false
+    /// id сервера, чей конфиг реально работает в туннеле; nil — туннель не поднят/не наш
+    @Published private(set) var activeServerID: UUID?
+    /// Армер автоперезапуска: ставится только в reconnect(), ждёт .disconnected
+    @Published private var restartAfterStop = false
     @Published var subs: [Subscription] = [] {
         didSet { saveSubs() }
     }
@@ -207,6 +213,10 @@ struct FetchError: Error {
 
     private var manager: NETunnelProviderManager?
     private var pingGeneration = 0
+    /// Поколение асинхронного запуска: completion устаревшего старта игнорируется
+    private var startGeneration = 0
+    /// Идёт асинхронный save/load/start — повторный вход в start запрещён
+    private(set) var starting = false
 
     /// Плоский список серверов из всех подписок (ping, сортировка, валидация выбора)
     var servers: [ServerItem] {
@@ -331,6 +341,10 @@ struct FetchError: Error {
     func refresh() {
         if let mgr = manager {
             vpnStatus = mgr.connection.status
+        }
+        if vpnStatus == .disconnected, restartAfterStop {
+            restartAfterStop = false
+            start()
         }
     }
 
@@ -570,16 +584,34 @@ struct FetchError: Error {
                 return
             }
             var sub = subs[index]
-            // Сохраняем id серверов по имени, чтобы выбор и пинги пережили обновление
-            let oldIDByName = Dictionary(
-                sub.servers.map { ($0.name, $0.id) },
+            // Сохраняем id серверов, чтобы выбор и пинги пережили обновление.
+            // Проход 1: точное совпадение json; проход 2: по имени. id не переиспользуются.
+            var usedOldIDs = Set<UUID>()
+            var newItems = items
+            // Проход 1: новым серверам с точным совпадением json — с незанятым старым id.
+            // Ограничение: при дублирующемся json у старых серверов oldIDByJSON хранит
+            // только первый id — допустимо; уникальные конфиги переносятся корректно.
+            let oldIDByJSON = Dictionary(
+                sub.servers.map { ($0.json, $0.id) },
                 uniquingKeysWith: { first, _ in first }
             )
-            var newItems = items
             for i in newItems.indices {
-                if let oldID = oldIDByName[newItems[i].name] {
-                    newItems[i].id = oldID
-                }
+                guard let oldID = oldIDByJSON[newItems[i].json],
+                      !usedOldIDs.contains(oldID) else { continue }
+                newItems[i].id = oldID
+                usedOldIDs.insert(oldID)
+            }
+            // Проход 2: оставшимся — по имени, тоже без переиспользования id
+            let remainingOld = sub.servers.filter { !usedOldIDs.contains($0.id) }
+            let oldIDByName = Dictionary(
+                remainingOld.map { ($0.name, $0.id) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for i in newItems.indices where !usedOldIDs.contains(newItems[i].id) {
+                guard let oldID = oldIDByName[newItems[i].name],
+                      !usedOldIDs.contains(oldID) else { continue }
+                newItems[i].id = oldID
+                usedOldIDs.insert(oldID)
             }
             sub.title = headers.title
             sub.info = headers.info
@@ -1010,6 +1042,10 @@ struct FetchError: Error {
     /// Устанавливает выбранный сервер и сохраняет его id в UserDefaults
     private func setSelected(_ id: UUID?) {
         selectedID = id
+        if isConnected || isTransitioning {
+            // Баннер только если выбор расходится с реально работающим конфигом
+            pendingReconnect = id != activeServerID
+        }
         if let id {
             UserDefaults.standard.set(id.uuidString, forKey: "selectedServerID")
         } else {
@@ -1310,29 +1346,53 @@ struct FetchError: Error {
     }
 
     func toggle() {
+        if starting { return }
         if isConnected || isTransitioning {
-            // Ручное выключение: сначала сохраняем снятие onDemand,
-            // иначе система сразу поднимет туннель обратно
-            if let mgr = manager {
-                mgr.isOnDemandEnabled = false
-                mgr.onDemandRules = nil
-                mgr.saveToPreferences { [weak self] error in
-                    Task { @MainActor in
-                        if let error {
-                            self?.errorText = "save error: \(error.localizedDescription)"
-                        }
-                        // Туннель останавливаем в любом случае
-                        mgr.connection.stopVPNTunnel()
-                        self?.refresh()
-                    }
-                }
-            }
+            // Явное отключение не должно переподключаться
+            pendingReconnect = false
+            restartAfterStop = false
+            activeServerID = nil
+            stopTunnel()
         } else {
             start()
         }
     }
 
+    /// Переподключение к конфигу выбранного сервера: если туннель работает —
+    /// армим автоперезапуск и останавливаем, иначе просто стартуем
+    func reconnect() {
+        if starting { return }
+        if isConnected {
+            restartAfterStop = true
+            stopTunnel()
+        } else {
+            start()
+        }
+    }
+
+    /// Ручное выключение: сначала сохраняем снятие onDemand,
+    /// иначе система сразу поднимет туннель обратно
+    private func stopTunnel() {
+        guard let mgr = manager else { return }
+        mgr.isOnDemandEnabled = false
+        mgr.onDemandRules = nil
+        mgr.saveToPreferences { [weak self] error in
+            Task { @MainActor in
+                if let error {
+                    self?.errorText = "save error: \(error.localizedDescription)"
+                }
+                // Туннель останавливаем в любом случае
+                mgr.connection.stopVPNTunnel()
+                self?.refresh()
+            }
+        }
+    }
+
     func start() {
+        startGeneration += 1
+        let gen = startGeneration
+        // До успеха активного конфига нет
+        activeServerID = nil
         var config: String
         let name: String
         if isAutoSelected {
@@ -1374,22 +1434,35 @@ struct FetchError: Error {
         mgr.isOnDemandEnabled = autoReconnect
         mgr.onDemandRules = autoReconnect ? [NEOnDemandRuleConnect()] : nil
 
+        starting = true
+        // id выбранного сервера на момент сборки конфига — станет activeServerID при успехе
+        let serverID = selectedID
         let box = UnsafeBox(value: mgr)
         mgr.saveToPreferences { [weak self] error in
             let errText = error?.localizedDescription
             Task { @MainActor in
                 guard let self else { return }
+                guard gen == self.startGeneration else { return }
                 if let errText {
+                    // saveToPreferences не удался — цепочка завершается здесь
+                    self.starting = false
                     self.errorText = "save error: \(errText)"
                     return
                 }
                 box.value.loadFromPreferences { _ in
                     Task { @MainActor in
+                        guard gen == self.startGeneration else { return }
                         do {
                             try box.value.connection.startVPNTunnel()
+                            self.starting = false
+                            self.restartAfterStop = false
+                            self.activeServerID = serverID
+                            // Баннер, если за время асинхронного окна выбор сменился
+                            self.pendingReconnect = self.selectedID != serverID
                             self.manager = box.value
                             self.refresh()
                         } catch {
+                            self.starting = false
                             self.errorText = "start error: \(error.localizedDescription)"
                         }
                     }
@@ -1588,6 +1661,19 @@ struct HomeView: View {
                         .foregroundStyle(.red)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
+                }
+
+                if vm.isConnected, vm.pendingReconnect {
+                    HStack {
+                        Text("Выбран другой сервер — туннель работает со старым конфигом")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Переподключить") {
+                            vm.reconnect()
+                        }
+                    }
+                    .padding(.horizontal)
                 }
 
                 Spacer()

@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +25,7 @@ import (
 )
 
 var (
-	mu      sync.Mutex
+	mu       sync.Mutex
 	instance *core.Instance
 )
 
@@ -194,6 +196,11 @@ func normalizeXHTTP(configJSON string) string {
 //
 //export startXray
 func startXray(configJSON *C.char) *C.char {
+	// Мягкий лимит памяти Go-runtime (не heap-only и не RSS-процесса):
+	// 40 МБ + агрессивный GC. Native-память расширения в лимит не входит.
+	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(40 << 20)
+
 	mu.Lock()
 	defer mu.Unlock()
 	if instance != nil {
@@ -248,6 +255,13 @@ func xrayVersion() *C.char {
 	return C.CString(v)
 }
 
+// coreMemStats возвращает JSON со статистикой памяти runtime (освобождается через freeString).
+//
+//export coreMemStats
+func coreMemStats() *C.char {
+	return C.CString(memStatsJSON())
+}
+
 // freeString освобождает строку, возвращённую из Go.
 //
 //export freeString
@@ -256,3 +270,20 @@ func freeString(s *C.char) {
 }
 
 func main() {}
+
+// memStatsJSON — runtime.MemStats + число горутин, JSON.
+func memStatsJSON() string {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	out, _ := json.Marshal(map[string]any{
+		"heapAlloc":    m.HeapAlloc,
+		"heapSys":      m.HeapSys,
+		"heapIdle":     m.HeapIdle,
+		"stackSys":     m.StackSys,
+		"sys":          m.Sys,
+		"numGC":        m.NumGC,
+		"pauseTotalNs": m.PauseTotalNs,
+		"goroutines":   runtime.NumGoroutine(),
+	})
+	return string(out)
+}
