@@ -166,6 +166,8 @@ struct FetchError: Error {
     @Published var addingSub = false
     @Published var refreshingSubID: UUID?
     @Published var errorText: String?
+    /// Журнал событий туннеля из расширения (fetchTunnelLog); при не-nil показывается sheet'ом
+    @Published var tunnelLogText: String?
     /// Результаты ping-check: serverID -> миллисекунды, -1 = ошибка
     @Published var pings: [UUID: Int] = [:]
     /// Тексты ошибок ping-check для серверов с ms == -1
@@ -1385,6 +1387,36 @@ struct FetchError: Error {
         }
     }
 
+    // MARK: Диагностика туннеля
+
+    /// Журнал событий расширения: запрос через sendProviderMessage (os_log расширения недоступен).
+    /// Результат — в tunnelLogText (показывает sheet), ошибки — в errorText.
+    func fetchTunnelLog() {
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            errorText = "Сессия туннеля недоступна"
+            return
+        }
+        guard session.status == .connected else {
+            errorText = "Требуется подключение"
+            return
+        }
+        do {
+            try session.sendProviderMessage(Data("log".utf8)) { [weak self] data in
+                let text = data.flatMap { String(data: $0, encoding: .utf8) }
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let text, !text.isEmpty {
+                        self.tunnelLogText = text
+                    } else {
+                        self.errorText = "Расширение не ответило на запрос журнала"
+                    }
+                }
+            }
+        } catch {
+            errorText = "Не удалось запросить журнал: \(error.localizedDescription)"
+        }
+    }
+
     /// Ручное выключение: сначала сохраняем снятие onDemand,
     /// иначе система сразу поднимет туннель обратно
     private func stopTunnel() {
@@ -1430,6 +1462,12 @@ struct FetchError: Error {
         if routingDNS.needsGeoData,
            geo.appGroupAvailable, !geo.isReady {
             errorText = "Сначала загрузите геобазы в настройках"
+            return
+        }
+        // «Свой сервер» DNS: пустой адрес даст глухую ошибку резолвинга в ядре — ловим до запуска
+        if routingDNS.remoteDNSPreset == "custom",
+           routingDNS.customDNSAddress.trimmingCharacters(in: .whitespaces).isEmpty {
+            errorText = "Укажите адрес DNS-сервера"
             return
         }
         // Маршрутизация/DNS: трансформируем конфиг ядром (prepareXrayConfig).
@@ -2352,6 +2390,36 @@ private struct QRScannerSheet: View {
 
 // MARK: - Настройки
 
+/// Sheet с журналом туннеля: моноширинный selectable текст + копирование в буфер
+private struct TunnelLogSheet: View {
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text)
+                    .font(.system(.footnote, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .navigationTitle("Журнал туннеля")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Копировать") {
+                        UIPasteboard.general.string = text
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject private var vm: VM
     @ObservedObject var geo: GeoDataManager
@@ -2439,6 +2507,23 @@ struct SettingsView: View {
         }
     }
 
+    /// Секция «Диагностика»: журнал событий туннеля из расширения (sendProviderMessage).
+    /// Кнопка активна только при подключённом туннеле — расширение живёт, пока он работает.
+    @ViewBuilder
+    private var diagnosticsSection: some View {
+        Section("Диагностика") {
+            Button("Журнал туннеля") {
+                vm.fetchTunnelLog()
+            }
+            .disabled(vm.vpnStatus != .connected)
+            if vm.vpnStatus != .connected {
+                Text("Требуется подключение")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -2519,6 +2604,15 @@ struct SettingsView: View {
                                 .autocapitalization(.none)
                                 .disableAutocorrection(true)
                                 .font(.system(.footnote, design: .monospaced))
+                            if vm.routingDNS.customDNSAddress.trimmingCharacters(in: .whitespaces).isEmpty {
+                                Text("Укажите адрес: IP (9.9.9.9) или DoH/DoT URL")
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            } else {
+                                Text("IP (9.9.9.9) или DoH/DoT URL")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Toggle("Раздельный DNS (RU → Яндекс)", isOn: $vm.routingDNS.splitDNS)
                         Text("RU-домены резолвятся через 77.88.8.8, остальные — через выбранный сервер")
@@ -2527,6 +2621,7 @@ struct SettingsView: View {
                     }
                 }
                 geoSection
+                diagnosticsSection
                 Section("О приложении") {
                     LabeledContent("Версия", value: "0.1 (прототип)")
                     LabeledContent("Ядро", value: "Xray-core")
@@ -2539,6 +2634,14 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Настройки")
+            .sheet(isPresented: Binding(
+                get: { vm.tunnelLogText != nil },
+                set: { if !$0 { vm.tunnelLogText = nil } }
+            )) {
+                if let text = vm.tunnelLogText {
+                    TunnelLogSheet(text: text)
+                }
+            }
         }
     }
 }

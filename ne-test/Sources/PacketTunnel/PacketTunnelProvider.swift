@@ -19,12 +19,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Отсортированные имена интерфейсов последнего пути; nil — первое событие ещё не пришло
     nonisolated(unsafe) private var lastPathInterfaces: [String]?
     nonisolated(unsafe) private var lastPathSatisfied = false
+    /// Кольцевой буфер событий туннеля для диагностики через sendProviderMessage:
+    /// os_log расширения недоступен из-за подписи, приложение забирает журнал так.
+    /// Доступ из системных колбэков NE и serial restartQueue — только под eventLogLock.
+    nonisolated(unsafe) private var eventLog: [String] = []
+    /// Интерфейсы пути до последней смены сети — для события перезапуска "old -> new"
+    nonisolated(unsafe) private var restartOldInterfaces: [String]?
+    private let eventLogLock = NSLock()
 
     override func startTunnel(
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
         os_log("startTunnel called", log: log, type: .default)
+        logTunnelEvent("startTunnel")
 
         guard let config = (protocolConfiguration as? NETunnelProviderProtocol)?
             .providerConfiguration?["config"] as? String,
@@ -74,8 +82,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             // completionHandler не Sendable — упаковываем для передачи в Task
             let work = UnsafeSendable(value: completionHandler)
+            // Провайдер живёт всю сессию туннеля — strong capture через UnsafeSendable безопасен
+            let providerBox = UnsafeSendable(value: self)
             Task {
                 let handler = work.value
+                let provider = providerBox.value
                 let logger = Logger(subsystem: "ru.gerrockz.kagi", category: "tunnel")
                 // Resolve base and ensure geo data
                 if let base = GeoDataStore.resolveBase() {
@@ -106,6 +117,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                 if let errStr {
                     logger.error("startXray failed: \(errStr, privacy: .public)")
+                    provider.logTunnelEvent("startXray failed: \(errStr)")
                     handler(NSError(
                         domain: "ru.gerrockz.kagi", code: 3,
                         userInfo: [NSLocalizedDescriptionKey: errStr]
@@ -119,6 +131,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return String(cString: v)
                 }()
                 logger.notice("xray started, version \(version, privacy: .public)")
+                provider.logTunnelEvent("xray started, version \(version)")
                 let memStats: String = {
                     guard let s = coreMemStats() else { return "unknown" }
                     defer { freeString(s) }
@@ -135,12 +148,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: @escaping () -> Void
     ) {
         os_log("stopTunnel reason=%d", log: log, type: .default, reason.rawValue)
+        logTunnelEvent("stopTunnel reason=\(reason.rawValue)")
         stopXray()
         pathMonitor.cancel()
         savedConfig = nil
         pendingRestartWork?.cancel()
         pendingRestartWork = nil
         completionHandler()
+    }
+
+    /// Диагностика: приложение забирает кольцевой буфер событий через sendProviderMessage
+    override func handleAppMessage(_ message: Data, completionHandler: (@Sendable (Data?) -> Void)? = nil) {
+        logTunnelEvent("handleAppMessage")
+        eventLogLock.lock()
+        let text = eventLog.isEmpty ? "нет событий" : eventLog.joined(separator: "\n")
+        eventLogLock.unlock()
+        let data = Data(text.utf8)
+        if let completionHandler {
+            completionHandler(data)
+        }
     }
     
     private func handleNetworkPathChange() {
@@ -169,6 +195,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let shouldRestart = satisfied
             && !isFirstEvent
             && (interfaceNames != lastPathInterfaces || !lastPathSatisfied)
+        if shouldRestart {
+            restartOldInterfaces = lastPathInterfaces
+        }
         lastPathInterfaces = interfaceNames
         lastPathSatisfied = satisfied
         return shouldRestart
@@ -176,6 +205,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     
     private func restartXray(config: String) {
         os_log("restarting xray due to network change", log: log, type: .default)
+        let newInterfaces = pathMonitor.currentPath.availableInterfaces.map(\.name).sorted()
+        logTunnelEvent("restart: network change \(restartOldInterfaces?.joined(separator: ",") ?? "?") -> \(newInterfaces.joined(separator: ","))")
 
         stopXray()
 
@@ -187,6 +218,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         if let errStr {
             os_log("startXray failed: %{public}@", log: log, type: .error, errStr)
+            logTunnelEvent("startXray failed: \(errStr)")
             return
         }
         let version: String = {
@@ -195,12 +227,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return String(cString: v)
         }()
         os_log("xray started, version %{public}@", log: log, type: .default, version)
+        logTunnelEvent("xray started, version \(version)")
         let memStats: String = {
             guard let s = coreMemStats() else { return "unknown" }
             defer { freeString(s) }
             return String(cString: s)
         }()
         os_log("core mem stats: %{public}@", log: log, type: .default, memStats)
+    }
+
+    /// Событие в кольцевой буфер: "HH:mm:ss текст" + текущие coreMemStats (JSON как есть).
+    /// Вызывается из системных колбэков NE и serial restartQueue — потокобезопасно через eventLogLock.
+    private func logTunnelEvent(_ text: String) {
+        var t = time_t(Date().timeIntervalSince1970)
+        var tmv = tm()
+        localtime_r(&t, &tmv)
+        let stamp = String(format: "%02d:%02d:%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec)
+        let stats: String = {
+            guard let s = coreMemStats() else { return "unknown" }
+            defer { freeString(s) }
+            return String(cString: s)
+        }()
+        eventLogLock.lock()
+        eventLog.append("\(stamp) \(text)\n  mem \(stats)")
+        if eventLog.count > 300 {
+            eventLog.removeFirst(eventLog.count - 300)
+        }
+        eventLogLock.unlock()
     }
 
     private func coreVersion() -> String {
