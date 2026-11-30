@@ -17,3 +17,5 @@ test-config.json
 .DS_Store
 .kimi-code/
 AGENTS.md
+ld.out
+ld65.out
