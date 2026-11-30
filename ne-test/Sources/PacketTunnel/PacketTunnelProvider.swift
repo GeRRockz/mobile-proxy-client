@@ -159,6 +159,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// Диагностика: приложение забирает кольцевой буфер событий через sendProviderMessage
     override func handleAppMessage(_ message: Data, completionHandler: (@Sendable (Data?) -> Void)? = nil) {
+        os_log("handleAppMessage ENTRY", log: log, type: .default)
         // Бисект доставки: сначала константа, до всякой логики буфера.
         // Приложение получит "pong" — обрыв был внутри старого кода; nil — запрос не доходит/система отсекает.
         if let completionHandler {

@@ -1418,7 +1418,22 @@ struct FetchError: Error {
                     // Ответ получен — таймаут этого запроса снимаем
                     self.tunnelLogRequestID += 1
                     guard let data else {
-                        self.errorText = "Журнал: nil-ответ расширения (доставка не работает)"
+                        // nil-ответ: responseHandler вызван, но расширение не ответило —
+                        // смотрим, какие менеджеры реально видит система
+                        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
+                            let list = managers ?? []
+                            // Всё обращение к non-Sendable managers — здесь, до Task;
+                            // в Task уходят только готовые String/Int
+                            let count = list.count
+                            let statuses = list.map {
+                                "\($0.protocolConfiguration?.serverAddress ?? "?"):\($0.connection.status.rawValue)"
+                            }.joined(separator: ", ")
+                            Task { @MainActor in
+                                guard let self else { return }
+                                let used = self.manager?.protocolConfiguration?.serverAddress ?? "nil"
+                                self.errorText = "nil-ответ; менеджеров: \(count); использован: \(used); статусы: [\(statuses)]"
+                            }
+                        }
                         return
                     }
                     guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
