@@ -1,4 +1,5 @@
 import NetworkExtension
+import Network
 import os.log
 import TunnelCore
 
@@ -9,12 +10,21 @@ private struct UnsafeSendable<T>: @unchecked Sendable {
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let log = OSLog(subsystem: "ru.gerrockz.kagi", category: "tunnel")
+    // Доступ к состоянию ниже — из системных колбэков NE либо из serial restartQueue
+    nonisolated(unsafe) private var savedConfig: String?
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "ru.gerrockz.kagi.path")
+    private let restartQueue = DispatchQueue(label: "ru.gerrockz.kagi.restart")
+    nonisolated(unsafe) private var pendingRestartWork: DispatchWorkItem?
+    /// Отсортированные имена интерфейсов последнего пути; nil — первое событие ещё не пришло
+    nonisolated(unsafe) private var lastPathInterfaces: [String]?
+    nonisolated(unsafe) private var lastPathSatisfied = false
 
     override func startTunnel(
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
-        os_log("startTunnel called", log: log, type: .info)
+        os_log("startTunnel called", log: log, type: .default)
 
         guard let config = (protocolConfiguration as? NETunnelProviderProtocol)?
             .providerConfiguration?["config"] as? String,
@@ -27,6 +37,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ))
             return
         }
+        
+        savedConfig = config
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.0.0.1")
         let ipv4 = NEIPv4Settings(addresses: ["10.0.0.2"], subnetMasks: ["255.255.255.0"])
@@ -50,9 +62,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 ))
                 return
             }
-            os_log("utun fd = %d", log: self.log, type: .info, fd)
+            os_log("utun fd = %d", log: self.log, type: .default, fd)
 
             setTunFd(fd)
+
+            // Start monitoring network path changes (синхронно, до запуска ядра в Task)
+            self.pathMonitor.pathUpdateHandler = { [weak self] _ in
+                self?.handleNetworkPathChange()
+            }
+            self.pathMonitor.start(queue: self.pathMonitorQueue)
 
             // completionHandler не Sendable — упаковываем для передачи в Task
             let work = UnsafeSendable(value: completionHandler)
@@ -100,13 +118,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     defer { freeString(v) }
                     return String(cString: v)
                 }()
-                logger.info("xray started, version \(version, privacy: .public)")
+                logger.notice("xray started, version \(version, privacy: .public)")
                 let memStats: String = {
                     guard let s = coreMemStats() else { return "unknown" }
                     defer { freeString(s) }
                     return String(cString: s)
                 }()
-                logger.info("core mem stats: \(memStats, privacy: .public)")
+                logger.notice("core mem stats: \(memStats, privacy: .public)")
                 handler(nil)
             }
         }
@@ -116,9 +134,73 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        os_log("stopTunnel reason=%d", log: log, type: .info, reason.rawValue)
+        os_log("stopTunnel reason=%d", log: log, type: .default, reason.rawValue)
         stopXray()
+        pathMonitor.cancel()
+        savedConfig = nil
+        pendingRestartWork?.cancel()
+        pendingRestartWork = nil
         completionHandler()
+    }
+    
+    private func handleNetworkPathChange() {
+        // Вызывается с очереди pathMonitor: дебаунс через work item на serial restartQueue
+        pendingRestartWork?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard let config = self.savedConfig else { return }
+            // Проверяем, нужно ли перезапускать
+            if self.shouldRestartXray(config: config) {
+                self.restartXray(config: config)
+            }
+        }
+        pendingRestartWork = item
+        restartQueue.asyncAfter(deadline: .now() + 1, execute: item)
+    }
+
+    private func shouldRestartXray(config: String) -> Bool {
+        let path = pathMonitor.currentPath
+        let satisfied = path.status == .satisfied
+        // Отсортированные имена интерфейсов — ключ сравнения путей
+        let interfaceNames = path.availableInterfaces.map(\.name).sorted()
+        // Первое событие (при start монитора) — только запоминаем путь
+        let isFirstEvent = lastPathInterfaces == nil
+        // Перезапуск при смене набора интерфейсов или при переходе на satisfied-сеть
+        let shouldRestart = satisfied
+            && !isFirstEvent
+            && (interfaceNames != lastPathInterfaces || !lastPathSatisfied)
+        lastPathInterfaces = interfaceNames
+        lastPathSatisfied = satisfied
+        return shouldRestart
+    }
+    
+    private func restartXray(config: String) {
+        os_log("restarting xray due to network change", log: log, type: .default)
+
+        stopXray()
+
+        // Перезапуск с тем же конфигом; C-API потокобезопасен, Swift-состояние не мутируется
+        let errStr: String? = config.withCString { cstr in
+            guard let err = startXray(UnsafeMutablePointer(mutating: cstr)) else { return nil }
+            defer { freeString(err) }
+            return String(cString: err)
+        }
+        if let errStr {
+            os_log("startXray failed: %{public}@", log: log, type: .error, errStr)
+            return
+        }
+        let version: String = {
+            guard let v = xrayVersion() else { return "unknown" }
+            defer { freeString(v) }
+            return String(cString: v)
+        }()
+        os_log("xray started, version %{public}@", log: log, type: .default, version)
+        let memStats: String = {
+            guard let s = coreMemStats() else { return "unknown" }
+            defer { freeString(s) }
+            return String(cString: s)
+        }()
+        os_log("core mem stats: %{public}@", log: log, type: .default, memStats)
     }
 
     private func coreVersion() -> String {

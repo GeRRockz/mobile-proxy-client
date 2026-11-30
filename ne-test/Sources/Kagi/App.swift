@@ -330,6 +330,9 @@ struct FetchError: Error {
         } else {
             setSelected(servers.first?.id)
         }
+        // id сервера работающего (последнего запущенного) конфига — переживает перезапуск приложения
+        activeServerID = UserDefaults.standard.string(forKey: "activeServerID")
+            .flatMap { UUID(uuidString: $0) }
         NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange, object: nil, queue: .main
         ) { [weak self] _ in
@@ -621,7 +624,18 @@ struct FetchError: Error {
             sub.updateIntervalHours = headers.updateIntervalHours > 0 ? headers.updateIntervalHours : 24
             sub.servers = newItems
             subs[index] = sub
-            clearPings()
+            // Пинги сохранившихся id (reconcile выше) актуальны — чистим только исчезнувшие.
+            // Бамп generation инвалидирует раунды, стартованные до обновления (как в deleteSubscription)
+            let keptIDs = Set(sub.servers.map(\.id))
+            let removedIDs = Set(pings.keys).union(pingErrors.keys).union(pingingIDs)
+                .subtracting(keptIDs)
+            pingGeneration += 1
+            if pinging { pinging = false }
+            for sid in removedIDs {
+                pings[sid] = nil
+                pingErrors[sid] = nil
+            }
+            pingingIDs.subtract(removedIDs)
             validateSelection()
         }
     }
@@ -1352,6 +1366,7 @@ struct FetchError: Error {
             pendingReconnect = false
             restartAfterStop = false
             activeServerID = nil
+            UserDefaults.standard.removeObject(forKey: "activeServerID")
             stopTunnel()
         } else {
             start()
@@ -1393,6 +1408,7 @@ struct FetchError: Error {
         let gen = startGeneration
         // До успеха активного конфига нет
         activeServerID = nil
+        UserDefaults.standard.removeObject(forKey: "activeServerID")
         var config: String
         let name: String
         if isAutoSelected {
@@ -1455,8 +1471,14 @@ struct FetchError: Error {
                         do {
                             try box.value.connection.startVPNTunnel()
                             self.starting = false
+                            self.errorText = nil
                             self.restartAfterStop = false
                             self.activeServerID = serverID
+                            if let serverID {
+                                UserDefaults.standard.set(serverID.uuidString, forKey: "activeServerID")
+                            } else {
+                                UserDefaults.standard.removeObject(forKey: "activeServerID")
+                            }
                             // Баннер, если за время асинхронного окна выбор сменился
                             self.pendingReconnect = self.selectedID != serverID
                             self.manager = box.value
