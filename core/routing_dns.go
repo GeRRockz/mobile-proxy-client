@@ -8,7 +8,31 @@ import "C"
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
+
+func dnsPresetAddress(preset string, custom string) (string, error) {
+	if preset == "" || preset == "cloudflare" {
+		return "https://1.1.1.1/dns-query", nil
+	}
+	if preset == "google" {
+		return "https://dns.google/dns-query", nil
+	}
+	if preset == "adguard" {
+		return "https://dns.adguard-dns.com/dns-query", nil
+	}
+	if preset == "custom" {
+		addr := strings.TrimSpace(custom)
+		if addr == "" {
+			return "", fmt.Errorf("custom DNS address is empty")
+		}
+		return addr, nil
+	}
+
+	// Неизвестный пресет (например, из более новой версии приложения) —
+	// молча падаем на cloudflare, чтобы не ломать подключение.
+	return "https://1.1.1.1/dns-query", nil
+}
 
 // prepareOptions — опции prepareXrayConfig (optionsJSON).
 type prepareOptions struct {
@@ -18,7 +42,9 @@ type prepareOptions struct {
 }
 
 type managedDNSSettings struct {
-	Preset string `json:"preset"`
+	Preset        string `json:"preset"`        // cloudflare|google|adguard|custom; пусто/неизвестно-old-default = cloudflare
+	CustomAddress string `json:"customAddress"` // адрес для preset=custom
+	Split         bool   `json:"split"`         // RU-домены -> Яндекс 77.88.8.8
 }
 
 // prepareXrayConfig — чистая трансформация Xray-конфига (маршрутизация/DNS).
@@ -78,7 +104,8 @@ type preparedBase struct {
 
 // prepareBase — общий setup для режимов globalProxy/ruDirect/ruProxy:
 // добавляет outbound'ы kagi-dns-out/kagi-direct, sniffing на TUN-инбаунде,
-// DNS-секцию (Cloudflare DoH), очищает routing.script.
+// DNS-секцию по опциям managedDNS (пресет + опциональный split на Яндекс),
+// очищает routing.script.
 func prepareBase(cfg map[string]any, opts prepareOptions) (*preparedBase, error) {
 	outbounds, _ := cfg["outbounds"].([]any)
 	if outbounds == nil {
@@ -147,13 +174,28 @@ func prepareBase(cfg map[string]any, opts prepareOptions) (*preparedBase, error)
 		}
 	}
 
-	// DNS: единый пресет cloudflare (DoH).
-	cfg["dns"] = map[string]any{
-		"servers": []any{
-			map[string]any{"address": "https://1.1.1.1/dns-query", "queryStrategy": "UseIPv4"},
-		},
-		"queryStrategy": "UseIPv4",
+	// DNS: строим с учётом managedDNS
+	md := opts.ManagedDNS
+	preset, custom := "", ""
+	split := false
+	if md != nil {
+		preset, custom, split = md.Preset, md.CustomAddress, md.Split
 	}
+	addr, err := dnsPresetAddress(preset, custom)
+	if err != nil {
+		return nil, err
+	}
+	servers := []any{}
+	if split {
+		servers = append(servers, map[string]any{
+			"address":       "77.88.8.8",
+			"domains":       []any{"geosite:category-ru"},
+			"skipFallback":  true,
+			"queryStrategy": "UseIPv4",
+		})
+	}
+	servers = append(servers, map[string]any{"address": addr, "queryStrategy": "UseIPv4"})
+	cfg["dns"] = map[string]any{"servers": servers, "queryStrategy": "UseIPv4"}
 
 	delete(routing, "script")
 	cfg["routing"] = routing

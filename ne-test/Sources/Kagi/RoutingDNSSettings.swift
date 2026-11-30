@@ -1,12 +1,18 @@
 import Foundation
 
-/// Пресеты управляемого DNS (пока один; задел на будущее).
+/// Пресеты управляемого DNS.
 enum RoutingDNSPreset: String, CaseIterable, Codable {
     case cloudflare
+    case google
+    case adguard
+    case custom
 
     var displayName: String {
         switch self {
         case .cloudflare: return "Cloudflare (1.1.1.1)"
+        case .google: return "Google (dns.google)"
+        case .adguard: return "AdGuard"
+        case .custom: return "Свой сервер"
         }
     }
 }
@@ -22,20 +28,39 @@ struct RoutingDNSSettings: Codable {
     var geoAutoUpdate: Bool = true
     /// Интервал автообновления геобаз в днях
     var geoUpdateIntervalDays: Int = 7
+    /// Раздельный DNS: RU-домены -> Яндекс 77.88.8.8, остальные -> выбранный пресет
+    var splitDNS: Bool = false
+    /// Адрес DNS-сервера для preset=custom (plain IP или DoH/DoT URL)
+    var customDNSAddress: String = ""
 
     static let storageKey = "routingDNS.v1"
 
+    /// Режимы, требующие загруженных геобаз (geosite.dat для сплит-DNS и RU-правил)
+    var needsGeoData: Bool {
+        return mode == "ruDirect" || mode == "ruProxy" || (mode == "globalProxy" && splitDNS)
+    }
+
     init() {}
 
-    /// Кастомный декод: старые JSON без полей геобаз должны читаться с дефолтами.
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case mode
+        case remoteDNSPreset
+        case geoAutoUpdate
+        case geoUpdateIntervalDays
+        case splitDNS
+        case customDNSAddress
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "panel"
-        remoteDNSPreset = try c.decodeIfPresent(String.self, forKey: .remoteDNSPreset)
-            ?? RoutingDNSPreset.cloudflare.rawValue
+        remoteDNSPreset = try c.decodeIfPresent(String.self, forKey: .remoteDNSPreset) ?? RoutingDNSPreset.cloudflare.rawValue
         geoAutoUpdate = try c.decodeIfPresent(Bool.self, forKey: .geoAutoUpdate) ?? true
         geoUpdateIntervalDays = try c.decodeIfPresent(Int.self, forKey: .geoUpdateIntervalDays) ?? 7
+        splitDNS = try c.decodeIfPresent(Bool.self, forKey: .splitDNS) ?? false
+        customDNSAddress = try c.decodeIfPresent(String.self, forKey: .customDNSAddress) ?? ""
     }
 
     static func load() -> RoutingDNSSettings {

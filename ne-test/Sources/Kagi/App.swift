@@ -1350,8 +1350,8 @@ struct FetchError: Error {
             config = server.configJSON
             name = server.name
         }
-        // RU-режимы требуют геобаз в App Group (geoip.dat + geosite.dat)
-        if (routingDNS.mode == "ruDirect" || routingDNS.mode == "ruProxy"),
+        // Режимы с гео-правилами (RU-режимы, globalProxy+splitDNS) требуют геобаз в App Group
+        if routingDNS.needsGeoData,
            geo.appGroupAvailable, !geo.isReady {
             errorText = "Сначала загрузите геобазы в настройках"
             return
@@ -1408,7 +1408,7 @@ struct FetchError: Error {
         guard routingDNS.mode != "panel" else { return (config, nil) }
         var options: [String: Any] = ["mode": routingDNS.mode]
         if isAuto { options["proxyBalancerTag"] = "balance" }
-        options["managedDNS"] = ["preset": routingDNS.remoteDNSPreset]
+        options["managedDNS"] = ["preset": routingDNS.remoteDNSPreset, "customAddress": routingDNS.customDNSAddress, "split": routingDNS.splitDNS]
         guard let data = try? JSONSerialization.data(withJSONObject: options),
               let optionsJSON = String(data: data, encoding: .utf8)
         else { return (config, "Не удалось подготовить конфиг маршрутизации") }
@@ -2301,7 +2301,7 @@ struct SettingsView: View {
                     ForEach(m.files.sorted(by: { $0.key < $1.key }), id: \.key) { name, meta in
                         LabeledContent(name, value: "\(meta.size) байт")
                     }
-                } else if vm.routingDNS.mode == "ruDirect" || vm.routingDNS.mode == "ruProxy" {
+                } else if vm.routingDNS.needsGeoData {
                     Text("Списки не загружены")
                         .foregroundStyle(.red)
                 } else {
@@ -2397,6 +2397,27 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if vm.routingDNS.mode != "panel" {
+                    Section("DNS") {
+                        Picker("Сервер DNS", selection: $vm.routingDNS.remoteDNSPreset) {
+                            ForEach(RoutingDNSPreset.allCases, id: \.rawValue) { preset in
+                                Text(preset.displayName).tag(preset.rawValue)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        if vm.routingDNS.remoteDNSPreset == "custom" {
+                            TextField("Адрес DNS", text: $vm.routingDNS.customDNSAddress)
+                                .keyboardType(.URL)
+                                .autocapitalization(.none)
+                                .disableAutocorrection(true)
+                                .font(.system(.footnote, design: .monospaced))
+                        }
+                        Toggle("Раздельный DNS (RU → Яндекс)", isOn: $vm.routingDNS.splitDNS)
+                        Text("RU-домены резолвятся через 77.88.8.8, остальные — через выбранный сервер")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 geoSection
                 Section("О приложении") {
                     LabeledContent("Версия", value: "0.1 (прототип)")
@@ -2406,8 +2427,6 @@ struct SettingsView: View {
                     Text("Правила маршрутизации")
                         .foregroundStyle(.secondary)
                     Text("Автовыбор сервера")
-                        .foregroundStyle(.secondary)
-                    Text("Настройки DNS")
                         .foregroundStyle(.secondary)
                 }
             }

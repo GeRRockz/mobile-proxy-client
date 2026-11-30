@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -133,6 +134,7 @@ func TestPrepareGlobalProxyPlain(t *testing.T) {
 }
 
 func TestPrepareGlobalProxyBalancer(t *testing.T) {
+
 	out, err := transformXrayConfig(testConfig, `{"mode":"globalProxy","proxyBalancerTag":"balance"}`)
 	if err != nil {
 		t.Fatalf("globalProxy balancer: %v", err)
@@ -149,7 +151,7 @@ func TestPrepareGlobalProxyBalancer(t *testing.T) {
 	// С реальным балансиром — balancerTag.
 	cfg2 := mustParse(t, testConfig)
 	cfg2["routing"] = map[string]any{
-		"rules":    []any{},
+		"rules":     []any{},
 		"balancers": []any{map[string]any{"tag": "balance", "selector": []any{"BALANCE"}}},
 	}
 	cfg2JSON, _ := json.Marshal(cfg2)
@@ -394,6 +396,114 @@ func TestPrepareRUProxy(t *testing.T) {
 	}
 	if terminal["outboundTag"] != directTag {
 		t.Fatalf("ruProxy terminal must point to kagi-direct, got %v", terminal["outboundTag"])
+	}
+}
+
+func TestPrepareSplitDNS(t *testing.T) {
+	out, err := transformXrayConfig(testConfig, `{"mode":"globalProxy","managedDNS":{"preset":"cloudflare","split":true}}`)
+	if err != nil {
+		t.Fatalf("globalProxy split: %v", err)
+	}
+	cfg := mustParse(t, out)
+	dns := cfg["dns"].(map[string]any)
+	servers := dns["servers"].([]any)
+	if len(servers) != 2 {
+		t.Fatalf("expected 2 DNS servers, got %d", len(servers))
+	}
+	first := servers[0].(map[string]any)
+	if first["address"] != "77.88.8.8" {
+		t.Fatalf("first server address expected 77.88.8.8, got %v", first["address"])
+	}
+	if domains, ok := first["domains"].([]any); !ok || len(domains) != 1 || domains[0] != "geosite:category-ru" {
+		t.Fatalf("first server domains expected geosite:category-ru, got %v", first["domains"])
+	}
+	if first["skipFallback"] != true {
+		t.Fatalf("first server skipFallback expected true, got %v", first["skipFallback"])
+	}
+	second := servers[1].(map[string]any)
+	if second["address"] != "https://1.1.1.1/dns-query" {
+		t.Fatalf("second server address expected cloudflare, got %v", second["address"])
+	}
+}
+
+func TestPrepareDNSPresets(t *testing.T) {
+	presets := map[string]string{
+		"google":  "https://dns.google/dns-query",
+		"adguard": "https://dns.adguard-dns.com/dns-query",
+	}
+	for preset, addr := range presets {
+		out, err := transformXrayConfig(testConfig, fmt.Sprintf(`{"mode":"globalProxy","managedDNS":{"preset":"%s"}}`, preset))
+		if err != nil {
+			t.Fatalf("preset %s: %v", preset, err)
+		}
+		cfg := mustParse(t, out)
+		dns := cfg["dns"].(map[string]any)
+		servers := dns["servers"].([]any)
+		if len(servers) != 1 {
+			t.Fatalf("preset %s: expected 1 server, got %d", preset, len(servers))
+		}
+		addrMap := servers[0].(map[string]any)
+		if addrMap["address"] != addr {
+			t.Fatalf("preset %s: expected %s, got %v", preset, addr, addrMap["address"])
+		}
+	}
+	// custom preset
+	out, err := transformXrayConfig(testConfig, `{"mode":"globalProxy","managedDNS":{"preset":"custom","customAddress":"9.9.9.9"}}`)
+	if err != nil {
+		t.Fatalf("custom preset: %v", err)
+	}
+	cfg := mustParse(t, out)
+	dns := cfg["dns"].(map[string]any)
+	servers := dns["servers"].([]any)
+	if len(servers) != 1 {
+		t.Fatalf("custom preset: expected 1 server, got %d", len(servers))
+	}
+	addrMap := servers[0].(map[string]any)
+	if addrMap["address"] != "9.9.9.9" {
+		t.Fatalf("custom preset: expected 9.9.9.9, got %v", addrMap["address"])
+	}
+}
+
+func TestPrepareDNSCustomEmpty(t *testing.T) {
+	_, err := transformXrayConfig(testConfig, `{"mode":"globalProxy","managedDNS":{"preset":"custom","customAddress":""}}`)
+	if err == nil || !strings.Contains(err.Error(), "custom DNS address is empty") {
+		t.Fatalf("expected error about empty custom DNS, got %v", err)
+	}
+}
+
+func TestPrepareDNSUnknownPreset(t *testing.T) {
+	// Неизвестный пресет — fallback на cloudflare, ошибки нет.
+	out, err := transformXrayConfig(testConfig, `{"mode":"globalProxy","managedDNS":{"preset":"bogus"}}`)
+	if err != nil {
+		t.Fatalf("unknown preset must fall back to cloudflare, got error: %v", err)
+	}
+	cfg := mustParse(t, out)
+	servers := cfg["dns"].(map[string]any)["servers"].([]any)
+	srv := servers[0].(map[string]any)
+	if srv["address"] != "https://1.1.1.1/dns-query" {
+		t.Fatalf("unknown preset must fall back to cloudflare, got %v", srv["address"])
+	}
+}
+
+func TestPrepareSplitRU(t *testing.T) {
+	out, err := transformXrayConfig(testConfig, `{"mode":"ruDirect","managedDNS":{"split":true}}`)
+	if err != nil {
+		t.Fatalf("ruDirect split: %v", err)
+	}
+	cfg := mustParse(t, out)
+	routing := cfg["routing"].(map[string]any)
+	rules := routing["rules"].([]any)
+	if len(rules) != 5 {
+		t.Fatalf("expected 5 rules, got %d", len(rules))
+	}
+	// Сплит-DNS применяется и в RU-режимах: Яндекс первым, cloudflare дефолт.
+	servers := cfg["dns"].(map[string]any)["servers"].([]any)
+	if len(servers) != 2 {
+		t.Fatalf("expected 2 DNS servers, got %d", len(servers))
+	}
+	first := servers[0].(map[string]any)
+	if first["address"] != "77.88.8.8" || first["skipFallback"] != true {
+		t.Fatalf("ruDirect split: first server must be yandex with skipFallback, got %v", first)
 	}
 }
 
