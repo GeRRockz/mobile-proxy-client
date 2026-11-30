@@ -113,6 +113,21 @@ struct ServerItem: Identifiable {
     let name: String
     let configJSON: String
     let desc: String?
+
+    /// Протокол для бейджа: "naive" для обёртки, иначе первый outbound != freedom/blackhole.
+    var protocolName: String {
+        if configJSON.contains("\"naive\"") { return "naive" }
+        guard let data = configJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let outbounds = root["outbounds"] as? [[String: Any]] else { return "xray" }
+        for ob in outbounds {
+            let p = (ob["protocol"] as? String) ?? ""
+            if p != "freedom" && p != "blackhole" && !p.isEmpty {
+                return p == "hysteria" || p == "hysteria2" ? "hy2" : p
+            }
+        }
+        return "xray"
+    }
 }
 
 struct UnsafeBox<T>: @unchecked Sendable {
@@ -1144,8 +1159,6 @@ struct FetchError: Error {
                 while !queue.isEmpty || inFlight > 0 {
                     while inFlight < maxConcurrent, !queue.isEmpty {
                         let server = queue.removeFirst()
-                        // naive-профили не пингуем: адаптер живёт только внутри туннеля
-                        if server.configJSON.contains("\"naive\"") { continue }
                         inFlight += 1
                         group.addTask { [server, testURL, useTcp] in
                             let (ms, err) = await Self.measure(
@@ -1180,8 +1193,6 @@ struct FetchError: Error {
     /// Не отменяет и не отменён общим pingAll — параллельно, записи по id не конфликтуют.
     func pingServer(_ server: ServerItem) {
         guard !pingingIDs.contains(server.id) else { return }
-        // naive-профили не пингуем: адаптер живёт только внутри туннеля
-        guard !server.configJSON.contains("\"naive\"") else { return }
         let useTcp = pingMode == "tcp"
         // Core-путь (hysteria / не распарсился адрес) всегда нужен URL:
         // в tcp-режиме некорректный пользовательский URL заменяем дефолтным.
@@ -1246,6 +1257,8 @@ struct FetchError: Error {
         testURL: String,
         tcp: Bool
     ) async -> (Int, String?) {
+        var tcp = tcp
+        if configJSON.contains("\"naive\"") { tcp = true }
         if tcp, let target = Self.tcpTarget(from: configJSON), !target.udpOnly {
             return await Self.tcpPing(address: target.address, port: target.port)
         }
@@ -1260,11 +1273,18 @@ struct FetchError: Error {
         }
     }
 
-    /// Адрес и порт первого не-freedom/blackhole outbound из конфига Xray.
+    /// Адрес и порт для TCPing: naive-обёртка {"naive":{server,port}} (пингуем
+    /// сам naive-сервер) либо первый не-freedom/blackhole outbound из конфига Xray.
     /// udpOnly = true (hysteria) — TCPing неприменим, только ядро.
     nonisolated private static func tcpTarget(from configJSON: String) -> (address: String, port: Int, udpOnly: Bool)? {
-        // naive-обёртка {"naive":{...}} — не Xray-конфиг: адреса прокси в ней нет
-        if configJSON.contains("\"naive\"") { return nil }
+        if let data = configJSON.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+           let naive = root["naive"] as? [String: Any],
+           let server = naive["server"] as? String, !server.isEmpty,
+           let port = naive["port"] as? Int, port > 0
+        {
+            return (server, port, false)
+        }
         guard
             let data = configJSON.data(using: .utf8),
             let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
@@ -1626,6 +1646,32 @@ struct PingBadge: View {
     }
 }
 
+struct ProtocolBadge: View {
+    let name: String
+
+    private var color: Color {
+        switch name {
+        case "naive": return .orange
+        case "vless": return .blue
+        case "vmess": return .cyan
+        case "trojan": return .green
+        case "shadowsocks": return .purple
+        case "hy2": return .pink
+        default: return .gray
+        }
+    }
+
+    var body: some View {
+        Text(name.uppercased())
+            .font(.caption2)
+            .fontWeight(.semibold)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .foregroundStyle(color)
+            .background(color.opacity(0.18), in: Capsule())
+    }
+}
+
 struct HomeView: View {
     @EnvironmentObject private var vm: VM
     @State private var showServerPicker = false
@@ -1790,7 +1836,8 @@ struct ServerPickerView: View {
                             vm.select(server)
                             dismiss()
                         } label: {
-                            HStack {
+                            HStack(spacing: 8) {
+                                ProtocolBadge(name: server.protocolName)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(server.name)
                                         .foregroundStyle(.primary)
@@ -2005,7 +2052,8 @@ struct ServersView: View {
                                     Button {
                                         vm.select(item)
                                     } label: {
-                                        HStack {
+                                        HStack(spacing: 8) {
+                                            ProtocolBadge(name: item.protocolName)
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(item.name)
                                                     .foregroundStyle(.primary)
