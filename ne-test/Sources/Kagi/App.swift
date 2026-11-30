@@ -217,6 +217,8 @@ struct FetchError: Error {
     private var pingGeneration = 0
     /// Поколение асинхронного запуска: completion устаревшего старта игнорируется
     private var startGeneration = 0
+    /// Идентификатор запроса журнала туннеля: инвалидирует таймаут при получении ответа
+    private var tunnelLogRequestID = 0
     /// Идёт асинхронный save/load/start — повторный вход в start запрещён
     private(set) var starting = false
 
@@ -1392,7 +1394,7 @@ struct FetchError: Error {
     // MARK: Диагностика туннеля
 
     /// Журнал событий расширения: запрос через sendProviderMessage (os_log расширения недоступен).
-    /// Результат — в tunnelLogText (показывает sheet), ошибки — в errorText.
+    /// Результат — в tunnelLogText (показывает sheet), ошибки и таймаут — в errorText.
     func fetchTunnelLog() {
         guard let session = manager?.connection as? NETunnelProviderSession else {
             errorText = "Сессия туннеля недоступна"
@@ -1402,19 +1404,34 @@ struct FetchError: Error {
             errorText = "Требуется подключение"
             return
         }
+        // Таймаут: если responseHandler не вызовется за 5 с — отдельная диагностика молчания
+        tunnelLogRequestID += 1
+        let requestID = tunnelLogRequestID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.tunnelLogRequestID == requestID else { return }
+            self.errorText = "Журнал: расширение молчит (handler не вызван)"
+        }
         do {
             try session.sendProviderMessage(Data("log".utf8)) { [weak self] data in
-                let text = data.flatMap { String(data: $0, encoding: .utf8) }
                 Task { @MainActor in
                     guard let self else { return }
-                    if let text, !text.isEmpty {
-                        self.tunnelLogText = text
-                    } else {
-                        self.errorText = "Расширение не ответило на запрос журнала"
+                    // Ответ получен — таймаут этого запроса снимаем
+                    self.tunnelLogRequestID += 1
+                    guard let data else {
+                        self.errorText = "Журнал: nil-ответ расширения (доставка не работает)"
+                        return
                     }
+                    guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+                        self.errorText = "Журнал: пустой ответ расширения"
+                        return
+                    }
+                    // "pong" и прочие переходные ответы показываем как есть
+                    self.tunnelLogText = text
                 }
             }
         } catch {
+            // Запрос не ушёл — таймаут снимаем
+            tunnelLogRequestID += 1
             errorText = "Не удалось запросить журнал: \(error.localizedDescription)"
         }
     }
