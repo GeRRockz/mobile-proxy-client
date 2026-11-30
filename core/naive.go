@@ -328,6 +328,110 @@ func naiveStop() {
 	stopSignalChan = make(chan struct{})
 }
 
+// naiveTunnelWrapper — JSON-обёртка профиля naive: {"naive":{...},"remarks":name}.
+// Секция naive — NaiveConfig (naiveStart).
+type naiveTunnelWrapper struct {
+	Naive   json.RawMessage `json:"naive"`
+	Remarks string          `json:"remarks"`
+}
+
+// startNaiveTunnel поднимает naive-адаптер (локальный SOCKS5) и запускает Xray
+// с TUN-инбаундом, заворачивая весь трафик в SOCKS5-outbound на адаптер.
+// wrapperJSON — обёртка {"naive":{server,port,username,password},"remarks":name}.
+// Возвращает "ok" при успехе; при ошибке — nil и текст в errOut
+// (освобождается через freeString). При ошибке запуска Xray адаптер гасится.
+//
+//export startNaiveTunnel
+func startNaiveTunnel(wrapperJSON *C.char, errOut **C.char) *C.char {
+	var w naiveTunnelWrapper
+	if err := json.Unmarshal([]byte(C.GoString(wrapperJSON)), &w); err != nil {
+		*errOut = C.CString(shortError("startNaiveTunnel: " + err.Error()))
+		return nil
+	}
+	if len(w.Naive) == 0 || string(w.Naive) == "null" {
+		*errOut = C.CString("startNaiveTunnel: missing naive section")
+		return nil
+	}
+
+	addr, err := naiveStart(string(w.Naive))
+	if err != nil {
+		*errOut = C.CString(shortError("startNaiveTunnel: " + err.Error()))
+		return nil
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		naiveStop()
+		*errOut = C.CString(shortError("startNaiveTunnel: " + err.Error()))
+		return nil
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		naiveStop()
+		*errOut = C.CString(shortError("startNaiveTunnel: " + err.Error()))
+		return nil
+	}
+
+	raw, err := json.Marshal(naiveXrayConfig(host, port))
+	if err != nil {
+		naiveStop()
+		*errOut = C.CString(shortError("startNaiveTunnel: " + err.Error()))
+		return nil
+	}
+	if err := startXrayInternal(string(raw)); err != nil {
+		naiveStop()
+		*errOut = C.CString(shortError("startNaiveTunnel: " + err.Error()))
+		return nil
+	}
+	*errOut = nil
+	return C.CString("ok")
+}
+
+// naiveXrayConfig — Xray-конфиг туннеля naive: TUN-инбаунд (utun9, sniffing
+// routeOnly) + SOCKS5-outbound на локальный адаптер (tag "proxy"), freedom
+// ("direct") и blackhole ("block"), terminal-правило tcp,udp -> proxy,
+// DNS-over-HTTPS Cloudflare в IPv4.
+func naiveXrayConfig(socksHost string, socksPort int) map[string]any {
+	return map[string]any{
+		"inbounds": []any{
+			map[string]any{
+				"tag":      "tun",
+				"port":     0,
+				"protocol": "tun",
+				"settings": map[string]any{"mtu": 1500, "name": "utun9"},
+				"sniffing": map[string]any{
+					"enabled":      true,
+					"destOverride": []any{"http", "tls", "quic"},
+					"routeOnly":    true,
+				},
+			},
+		},
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "proxy",
+				"protocol": "socks",
+				"settings": map[string]any{
+					"servers": []any{
+						map[string]any{"address": socksHost, "port": socksPort},
+					},
+				},
+			},
+			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"domainStrategy": "UseIPv4"}},
+			map[string]any{"tag": "block", "protocol": "blackhole"},
+		},
+		"routing": map[string]any{
+			"rules": []any{
+				map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "proxy"},
+			},
+		},
+		"dns": map[string]any{
+			"servers": []any{
+				map[string]any{"address": "https://1.1.1.1/dns-query", "queryStrategy": "UseIPv4"},
+			},
+			"queryStrategy": "UseIPv4",
+		},
+	}
+}
+
 //export startNaive
 func startNaive(configJSON *C.char, errOut **C.char) *C.char {
 	addr, err := naiveStart(C.GoString(configJSON))

@@ -98,8 +98,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
 
+                let isNaive = config.contains("\"naive\"")
+
                 let errStr: String? = config.withCString { cstr in
-                    guard let err = startXray(UnsafeMutablePointer(mutating: cstr)) else { return nil }
+                    let err: UnsafeMutablePointer<CChar>?
+                    if isNaive {
+                        var errOut: UnsafeMutablePointer<CChar>? = nil
+                        let res = startNaiveTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                        if let res { freeString(res) }
+                        err = errOut
+                    } else {
+                        err = startXray(UnsafeMutablePointer(mutating: cstr))
+                    }
+                    guard let err else { return nil }
                     defer { freeString(err) }
                     return String(cString: err)
                 }
@@ -177,11 +188,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func restartXray(config: String) {
         os_log("restarting xray due to network change", log: log, type: .default)
 
-        stopXray()
+        // Сохранённый конфиг может быть naive-обёрткой: startXray её не примет,
+        // поэтому глушим и поднимаем через naive-точки входа
+        let isNaive = config.contains("\"naive\"")
+        if isNaive {
+            stopNaive()
+        } else {
+            stopXray()
+        }
 
         // Перезапуск с тем же конфигом; C-API потокобезопасен, Swift-состояние не мутируется
         let errStr: String? = config.withCString { cstr in
-            guard let err = startXray(UnsafeMutablePointer(mutating: cstr)) else { return nil }
+            let err: UnsafeMutablePointer<CChar>?
+            if isNaive {
+                var errOut: UnsafeMutablePointer<CChar>? = nil
+                let res = startNaiveTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                if let res { freeString(res) }
+                err = errOut
+            } else {
+                err = startXray(UnsafeMutablePointer(mutating: cstr))
+            }
+            guard let err else { return nil }
             defer { freeString(err) }
             return String(cString: err)
         }

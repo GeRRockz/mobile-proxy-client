@@ -451,8 +451,8 @@ struct FetchError: Error {
         return subs.count - 1
     }
 
-    /// Одиночная share-ссылка (vless://, trojan://, ss://, vmess://, hysteria2://, hy2://)
-    /// -> сервер в подписке «Вручную». false + errorText — ссылка не распознана.
+    /// Одиночная share-ссылка (vless://, trojan://, ss://, vmess://, hysteria2://, hy2://,
+    /// naive+https://, naive://) -> сервер в подписке «Вручную». false + errorText — ссылка не распознана.
     func addServerFromLink(_ link: String) -> Bool {
         guard let server = Self.makeSavedServerFromShareLink(link) else {
             errorText = "Не удалось распознать ссылку"
@@ -804,7 +804,7 @@ struct FetchError: Error {
     }
 
     /// Парсинг тела подписки: XRAY_JSON-массив конфигов ИЛИ «классические»
-    /// share-ссылки (vless/trojan/ss/vmess/hysteria2) в base64/тексте.
+    /// share-ссылки (vless/trojan/ss/vmess/hysteria2/naive) в base64/тексте.
     /// Возвращает [] если формат не распознан.
     static func parseSubscriptionData(_ data: Data) -> [SavedServer] {
         // 1) XRAY_JSON: массив конфигов
@@ -845,10 +845,23 @@ struct FetchError: Error {
         return SavedServer(name: name, json: jsonString, desc: desc)
     }
 
-    /// Share-ссылка (vless://, trojan://, ss://, vmess://, hysteria2://, hy2://)
-    /// -> полный Xray-конфиг с proxy/direct/block + routing + tun-inbound.
+    /// Share-ссылка -> сервер. vless/trojan/ss/vmess/hysteria2 -> полный
+    /// Xray-конфиг с proxy/direct/block + routing + tun-inbound;
+    /// naive+https:// / naive:// -> JSON-обёртка {"naive":{...}} (Xray-конфиг
+    /// из неё строит ядро, startNaiveTunnel).
     /// nil — ссылка не распознана.
     private static func makeSavedServerFromShareLink(_ link: String) -> SavedServer? {
+        // naive-профили: конфиг остаётся обёрткой, tun-inbound не инъектируем
+        if let wrapperJSON = ShareLinkParser.parseNaiveLink(link) {
+            var name = "Naive"
+            if let data = wrapperJSON.data(using: .utf8),
+               let wrapper = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let remarks = wrapper["remarks"] as? String, !remarks.isEmpty
+            {
+                name = remarks
+            }
+            return SavedServer(name: name, json: wrapperJSON, desc: nil)
+        }
         guard let parsed = ShareLinkParser.parse(link) else { return nil }
         let proxy = ShareLinkParser.proxyOutboundWithTag(parsed.proxyOutbound)
         let config: [String: Any] = [
@@ -1131,6 +1144,8 @@ struct FetchError: Error {
                 while !queue.isEmpty || inFlight > 0 {
                     while inFlight < maxConcurrent, !queue.isEmpty {
                         let server = queue.removeFirst()
+                        // naive-профили не пингуем: адаптер живёт только внутри туннеля
+                        if server.configJSON.contains("\"naive\"") { continue }
                         inFlight += 1
                         group.addTask { [server, testURL, useTcp] in
                             let (ms, err) = await Self.measure(
@@ -1165,6 +1180,8 @@ struct FetchError: Error {
     /// Не отменяет и не отменён общим pingAll — параллельно, записи по id не конфликтуют.
     func pingServer(_ server: ServerItem) {
         guard !pingingIDs.contains(server.id) else { return }
+        // naive-профили не пингуем: адаптер живёт только внутри туннеля
+        guard !server.configJSON.contains("\"naive\"") else { return }
         let useTcp = pingMode == "tcp"
         // Core-путь (hysteria / не распарсился адрес) всегда нужен URL:
         // в tcp-режиме некорректный пользовательский URL заменяем дефолтным.
@@ -1246,6 +1263,8 @@ struct FetchError: Error {
     /// Адрес и порт первого не-freedom/blackhole outbound из конфига Xray.
     /// udpOnly = true (hysteria) — TCPing неприменим, только ядро.
     nonisolated private static func tcpTarget(from configJSON: String) -> (address: String, port: Int, udpOnly: Bool)? {
+        // naive-обёртка {"naive":{...}} — не Xray-конфиг: адреса прокси в ней нет
+        if configJSON.contains("\"naive\"") { return nil }
         guard
             let data = configJSON.data(using: .utf8),
             let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
@@ -1441,12 +1460,16 @@ struct FetchError: Error {
             return
         }
         // Маршрутизация/DNS: трансформируем конфиг ядром (prepareXrayConfig).
-        let prepared = Self.prepareConfig(config, routingDNS: routingDNS, isAuto: isAutoSelected)
-        if let err = prepared.error {
-            errorText = err
-            return
+        // naive-профили (обёртка {"naive":{...}}) не трогаем: ядро само построит
+        // Xray-конфиг из обёртки (startNaiveTunnel внутри туннеля).
+        if !config.contains("\"naive\"") {
+            let prepared = Self.prepareConfig(config, routingDNS: routingDNS, isAuto: isAutoSelected)
+            if let err = prepared.error {
+                errorText = err
+                return
+            }
+            config = prepared.config
         }
-        config = prepared.config
         let mgr = manager ?? NETunnelProviderManager()
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = "ru.gerrockz.kagi.PacketTunnel"

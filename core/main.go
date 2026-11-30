@@ -7,6 +7,7 @@ import "C"
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -201,23 +202,32 @@ func startXray(configJSON *C.char) *C.char {
 	debug.SetGCPercent(50)
 	debug.SetMemoryLimit(40 << 20)
 
+	if err := startXrayInternal(normalizeXHTTP(C.GoString(configJSON))); err != nil {
+		return C.CString(err.Error())
+	}
+	return nil
+}
+
+// startXrayInternal запускает экземпляр Xray из JSON-конфига cfg
+// (cfg должен быть уже нормализован через normalizeXHTTP).
+// startXray и startNaiveTunnel (naive.go) пользуются одной точкой входа.
+func startXrayInternal(cfg string) error {
 	mu.Lock()
 	defer mu.Unlock()
 	if instance != nil {
-		return C.CString("xray is already running")
+		return errors.New("xray is already running")
 	}
-	cfg := normalizeXHTTP(C.GoString(configJSON))
 	config, err := core.LoadConfig("json", strings.NewReader(cfg))
 	if err != nil {
-		return C.CString("load config: " + err.Error())
+		return fmt.Errorf("load config: %w", err)
 	}
 	server, err := core.New(config)
 	if err != nil {
-		return C.CString("new instance: " + err.Error())
+		return fmt.Errorf("new instance: %w", err)
 	}
 	if err := server.Start(); err != nil {
 		_ = server.Close()
-		return C.CString("start: " + err.Error())
+		return fmt.Errorf("start: %w", err)
 	}
 	instance = server
 	return nil

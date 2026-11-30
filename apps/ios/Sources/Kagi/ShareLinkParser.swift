@@ -10,6 +10,8 @@ import Foundation
 /// - ss://[base64url(method:password)|method:password]@host:port#name
 /// - vmess://base64(json v2rayN)
 /// - hysteria2://[auth@]host:port?params#name, hy2:// — то же самое
+/// - naive+https://user:pass@host[:port], naive://user:pass@host[:port] —
+///   профиль naive (parseNaiveLink, обёртка {"naive":{...}} вместо outbound)
 ///
 /// Имя сервера: из #fragment (URL-decoded), иначе host.
 enum ShareLinkParser {
@@ -463,5 +465,61 @@ enum ShareLinkParser {
             "streamSettings": stream,
         ]
         return (nameFromLink(link, host: host), outbound)
+    }
+
+    // MARK: - naive+https:// / naive://
+
+    /// naive+https://user:pass@host[:port] / naive://user:pass@host[:port]
+    /// -> JSON-обёртка профиля naive: {"naive":{server,port,username,password},
+    /// "remarks":host}. Порт опционален (дефолт 443). Имя сервера — host.
+    /// В отличие от parse(), возвращает не outbound, а готовую обёртку
+    /// (Xray-конфиг из неё строит ядро, startNaiveTunnel). nil — не naive-ссылка.
+    static func parseNaiveLink(_ link: String) -> String? {
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let rest: String
+        if lower.hasPrefix("naive+https://") {
+            rest = String(trimmed.dropFirst("naive+https://".count))
+        } else if lower.hasPrefix("naive://") {
+            rest = String(trimmed.dropFirst("naive://".count))
+        } else {
+            return nil
+        }
+
+        // userinfo до "@", host[:port] после (без "?"/"#")
+        guard let atIdx = rest.range(of: "@") else { return nil }
+        let userinfo = String(rest[..<atIdx.lowerBound])
+        var hostPortPart = String(rest[atIdx.upperBound...])
+        if let q = hostPortPart.range(of: "?") {
+            hostPortPart = String(hostPortPart[..<q.lowerBound])
+        }
+        if let h = hostPortPart.range(of: "#") {
+            hostPortPart = String(hostPortPart[..<h.lowerBound])
+        }
+        guard let colon = userinfo.range(of: ":") else { return nil }
+        let rawUsername = String(userinfo[..<colon.lowerBound])
+        let rawPassword = String(userinfo[colon.upperBound...])
+        let username = rawUsername.removingPercentEncoding ?? rawUsername
+        let password = rawPassword.removingPercentEncoding ?? rawPassword
+        guard !username.isEmpty, !password.isEmpty else { return nil }
+
+        guard let url = URL(string: "//" + hostPortPart),
+              let host = url.host, !host.isEmpty
+        else { return nil }
+        let port = url.port ?? 443
+
+        let wrapper: [String: Any] = [
+            "naive": [
+                "server": host,
+                "port": port,
+                "username": username,
+                "password": password,
+            ],
+            "remarks": host,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
+              let json = String(data: data, encoding: .utf8)
+        else { return nil }
+        return json
     }
 }

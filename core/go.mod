@@ -2,7 +2,11 @@ module tunnelcore
 
 go 1.27
 
-require github.com/xtls/xray-core v1.260204.0
+require (
+	github.com/refraction-networking/utls v1.8.2
+	github.com/xtls/xray-core v1.260204.0
+	golang.org/x/net v0.49.0
+)
 
 require (
 	github.com/andybalholm/brotli v1.0.6 // indirect
@@ -18,7 +22,6 @@ require (
 	github.com/pelletier/go-toml v1.9.5 // indirect
 	github.com/pires/go-proxyproto v0.9.2 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
-	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/sagernet/sing v0.5.1 // indirect
 	github.com/sagernet/sing-shadowsocks v0.2.7 // indirect
 	github.com/vishvananda/netlink v1.3.1 // indirect
@@ -28,7 +31,6 @@ require (
 	golang.org/x/crypto v0.47.0 // indirect
 	golang.org/x/exp v0.0.0-20240506185415-9bf2ced13842 // indirect
 	golang.org/x/mod v0.31.0 // indirect
-	golang.org/x/net v0.49.0 // indirect
 	golang.org/x/sync v0.19.0 // indirect
 	golang.org/x/sys v0.40.0 // indirect
 	golang.org/x/text v0.33.0 // indirect
