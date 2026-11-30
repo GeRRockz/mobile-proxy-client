@@ -2164,7 +2164,7 @@ struct ServersView: View {
         let text = newSubURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let lower = text.lowercased()
-        let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://"]
+        let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://", "naive://", "naive+https://"]
         if shareSchemes.contains(where: { lower.hasPrefix($0) }) {
             if vm.addServerFromLink(text) {
                 newSubURL = ""
@@ -2174,7 +2174,7 @@ struct ServersView: View {
                 newSubURL = ""
             }
         } else {
-            vm.errorText = "Введите URL подписки или ссылку vless://…"
+            vm.errorText = "Введите URL подписки или ссылку сервера (vless://, naive+https://…)"
         }
     }
 
