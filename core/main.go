@@ -227,6 +227,7 @@ func startXray(configJSON *C.char) *C.char {
 //
 //export stopXray
 func stopXray() {
+	naiveStop()
 	mu.Lock()
 	defer mu.Unlock()
 	if instance != nil {
