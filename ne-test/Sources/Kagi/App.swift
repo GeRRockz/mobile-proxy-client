@@ -166,8 +166,6 @@ struct FetchError: Error {
     @Published var addingSub = false
     @Published var refreshingSubID: UUID?
     @Published var errorText: String?
-    /// Журнал событий туннеля из расширения (fetchTunnelLog); при не-nil показывается sheet'ом
-    @Published var tunnelLogText: String?
     /// Результаты ping-check: serverID -> миллисекунды, -1 = ошибка
     @Published var pings: [UUID: Int] = [:]
     /// Тексты ошибок ping-check для серверов с ms == -1
@@ -217,8 +215,6 @@ struct FetchError: Error {
     private var pingGeneration = 0
     /// Поколение асинхронного запуска: completion устаревшего старта игнорируется
     private var startGeneration = 0
-    /// Идентификатор запроса журнала туннеля: инвалидирует таймаут при получении ответа
-    private var tunnelLogRequestID = 0
     /// Идёт асинхронный save/load/start — повторный вход в start запрещён
     private(set) var starting = false
 
@@ -1391,66 +1387,6 @@ struct FetchError: Error {
         }
     }
 
-    // MARK: Диагностика туннеля
-
-    /// Журнал событий расширения: запрос через sendProviderMessage (os_log расширения недоступен).
-    /// Результат — в tunnelLogText (показывает sheet), ошибки и таймаут — в errorText.
-    func fetchTunnelLog() {
-        guard let session = manager?.connection as? NETunnelProviderSession else {
-            errorText = "Сессия туннеля недоступна"
-            return
-        }
-        guard session.status == .connected else {
-            errorText = "Требуется подключение"
-            return
-        }
-        // Таймаут: если responseHandler не вызовется за 5 с — отдельная диагностика молчания
-        tunnelLogRequestID += 1
-        let requestID = tunnelLogRequestID
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self, self.tunnelLogRequestID == requestID else { return }
-            self.errorText = "Журнал: расширение молчит (handler не вызван)"
-        }
-        do {
-            try session.sendProviderMessage(Data("log".utf8)) { [weak self] data in
-                Task { @MainActor in
-                    guard let self else { return }
-                    // Ответ получен — таймаут этого запроса снимаем
-                    self.tunnelLogRequestID += 1
-                    guard let data else {
-                        // nil-ответ: responseHandler вызван, но расширение не ответило —
-                        // смотрим, какие менеджеры реально видит система
-                        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
-                            let list = managers ?? []
-                            // Всё обращение к non-Sendable managers — здесь, до Task;
-                            // в Task уходят только готовые String/Int
-                            let count = list.count
-                            let statuses = list.map {
-                                "\($0.protocolConfiguration?.serverAddress ?? "?"):\($0.connection.status.rawValue)"
-                            }.joined(separator: ", ")
-                            Task { @MainActor in
-                                guard let self else { return }
-                                let used = self.manager?.protocolConfiguration?.serverAddress ?? "nil"
-                                self.errorText = "nil-ответ; менеджеров: \(count); использован: \(used); статусы: [\(statuses)]"
-                            }
-                        }
-                        return
-                    }
-                    guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
-                        self.errorText = "Журнал: пустой ответ расширения"
-                        return
-                    }
-                    // "pong" и прочие переходные ответы показываем как есть
-                    self.tunnelLogText = text
-                }
-            }
-        } catch {
-            // Запрос не ушёл — таймаут снимаем
-            tunnelLogRequestID += 1
-            errorText = "Не удалось запросить журнал: \(error.localizedDescription)"
-        }
-    }
-
     /// Ручное выключение: сначала сохраняем снятие onDemand,
     /// иначе система сразу поднимет туннель обратно
     private func stopTunnel() {
@@ -2424,36 +2360,6 @@ private struct QRScannerSheet: View {
 
 // MARK: - Настройки
 
-/// Sheet с журналом туннеля: моноширинный selectable текст + копирование в буфер
-private struct TunnelLogSheet: View {
-    let text: String
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                Text(text)
-                    .font(.system(.footnote, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-            }
-            .navigationTitle("Журнал туннеля")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Закрыть") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Копировать") {
-                        UIPasteboard.general.string = text
-                    }
-                }
-            }
-        }
-    }
-}
-
 struct SettingsView: View {
     @EnvironmentObject private var vm: VM
     @ObservedObject var geo: GeoDataManager
@@ -2538,23 +2444,6 @@ struct SettingsView: View {
         }
         .onAppear {
             vm.geo.fromSettingsAppear(intervalDays: vm.routingDNS.geoUpdateIntervalDays, autoUpdate: vm.routingDNS.geoAutoUpdate)
-        }
-    }
-
-    /// Секция «Диагностика»: журнал событий туннеля из расширения (sendProviderMessage).
-    /// Кнопка активна только при подключённом туннеле — расширение живёт, пока он работает.
-    @ViewBuilder
-    private var diagnosticsSection: some View {
-        Section("Диагностика") {
-            Button("Журнал туннеля") {
-                vm.fetchTunnelLog()
-            }
-            .disabled(vm.vpnStatus != .connected)
-            if vm.vpnStatus != .connected {
-                Text("Требуется подключение")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -2655,7 +2544,6 @@ struct SettingsView: View {
                     }
                 }
                 geoSection
-                diagnosticsSection
                 Section("О приложении") {
                     LabeledContent("Версия", value: "0.1 (прототип)")
                     LabeledContent("Ядро", value: "Xray-core")
@@ -2668,14 +2556,6 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Настройки")
-            .sheet(isPresented: Binding(
-                get: { vm.tunnelLogText != nil },
-                set: { if !$0 { vm.tunnelLogText = nil } }
-            )) {
-                if let text = vm.tunnelLogText {
-                    TunnelLogSheet(text: text)
-                }
-            }
         }
     }
 }
