@@ -2,6 +2,11 @@ import NetworkExtension
 import os.log
 import TunnelCore
 
+/// Передача non-Sendable значений в `Task`: доступ только внутри задачи, гонок нет.
+private struct UnsafeSendable<T>: @unchecked Sendable {
+    let value: T
+}
+
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let log = OSLog(subsystem: "ru.gerrockz.kagi", category: "tunnel")
 
@@ -32,8 +37,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         setTunnelNetworkSettings(settings) { error in
             if let error {
-                os_log("setTunnelNetworkSettings failed: %{public}@",
-                       log: self.log, type: .error, error.localizedDescription)
+                os_log("setTunnelNetworkSettings failed: %{public}@", log: self.log, type: .error, error.localizedDescription)
                 completionHandler(error)
                 return
             }
@@ -50,38 +54,55 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             setTunFd(fd)
 
-            // Геобазы Xray из App Group (если загружены) — путь к каталогу current
-            let fm = FileManager.default
-            let appGroupID = "group.ru.gerrockz.kagi"
-            if let container = fm.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
-                let current = container.appendingPathComponent("GeoData/current")
-                let geoip = current.appendingPathComponent("geoip.dat")
-                let geosite = current.appendingPathComponent("geosite.dat")
-                if fm.fileExists(atPath: geoip.path), fm.fileExists(atPath: geosite.path) {
-                    current.path.withCString { cstr in
-                        setXrayAssetPath(UnsafeMutablePointer(mutating: cstr))
+            // completionHandler не Sendable — упаковываем для передачи в Task
+            let work = UnsafeSendable(value: completionHandler)
+            Task {
+                let handler = work.value
+                let logger = Logger(subsystem: "ru.gerrockz.kagi", category: "tunnel")
+                // Resolve base and ensure geo data
+                if let base = GeoDataStore.resolveBase() {
+                    let needed = GeoDataStore.configNeedsGeoData(config)
+                    do {
+                        let dir = try await GeoDataStore.ensure(base, needed: needed)
+                        if needed {
+                            dir.path.withCString { cstr in
+                                setXrayAssetPath(UnsafeMutablePointer(mutating: cstr))
+                            }
+                        }
+                    } catch {
+                        logger.error("geo data error: \(String(describing: error), privacy: .public)")
+                        handler(NSError(domain:"ru.gerrockz.kagi", code:2, userInfo:[NSLocalizedDescriptionKey:"Не удалось загрузить геобазы: \(error.localizedDescription)"]))
+                        return
                     }
-                    os_log("xray asset path set: %{public}@", log: self.log, type: .info, current.path)
+                } else if GeoDataStore.configNeedsGeoData(config) {
+                    logger.error("no base available for geo data")
+                    handler(NSError(domain:"ru.gerrockz.kagi", code:2, userInfo:[NSLocalizedDescriptionKey:"Не удалось загрузить геобазы: нет доступного контейнера"]))
+                    return
                 }
-            }
 
-            let errStr: String? = config.withCString { cstr in
-                guard let err = startXray(UnsafeMutablePointer(mutating: cstr)) else { return nil }
-                defer { freeString(err) }
-                return String(cString: err)
-            }
+                let errStr: String? = config.withCString { cstr in
+                    guard let err = startXray(UnsafeMutablePointer(mutating: cstr)) else { return nil }
+                    defer { freeString(err) }
+                    return String(cString: err)
+                }
 
-            if let errStr {
-                os_log("startXray failed: %{public}@", log: self.log, type: .error, errStr)
-                completionHandler(NSError(
-                    domain: "ru.gerrockz.kagi", code: 3,
-                    userInfo: [NSLocalizedDescriptionKey: errStr]
-                ))
-                return
-            }
+                if let errStr {
+                    logger.error("startXray failed: \(errStr, privacy: .public)")
+                    handler(NSError(
+                        domain: "ru.gerrockz.kagi", code: 3,
+                        userInfo: [NSLocalizedDescriptionKey: errStr]
+                    ))
+                    return
+                }
 
-            os_log("xray started, version %{public}@", log: self.log, type: .info, self.coreVersion())
-            completionHandler(nil)
+                let version: String = {
+                    guard let v = xrayVersion() else { return "unknown" }
+                    defer { freeString(v) }
+                    return String(cString: v)
+                }()
+                logger.info("xray started, version \(version, privacy: .public)")
+                handler(nil)
+            }
         }
     }
 

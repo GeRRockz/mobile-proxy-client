@@ -42,6 +42,7 @@ final class GeoDataManager: ObservableObject {
     private var containerURL: URL? {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
     }
+    var appGroupAvailable: Bool { containerURL != nil }
     private var currentURL: URL? {
         containerURL?.appendingPathComponent("GeoData/current")
     }

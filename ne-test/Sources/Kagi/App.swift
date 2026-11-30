@@ -1351,11 +1351,10 @@ struct FetchError: Error {
             name = server.name
         }
         // RU-режимы требуют геобаз в App Group (geoip.dat + geosite.dat)
-        if routingDNS.mode == "ruDirect" || routingDNS.mode == "ruProxy" {
-            guard geo.isReady else {
-                errorText = "Сначала загрузите геобазы в настройках"
-                return
-            }
+        if (routingDNS.mode == "ruDirect" || routingDNS.mode == "ruProxy"),
+           geo.appGroupAvailable, !geo.isReady {
+            errorText = "Сначала загрузите геобазы в настройках"
+            return
         }
         // Маршрутизация/DNS: трансформируем конфиг ядром (prepareXrayConfig).
         let prepared = Self.prepareConfig(config, routingDNS: routingDNS, isAuto: isAutoSelected)
@@ -2290,35 +2289,41 @@ struct SettingsView: View {
     @ViewBuilder
     private var geoSection: some View {
         Section("Геобазы") {
-            let m = vm.geo.current
-            if let m {
-                LabeledContent("Версия", value: m.releaseTag)
-                LabeledContent("Обновлено", value: m.downloadedAt.formatted(date: .abbreviated, time: .shortened))
-                ForEach(m.files.sorted(by: { $0.key < $1.key }), id: \.key) { name, meta in
-                    LabeledContent(name, value: "\(meta.size) байт")
-                }
-            } else if vm.routingDNS.mode == "ruDirect" || vm.routingDNS.mode == "ruProxy" {
-                Text("Списки не загружены")
-                    .foregroundStyle(.red)
-            } else {
-                Text("Геобазы не загружены")
-                    .foregroundStyle(.secondary)
-            }
-            if case .downloading = vm.geo.state {
-                ProgressView("Загрузка списков…")
-                    .progressViewStyle(.linear)
-            } else {
-                Button("Обновить списки") { vm.geo.refresh() }
-            }
-            if case .error(let msg) = vm.geo.state {
-                Text(msg)
+            if !geo.appGroupAvailable {
+                Text("App Group недоступна при текущей подписи — списки загрузятся автоматически при подключении VPN")
                     .font(.caption)
-                    .foregroundStyle(.red)
-            }
-            Toggle("Автообновление", isOn: $vm.routingDNS.geoAutoUpdate)
-            if vm.routingDNS.geoAutoUpdate {
-                Stepper("Интервал: \(vm.routingDNS.geoUpdateIntervalDays) дн.",
-                        value: $vm.routingDNS.geoUpdateIntervalDays, in: 1...90)
+                    .foregroundStyle(.secondary)
+            } else {
+                let m = vm.geo.current
+                if let m {
+                    LabeledContent("Версия", value: m.releaseTag)
+                    LabeledContent("Обновлено", value: m.downloadedAt.formatted(date: .abbreviated, time: .shortened))
+                    ForEach(m.files.sorted(by: { $0.key < $1.key }), id: \.key) { name, meta in
+                        LabeledContent(name, value: "\(meta.size) байт")
+                    }
+                } else if vm.routingDNS.mode == "ruDirect" || vm.routingDNS.mode == "ruProxy" {
+                    Text("Списки не загружены")
+                        .foregroundStyle(.red)
+                } else {
+                    Text("Геобазы не загружены")
+                        .foregroundStyle(.secondary)
+                }
+                if case .downloading = vm.geo.state {
+                    ProgressView("Загрузка списков…")
+                        .progressViewStyle(.linear)
+                } else {
+                    Button("Обновить списки") { vm.geo.refresh() }
+                }
+                if case .error(let msg) = vm.geo.state {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                Toggle("Автообновление", isOn: $vm.routingDNS.geoAutoUpdate)
+                if vm.routingDNS.geoAutoUpdate {
+                    Stepper("Интервал: \(vm.routingDNS.geoUpdateIntervalDays) дн.",
+                            value: $vm.routingDNS.geoUpdateIntervalDays, in: 1...90)
+                }
             }
         }
         .onAppear {
