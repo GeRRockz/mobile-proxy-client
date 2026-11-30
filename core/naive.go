@@ -6,6 +6,7 @@ package main
 import "C"
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -19,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
 )
 
@@ -29,6 +29,7 @@ var (
 	activeConns    = make(map[net.Conn]struct{})
 	stopSignalChan chan struct{}
 	naiveConfig    *NaiveConfig
+	naivePool      *naiveH2Pool
 )
 
 type NaiveConfig struct {
@@ -209,27 +210,96 @@ func handleSocks5(conn net.Conn) {
 	<-errChan
 }
 
-func naiveDialFromConfig(cfg *NaiveConfig, targetHost string, targetPort int) (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	tcpConn, err := dialer.Dial("tcp", net.JoinHostPort(cfg.Server, strconv.Itoa(cfg.Port)))
+// naiveH2Pool — единый долгоживущий HTTP/2-коннект к naive-серверу.
+// Все SOCKS CONNECT мультиплексируются стримами одного *http2.ClientConn
+// (stdlib TLS, без фингерпринта — как в sing-box naive). При смерти конна
+// (GOAWAY/закрытие) пул пересоздаётся при следующем обращении.
+type naiveH2Pool struct {
+	cfg     *NaiveConfig
+	mu      sync.Mutex
+	cc      *http2.ClientConn
+	tlsConn *tls.Conn
+}
+
+// getCC возвращает живой ClientConn, при необходимости диаля новый
+// (TCP + TLS handshake + h2 preface) под контекстом с таймаутом.
+func (p *naiveH2Pool) getCC() (*http2.ClientConn, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cc != nil && p.cc.CanTakeNewRequest() {
+		return p.cc, nil
+	}
+	p.closeLocked()
+
+	d := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 10 * time.Second},
+		Config: &tls.Config{
+			ServerName:         p.cfg.Server,
+			NextProtos:         []string{"h2"},
+			InsecureSkipVerify: p.cfg.InsecureSkipVerify,
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tc, err := d.DialContext(ctx, "tcp", net.JoinHostPort(p.cfg.Server, strconv.Itoa(p.cfg.Port)))
 	if err != nil {
 		return nil, err
 	}
+	tlsConn := tc.(*tls.Conn)
 
-	tlsConf := &utls.Config{
-		ServerName:         cfg.Server,
-		NextProtos:         []string{"h2"},
-		InsecureSkipVerify: cfg.InsecureSkipVerify,
-	}
-
-	uConn := utls.UClient(tcpConn, tlsConf, utls.HelloChrome_Auto)
-	if err := uConn.Handshake(); err != nil {
-		tcpConn.Close()
+	tr := &http2.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	cc, err := tr.NewClientConn(tlsConn)
+	if err != nil {
+		tlsConn.Close()
 		return nil, err
 	}
+	p.tlsConn, p.cc = tlsConn, cc
+	return cc, nil
+}
 
-	tr := &http2.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+// reset закрывает пул, если в нём ещё лежит переданный cc (иначе закрытие
+// пропускаем — cc уже заменён другим гороутином на свежий).
+func (p *naiveH2Pool) reset(cc *http2.ClientConn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cc == cc {
+		p.closeLocked()
+	}
+}
+
+func (p *naiveH2Pool) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closeLocked()
+}
+
+func (p *naiveH2Pool) closeLocked() {
+	if p.cc != nil {
+		p.cc.Close() // закрывает и нижележащий tls.Conn
+		p.cc, p.tlsConn = nil, nil
+	}
+}
+
+// getNaivePool возвращает пул для конфига, лениво создавая его.
+// В рантайме конфиг один на инстанс адаптера; смена конфига (только тесты)
+// закрывает старый пул и создаёт новый.
+func getNaivePool(cfg *NaiveConfig) *naiveH2Pool {
+	naiveMu.Lock()
+	defer naiveMu.Unlock()
+	if naivePool == nil || naivePool.cfg != cfg {
+		if naivePool != nil {
+			naivePool.close()
+		}
+		naivePool = &naiveH2Pool{cfg: cfg}
+	}
+	return naivePool
+}
+
+func naiveDialFromConfig(cfg *NaiveConfig, targetHost string, targetPort int) (net.Conn, error) {
+	pool := getNaivePool(cfg)
+	cc, err := pool.getCC()
+	if err != nil {
+		return nil, err
 	}
 
 	// Полнодуплексный HTTP/2 CONNECT: тело запроса — пайп без END_STREAM,
@@ -239,38 +309,48 @@ func naiveDialFromConfig(cfg *NaiveConfig, targetHost string, targetPort int) (n
 	auth := base64.StdEncoding.EncodeToString([]byte(cfg.Username + ":" + cfg.Password))
 	req, err := http.NewRequest("CONNECT", "https://"+net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), pr)
 	if err != nil {
-		uConn.Close()
+		pw.Close()
 		return nil, err
 	}
 	req.Header.Set("Proxy-Authorization", "Basic "+auth)
 	req.Header.Set("Host", net.JoinHostPort(targetHost, strconv.Itoa(targetPort)))
 
-	cc, err := tr.NewClientConn(uConn)
-	if err != nil {
-		uConn.Close()
-		return nil, err
+	// RoundTrip стримом на общем ClientConn. Если конн умер (GOAWAY/обрыв),
+	// закрываем пул и повторяем один раз на свежем конне: тело-пайп ещё
+	// не читалось, повтор запроса безопасен.
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		resp, err = cc.RoundTrip(req)
+		if err == nil {
+			break
+		}
+		if cc.CanTakeNewRequest() {
+			break // ошибка стрима, конн жив — ретрай не поможет
+		}
+		pool.reset(cc)
+		cc, err = pool.getCC()
+		if err != nil {
+			break
+		}
 	}
-
-	resp, err := cc.RoundTrip(req)
 	if err != nil {
-		uConn.Close()
 		pw.Close()
 		return nil, err
 	}
 
 	if resp.StatusCode != 200 {
 		resp.Body.Close()
-		uConn.Close()
 		pw.Close()
 		return nil, fmt.Errorf("upstream proxy returned status %d", resp.StatusCode)
 	}
 
+	// Туннель закрывает ТОЛЬКО свой стрим: resp.Body + pw.
+	// Общий ClientConn закрывают naiveStop или пересоздание пула.
 	return &naiveConn{
 		reader: resp.Body,
 		writer: pw,
-		conn:   uConn,
 		closer: func() {
-			uConn.Close()
+			resp.Body.Close()
 			pw.Close()
 		},
 	}, nil
@@ -284,7 +364,6 @@ type naiveConn struct {
 	reader io.Reader
 	writer io.Writer
 	closer func()
-	conn   net.Conn // нижележащий (для дедлайнов); может быть nil
 }
 
 func (c *naiveConn) Read(b []byte) (n int, err error)  { return c.reader.Read(b) }
@@ -292,26 +371,13 @@ func (c *naiveConn) Write(b []byte) (n int, err error) { return c.writer.Write(b
 func (c *naiveConn) Close() error                      { c.closer(); return nil }
 func (c *naiveConn) LocalAddr() net.Addr               { return nil }
 func (c *naiveConn) RemoteAddr() net.Addr              { return nil }
-func (c *naiveConn) SetDeadline(t time.Time) error {
-	if c.conn != nil {
-		return c.conn.SetDeadline(t)
-	}
-	return nil
-}
 
-func (c *naiveConn) SetReadDeadline(t time.Time) error {
-	if c.conn != nil {
-		return c.conn.SetReadDeadline(t)
-	}
-	return nil
-}
-
-func (c *naiveConn) SetWriteDeadline(t time.Time) error {
-	if c.conn != nil {
-		return c.conn.SetWriteDeadline(t)
-	}
-	return nil
-}
+// Дедлайны no-op: базовое соединение общее для всех стримов пула,
+// SetDeadline на нём сломал бы соседние туннели. От зависаний при
+// создании защищает контекст-таймаут в naiveH2Pool.getCC.
+func (c *naiveConn) SetDeadline(t time.Time) error      { return nil }
+func (c *naiveConn) SetReadDeadline(t time.Time) error  { return nil }
+func (c *naiveConn) SetWriteDeadline(t time.Time) error { return nil }
 
 func naiveStop() {
 	naiveMu.Lock()
@@ -324,6 +390,10 @@ func naiveStop() {
 		conn.Close()
 	}
 	activeConns = make(map[net.Conn]struct{})
+	if naivePool != nil {
+		naivePool.close()
+		naivePool = nil
+	}
 	naiveListener = nil
 	stopSignalChan = make(chan struct{})
 }
