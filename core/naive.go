@@ -296,7 +296,14 @@ func getNaivePool(cfg *NaiveConfig) *naiveH2Pool {
 }
 
 func naiveDialFromConfig(cfg *NaiveConfig, targetHost string, targetPort int) (net.Conn, error) {
-	pool := getNaivePool(cfg)
+	return naiveDialWithPool(getNaivePool(cfg), targetHost, targetPort)
+}
+
+// naiveDialWithPool — диал на ГОТОВОМ пуле (без обращения к глобальному
+// naivePool): нужен ping-пути, который поднимает собственный пул и работает
+// параллельно с живым туннелем. Поведение идентично диалу через адаптер.
+func naiveDialWithPool(pool *naiveH2Pool, targetHost string, targetPort int) (net.Conn, error) {
+	cfg := pool.cfg
 	cc, err := pool.getCC()
 	if err != nil {
 		return nil, err

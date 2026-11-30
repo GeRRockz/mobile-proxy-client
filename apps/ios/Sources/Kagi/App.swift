@@ -1256,13 +1256,14 @@ struct FetchError: Error {
     }
 
     /// Выбрать способ замера: tcp-режим и не UDP-only -> TCPing, иначе ядро.
+    /// Обёртки naive/mieru пингуются ядром (pingOne строит профильный диал
+    /// локально, без адаптера туннеля); в tcp-режиме TCPing для них доступен
+    /// через tcpTarget (mieru:// без порта и диапазоны — fallback в ядро).
     nonisolated private static func measure(
         configJSON: String,
         testURL: String,
         tcp: Bool
     ) async -> (Int, String?) {
-        var tcp = tcp
-        if configJSON.contains("\"naive\"") || configJSON.contains("\"mieru\"") { tcp = true }
         if tcp, let target = Self.tcpTarget(from: configJSON), !target.udpOnly {
             return await Self.tcpPing(address: target.address, port: target.port)
         }
@@ -1277,10 +1278,12 @@ struct FetchError: Error {
         }
     }
 
-    /// Адрес и порт для TCPing: naive-обёртка {"naive":{server,port}} (пингуем
-    /// сам naive-сервер), mieru-обёртка {"mieru":{url}} — только mierus://
-    /// (host + порт из query "port"; mieru:// — base64-конфиг, TCPing недоступен),
-    /// либо первый не-freedom/blackhole outbound из конфига Xray.
+    /// Адрес и порт для TCPing (только tcp-режим): naive-обёртка
+    /// {"naive":{server,port}} (пингуем сам naive-сервер), mieru-обёртка
+    /// {"mieru":{url}} — только mierus:// (host + порт из query "port");
+    /// для mieru:// (base64) и диапазонов портов TCPing недоступен — замер
+    /// уходит в ядерный пинг (pingOne). Либо первый не-freedom/blackhole
+    /// outbound из конфига Xray.
     /// udpOnly = true (hysteria) — TCPing неприменим, только ядро.
     nonisolated private static func tcpTarget(from configJSON: String) -> (address: String, port: Int, udpOnly: Bool)? {
         if let data = configJSON.data(using: .utf8),

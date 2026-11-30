@@ -6,6 +6,7 @@ package main
 import "C"
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,11 +17,13 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unsafe"
 
+	"github.com/enfein/mieru/v3/apis/client"
 	"github.com/xtls/xray-core/core"
 	_ "github.com/xtls/xray-core/main/distro/all"
 )
@@ -83,6 +86,12 @@ func shortError(s string) string {
 }
 
 func pingOne(configJSON, testURL string) (int64, error) {
+	if w, err := parsePingWrapper(configJSON); err != nil {
+		return 0, err
+	} else if w != nil {
+		return pingWrapper(w, testURL)
+	}
+
 	var cfg map[string]any
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
 		return 0, err
@@ -139,6 +148,130 @@ func pingOne(configJSON, testURL string) (int64, error) {
 		return 0, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	return time.Since(start).Milliseconds(), nil
+}
+
+// pingConfigWrapper — JSON-обёртка профиля naive/mieru для pingOne:
+// {"naive":{...}} / {"mieru":{"url":...}} (+ remarks). Обёртка — если ровно
+// одна секция непустая и не "null" (обе сразу — ошибка, ни одной — это
+// обычный Xray-конфиг, идёт путём выше).
+type pingConfigWrapper struct {
+	Naive   json.RawMessage `json:"naive"`
+	Mieru   json.RawMessage `json:"mieru"`
+	Remarks string          `json:"remarks"`
+}
+
+// parsePingWrapper разбирает configJSON как обёртку профиля naive/mieru.
+// Возвращает (обёртка, nil), если ровно одна секция задана; (nil, nil) —
+// секций нет (путь Xray); ошибку — если заданы обе. Битый JSON — тоже
+// (nil, nil): путь Xray выдаст свою ошибку парсинга.
+func parsePingWrapper(configJSON string) (*pingConfigWrapper, error) {
+	var w pingConfigWrapper
+	if err := json.Unmarshal([]byte(configJSON), &w); err != nil {
+		return nil, nil
+	}
+	naiveSet := len(w.Naive) > 0 && string(w.Naive) != "null"
+	mieruSet := len(w.Mieru) > 0 && string(w.Mieru) != "null"
+	switch {
+	case naiveSet && mieruSet:
+		return nil, errors.New("wrapper must have exactly one of naive, mieru sections")
+	case naiveSet, mieruSet:
+		return &w, nil
+	default:
+		return nil, nil
+	}
+}
+
+// pingWrapper пингует обёртку профиля naive/mieru: поднимает для замера
+// ЛОКАЛЬНОЕ соединение протокола и делает GET testURL через http.Client
+// с этим диалом (замер — зеркально Xray-пути pingOne: от старта GET,
+// дренаж до 4096 байт, статус >= 500 — ошибка).
+func pingWrapper(w *pingConfigWrapper, testURL string) (int64, error) {
+	dial, cleanup, proto, err := pingWrapperDial(w)
+	if err != nil {
+		return 0, fmt.Errorf("%s ping: %w", proto, err)
+	}
+	defer cleanup()
+
+	client := &http.Client{
+		Timeout: 6 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, portStr, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				port, err := strconv.Atoi(portStr)
+				if err != nil {
+					return nil, err
+				}
+				return dial(ctx, host, port)
+			},
+			DisableKeepAlives: true,
+		},
+	}
+	start := time.Now()
+	resp, err := client.Get(testURL)
+	if err != nil {
+		return 0, fmt.Errorf("%s ping: %w", proto, err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return 0, fmt.Errorf("%s ping: status %d", proto, resp.StatusCode)
+	}
+	return time.Since(start).Milliseconds(), nil
+}
+
+// pingWrapperDial строит диал-функцию + cleanup для обёртки. Глобальное
+// состояние адаптеров (naivePool, mieruClient и пр.) НЕ трогаем: пинг идёт
+// параллельно с работающим туннелем и с пингами других серверов.
+// naive — собственный naiveH2Pool (naiveDialWithPool); mieru — собственный
+// client.NewClient (после Stop не переиспользуется).
+func pingWrapperDial(w *pingConfigWrapper) (dial func(ctx context.Context, host string, port int) (net.Conn, error), cleanup func(), proto string, err error) {
+	if len(w.Naive) > 0 && string(w.Naive) != "null" {
+		var cfg NaiveConfig
+		if err := json.Unmarshal(w.Naive, &cfg); err != nil {
+			return nil, nil, "naive", err
+		}
+		if err := cfg.Validate(); err != nil {
+			return nil, nil, "naive", fmt.Errorf("validation: %w", err)
+		}
+		pool := &naiveH2Pool{cfg: &cfg}
+		return func(ctx context.Context, host string, port int) (net.Conn, error) {
+			_ = ctx // naive-диал на пул-конне без контекста (как в адаптере)
+			return naiveDialWithPool(pool, host, port)
+		}, pool.close, "naive", nil
+	}
+
+	var mc MieruConfig
+	if err := json.Unmarshal(w.Mieru, &mc); err != nil {
+		return nil, nil, "mieru", err
+	}
+	if err := mc.Validate(); err != nil {
+		return nil, nil, "mieru", fmt.Errorf("validation: %w", err)
+	}
+	profile, err := mieruProfileFromLink(mc.URL)
+	if err != nil {
+		return nil, nil, "mieru", fmt.Errorf("profile: %w", err)
+	}
+	c := client.NewClient()
+	if err := c.Store(&client.ClientConfig{Profile: profile}); err != nil {
+		return nil, nil, "mieru", fmt.Errorf("client store: %w", err)
+	}
+	if err := c.Start(); err != nil {
+		return nil, nil, "mieru", fmt.Errorf("client start: %w", err)
+	}
+	return func(ctx context.Context, host string, port int) (net.Conn, error) {
+		// addr — как в SOCKS5-обработчике адаптера: IP — *net.TCPAddr,
+		// домен — mieruTargetAddr (FQDN резолвит сервер)
+		var addr net.Addr
+		if ip := net.ParseIP(host); ip != nil {
+			addr = &net.TCPAddr{IP: ip, Port: port}
+		} else {
+			addr = mieruTargetAddr{host: host, port: port}
+		}
+		return c.DialContext(ctx, addr)
+	}, func() { _ = c.Stop() }, "mieru", nil
 }
 
 // normalizeXHTTP переименовывает устаревшие ключи XHTTP extra

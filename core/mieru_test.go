@@ -3,8 +3,11 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 	"time"
@@ -276,6 +279,43 @@ func udpPingPong(t *testing.T, uc *net.UDPConn, dest *net.UDPAddr, payload strin
 	if string(got) != payload {
 		t.Fatalf("echo mismatch: got %q want %q", got, payload)
 	}
+}
+
+// TestPingOneMieruWrapper: pingOne обёртки {"mieru":{"url":...}} — GET через
+// локальный mieru-клиент (свой NewClient, глобальный адаптер не трогается);
+// после пинга глобальное состояние не задето — mieruStart поднимается.
+func TestPingOneMieruWrapper(t *testing.T) {
+	mieruPort := startMieruTestServer(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer ts.Close()
+
+	link := "mierus://user:password@127.0.0.1?profile=test&port=" + strconv.Itoa(mieruPort) + "&protocol=TCP"
+	wrapper := fmt.Sprintf(`{"mieru":{"url":%q},"remarks":"t"}`, link)
+	ms, err := pingOne(wrapper, ts.URL)
+	if err != nil {
+		t.Fatalf("pingOne: %v", err)
+	}
+	if ms < 0 {
+		t.Fatalf("pingOne ms = %d", ms)
+	}
+
+	// глобальное состояние адаптера не задето: ping поднял свой клиент
+	mieruMu.Lock()
+	leaked := mieruListener != nil || mieruClient != nil
+	mieruMu.Unlock()
+	if leaked {
+		t.Fatal("mieru adapter state leaked after pingOne")
+	}
+
+	// адаптер должен подняться с тем же конфигом (не «already running»)
+	cfgJSON, _ := json.Marshal(MieruConfig{URL: link})
+	addr, err := mieruStart(string(cfgJSON))
+	if err != nil {
+		t.Fatalf("mieruStart after pingOne: %v", err)
+	}
+	defer mieruStop()
+	t.Logf("adapter after ping: %s", addr)
 }
 
 // mieruTestServeConn — серверная сторона e2e: socks5 CONNECT / UDP ASSOCIATE
