@@ -423,6 +423,8 @@ struct FetchError: Error {
                     // Первая подписка — сразу активная
                     self.setActiveSub(sub.id)
                 }
+                // Пользователь явно добавляет свежий набор — сразу выбираем «Авто» поверх новой подписки
+                self.setSelected(Self.autoServerID)
             }
         }
         return true
