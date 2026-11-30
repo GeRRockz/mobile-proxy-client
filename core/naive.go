@@ -388,7 +388,8 @@ func startNaiveTunnel(wrapperJSON *C.char, errOut **C.char) *C.char {
 
 // naiveXrayConfig — Xray-конфиг туннеля naive: TUN-инбаунд (utun9, sniffing
 // routeOnly) + SOCKS5-outbound на локальный адаптер (tag "proxy"), freedom
-// ("direct") и blackhole ("block"), terminal-правило tcp,udp -> proxy,
+// ("direct"), blackhole ("block") и dns-out, перехват TUN-DNS (:53 tcp,udp)
+// в dns-out первым правилом, terminal-правило tcp,udp -> proxy,
 // DNS-over-HTTPS Cloudflare в IPv4.
 func naiveXrayConfig(socksHost string, socksPort int) map[string]any {
 	return map[string]any{
@@ -415,11 +416,13 @@ func naiveXrayConfig(socksHost string, socksPort int) map[string]any {
 					},
 				},
 			},
+			map[string]any{"tag": "dns-out", "protocol": "dns"},
 			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"domainStrategy": "UseIPv4"}},
 			map[string]any{"tag": "block", "protocol": "blackhole"},
 		},
 		"routing": map[string]any{
 			"rules": []any{
+				map[string]any{"type": "field", "inboundTag": []any{"tun"}, "port": "53", "network": "tcp,udp", "outboundTag": "dns-out"},
 				map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "proxy"},
 			},
 		},
