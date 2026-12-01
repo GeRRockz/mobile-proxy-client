@@ -235,6 +235,11 @@ struct FetchError: Error {
     private var startGeneration = 0
     /// Идёт асинхронный save/load/start — повторный вход в start запрещён
     private(set) var starting = false
+    /// Polling капчи OpenFlux для локальных уведомлений (пока приложение живо)
+    private var captchaPollTask: Task<Void, Never>?
+    private var captchaBGTask = UIBackgroundTaskIdentifier.invalid
+    /// captcha.time последнего увиденного события ("" — captcha нет)
+    private var lastCaptchaTime = ""
 
     /// Плоский список серверов из всех подписок (ping, сортировка, валидация выбора)
     var servers: [ServerItem] {
@@ -367,6 +372,58 @@ struct FetchError: Error {
             restartAfterStop = false
             start()
         }
+        syncCaptchaPolling()
+    }
+
+    // MARK: Уведомления о капче OpenFlux
+
+    /// Polling статуса OpenFlux для детекта captcha-событий. Best-effort:
+    /// работает, пока приложение живо (foreground или удерживается
+    /// background-task); когда приложение приостановлено/выгружено системой,
+    /// polling не идёт и уведомление не придёт.
+    private func syncCaptchaPolling() {
+        let shouldPoll = isConnected || isTransitioning
+        if shouldPoll {
+            guard captchaPollTask == nil else { return }
+            captchaPollTask = Task { [weak self] in
+                await self?.captchaPollLoop()
+            }
+        } else if let task = captchaPollTask {
+            task.cancel()
+            captchaPollTask = nil
+            endCaptchaBGTask()
+            lastCaptchaTime = ""
+        }
+    }
+
+    private func captchaPollLoop() async {
+        beginCaptchaBGTask()
+        defer { endCaptchaBGTask() }
+        while !Task.isCancelled {
+            let captcha = await OpenFluxStatusClient.status()?.captcha
+            if let time = captcha?.time, !time.isEmpty, time != lastCaptchaTime {
+                lastCaptchaTime = time
+                OpenFluxNotifications.notifyCaptcha(time: time)
+            } else if captcha == nil {
+                lastCaptchaTime = ""
+            }
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+        }
+    }
+
+    /// Удержание polling в фоне несколько секунд (переход в background):
+    /// доставить уведомление о капче, если событие случилось прямо сейчас
+    private func beginCaptchaBGTask() {
+        guard captchaBGTask == .invalid else { return }
+        captchaBGTask = UIApplication.shared.beginBackgroundTask { [weak self] in
+            self?.endCaptchaBGTask()
+        }
+    }
+
+    private func endCaptchaBGTask() {
+        guard captchaBGTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(captchaBGTask)
+        captchaBGTask = .invalid
     }
 
     func loadManager() {

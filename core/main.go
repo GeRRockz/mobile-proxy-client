@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -105,13 +106,29 @@ const (
 	coreConnectMemLimit = 24 << 20
 )
 
+// coreMemLimitCurrent — применённый в runtime лимит (единый источник для
+// статуса: SetMemoryLimit(-1) — документированный геттер, но зависимость от
+// неявного состояния runtime нам не нужна). Пишется только в setCoreMemLimit.
+var coreMemLimitCurrent int64
+
+// setCoreMemLimit устанавливает лимит и запоминает его.
+func setCoreMemLimit(limit int64) {
+	atomic.StoreInt64(&coreMemLimitCurrent, limit)
+	debug.SetMemoryLimit(limit)
+}
+
+// coreMemLimitSnapshot — применённый лимит (для /openflux/status).
+func coreMemLimitSnapshot() int64 {
+	return atomic.LoadInt64(&coreMemLimitCurrent)
+}
+
 // applyCoreMemLimits — рабочий лимит + агрессивный GC. Вызывается в
 // начале КАЖДОГО start*-пути (не только startXray): адаптерные пути
 // стартуют Xray через startXrayInternal, а их build/хендшейк
 // (scrypt-деривации — самые памятьёмкие) идут ДО него.
 func applyCoreMemLimits() {
 	debug.SetGCPercent(50)
-	debug.SetMemoryLimit(coreMemLimit)
+	setCoreMemLimit(coreMemLimit)
 }
 
 func shortError(s string) string {

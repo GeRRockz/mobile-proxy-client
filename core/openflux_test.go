@@ -10,11 +10,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1038,5 +1042,886 @@ func TestOpenFluxOnConnectedNotFiredAfterStop(t *testing.T) {
 	}
 	if st := openfluxAdapterState(); st != ofStateStopped {
 		t.Fatalf("state = %q, want stopped", st)
+	}
+}
+
+// stubCarrierTransport — raw-транспорт для тестов гейта обёртки.
+type stubCarrierTransport struct {
+	mu      sync.Mutex
+	starts  int
+	stops   int
+	err     error
+	blockCh chan struct{} // если задан: Start висит до закрытия (Stop)
+}
+
+func newStubCarrier(err error) *stubCarrierTransport {
+	return &stubCarrierTransport{err: err}
+}
+
+func (s *stubCarrierTransport) Start() error {
+	s.mu.Lock()
+	block := s.blockCh
+	s.starts++
+	s.mu.Unlock()
+	if block != nil {
+		<-block
+		return s.err
+	}
+	return s.err
+}
+
+func (s *stubCarrierTransport) Stop() error {
+	s.mu.Lock()
+	s.stops++
+	block := s.blockCh
+	s.mu.Unlock()
+	if block != nil {
+		close(block)
+		s.blockCh = nil
+	}
+	return nil
+}
+
+func (s *stubCarrierTransport) Send([]byte) error               { return nil }
+func (s *stubCarrierTransport) Receive(func([]byte))            {}
+func (s *stubCarrierTransport) IsConnected() bool               { return false }
+func (s *stubCarrierTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
+
+func (s *stubCarrierTransport) counters() (int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.starts, s.stops
+}
+
+// TestOpenFluxCarrierPark: captcha-ошибка паркует носитель — немедленный
+// повторный Start не доходит до внутреннего транспорта; после истечения
+// parkUntil попытка разрешается.
+func TestOpenFluxCarrierPark(t *testing.T) {
+	stub := newStubCarrier(errors.New("auth: yandex docs: captcha required"))
+	w := &openfluxCarrierWrap{Transport: stub, name: "vyandex"}
+
+	if err := w.Start(); err == nil {
+		t.Fatal("captcha error swallowed")
+	}
+	starts, _ := stub.counters()
+	if starts != 1 {
+		t.Fatalf("real starts = %d, want 1", starts)
+	}
+	parked, reason, retryAt, attempts := w.parkState()
+	if !parked || reason == "" || retryAt.IsZero() || attempts != 1 {
+		t.Fatalf("parkState = (%v, %q, %v, %d), want parked with reason", parked, reason, retryAt, attempts)
+	}
+
+	// ретраи supervise — дешёвые гейт-блоки: внутренний транспорт не зовётся
+	for i := 0; i < 5; i++ {
+		if err := w.Start(); err == nil {
+			t.Fatal("parked carrier started")
+		}
+	}
+	starts, _ = stub.counters()
+	if starts != 1 {
+		t.Fatalf("real starts after parked retries = %d, want 1", starts)
+	}
+
+	// срок парковки истёк — попытка разрешается (и паркуется снова)
+	w.mu.Lock()
+	w.parkUntil = time.Now().Add(-time.Second)
+	w.mu.Unlock()
+	if err := w.Start(); err == nil {
+		t.Fatal("captcha error swallowed after unpark")
+	}
+	starts, _ = stub.counters()
+	if starts != 2 {
+		t.Fatalf("real starts after park expiry = %d, want 2", starts)
+	}
+	parked, _, _, _ = w.parkState()
+	if !parked {
+		t.Fatal("carrier not re-parked after failed retry")
+	}
+}
+
+// TestOpenFluxCarrierBackoff: сетевая ошибка → немедленный повтор
+// гейт-блокируется; после истечения backoff — реальная попытка; успех
+// сбрасывает расписание. Плюс таблица openfluxNextBackoff.
+func TestOpenFluxCarrierBackoff(t *testing.T) {
+	// расписание: 5s → 10 → 20 → 40 → 80 → 160 → 300 → 300
+	want := []time.Duration{
+		5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second,
+		80 * time.Second, 160 * time.Second, 300 * time.Second, 300 * time.Second,
+	}
+	prev := time.Duration(0)
+	for i, w := range want {
+		prev = openfluxNextBackoff(prev)
+		if prev != w {
+			t.Errorf("backoff step %d = %v, want %v", i, prev, w)
+		}
+	}
+
+	stub := newStubCarrier(errors.New("dial tcp: connection refused"))
+	wrap := &openfluxCarrierWrap{Transport: stub, name: "direct"}
+	if err := wrap.Start(); err == nil {
+		t.Fatal("network error swallowed")
+	}
+	// немедленный ретрай — гейт
+	for i := 0; i < 3; i++ {
+		if err := wrap.Start(); err == nil {
+			t.Fatal("backoff gate passed immediately")
+		}
+	}
+	starts, _ := stub.counters()
+	if starts != 1 {
+		t.Fatalf("real starts during backoff = %d, want 1", starts)
+	}
+	_, _, retryAt, attempts := wrap.parkState()
+	if retryAt.IsZero() || attempts != 1 {
+		t.Fatalf("parkState retryAt=%v attempts=%d, want backoff scheduled", retryAt, attempts)
+	}
+
+	// backoff истёк — реальная попытка
+	wrap.mu.Lock()
+	wrap.nextAt = time.Now().Add(-time.Second)
+	wrap.mu.Unlock()
+	if err := wrap.Start(); err == nil {
+		t.Fatal("network error swallowed after backoff")
+	}
+	starts, _ = stub.counters()
+	if starts != 2 {
+		t.Fatalf("real starts after backoff expiry = %d, want 2", starts)
+	}
+
+	// успех сбрасывает расписание
+	stub.mu.Lock()
+	stub.err = nil
+	stub.mu.Unlock()
+	wrap.mu.Lock()
+	wrap.nextAt = time.Now().Add(-time.Second)
+	wrap.mu.Unlock()
+	if err := wrap.Start(); err != nil {
+		t.Fatalf("successful start: %v", err)
+	}
+	if err := wrap.Start(); err != nil {
+		t.Fatalf("start after success must be immediate, got: %v", err)
+	}
+	starts, _ = stub.counters()
+	if starts != 4 {
+		t.Fatalf("real starts after success reset = %d, want 4", starts)
+	}
+}
+
+// TestOpenFluxCarrierAttemptTimeout: залипший Start (avito-кейс) —
+// wrap.Start возвращается по таймауту БЕЗ ожидания зависшей попытки;
+// повтор до завершения предыдущей невозможен; поздний результат
+// игнорируется (seq-гвард); следующая попытка = пересоздание raw.
+func TestOpenFluxCarrierAttemptTimeout(t *testing.T) {
+	prev := openfluxAttemptTimeout
+	defer func() { openfluxAttemptTimeout = prev }()
+	openfluxAttemptTimeout = 150 * time.Millisecond
+
+	stub := newStubCarrier(nil)
+	stub.mu.Lock()
+	stub.blockCh = make(chan struct{})
+	stub.mu.Unlock()
+	w := &openfluxCarrierWrap{
+		Transport: stub, name: "avito", typ: "direct",
+		params: map[string]any{"dial": "127.0.0.1:1"}, // raw для пересоздания
+	}
+
+	// 1. таймаут: быстрый возврат, зависшая попытка продолжает висеть
+	err := make(chan error, 1)
+	go func() { err <- w.Start() }()
+	select {
+	case e := <-err:
+		if e != errOpenFluxAttemptTimeout {
+			t.Fatalf("stuck start error = %v, want attempt timeout", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stuck start did not time out")
+	}
+	starts, _ := stub.counters()
+	if starts != 1 {
+		t.Fatalf("real starts = %d, want 1", starts)
+	}
+	w.mu.Lock()
+	parked, needsSwap := w.parked, w.needsSwap
+	inFlight := w.attemptInFlight
+	w.mu.Unlock()
+	if !parked || !needsSwap {
+		t.Fatalf("parked=%v needsSwap=%v, want timeout-parked with swap", parked, needsSwap)
+	}
+	if !inFlight {
+		t.Fatal("stuck attempt must stay in flight (not finished)")
+	}
+
+	// 2. попытка до истечения парковки — гейт, raw не трогаем
+	for i := 0; i < 3; i++ {
+		if e := w.Start(); e == nil {
+			t.Fatal("parked (timeout) carrier started")
+		}
+	}
+	starts, _ = stub.counters()
+	if starts != 1 {
+		t.Fatalf("real starts during timeout-park = %d, want 1", starts)
+	}
+
+	// 3. поздний результат зависшей попытки игнорируется: она завершается,
+	// состояние гейта не меняется
+	stub.mu.Lock()
+	if stub.blockCh != nil {
+		close(stub.blockCh)
+		stub.blockCh = nil
+	}
+	stub.mu.Unlock()
+	time.Sleep(100 * time.Millisecond) // гороутина попытки доходит до defer
+	w.mu.Lock()
+	parked = w.parked
+	w.mu.Unlock()
+	if !parked {
+		t.Fatal("late completion of stuck attempt changed gate state")
+	}
+
+	// 4. после истечения парковки — пересоздание: новый raw, старый
+	// остановлен (best-effort), scrypt/keyStore над обёрткой — не тронуты.
+	// Start нового raw может вернуть nil (direct диалит фоном) — важен сам
+	// факт свайпа и сброса needsSwap.
+	w.mu.Lock()
+	w.parkUntil = time.Now().Add(-time.Second)
+	w.mu.Unlock()
+	_ = w.Start()
+	if w.raw() == transport.Transport(stub) {
+		t.Fatal("raw was not recreated after timeout park expiry")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, stops := stub.counters()
+		if stops >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("old raw not stopped after recreation")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	w.mu.Lock()
+	attempts := w.attempts
+	needsSwap = w.needsSwap
+	w.mu.Unlock()
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts)
+	}
+	if needsSwap {
+		t.Fatal("needsSwap not cleared by recreation")
+	}
+}
+
+// TestOpenFluxExitIPFallback: перебор целей — мусор от первой, IP от
+// второй; в ответе — сработавшая цель.
+func TestOpenFluxExitIPFallback(t *testing.T) {
+	// SOCKS-стаб, отвечающий по домену: bad.example — мусор, good.example — IP
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				head := make([]byte, 3)
+				if _, err := io.ReadFull(c, head); err != nil {
+					return
+				}
+				if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+					return
+				}
+				hdr := make([]byte, 4)
+				if _, err := io.ReadFull(c, hdr); err != nil || hdr[1] != 0x01 {
+					return
+				}
+				var host string
+				switch hdr[3] {
+				case 0x03:
+					lb := make([]byte, 1)
+					if _, err := io.ReadFull(c, lb); err != nil {
+						return
+					}
+					b := make([]byte, int(lb[0]))
+					if _, err := io.ReadFull(c, b); err != nil {
+						return
+					}
+					host = string(b)
+					pb := make([]byte, 2)
+					if _, err := io.ReadFull(c, pb); err != nil {
+						return
+					}
+				default:
+					return
+				}
+				if _, err := c.Write(socksReply(0x00)); err != nil {
+					return
+				}
+				buf := make([]byte, 4096)
+				if _, err := c.Read(buf); err != nil {
+					return
+				}
+				if host == "good.example" {
+					_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n198.51.100.9\n"))
+				} else {
+					_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ngarbage, no ip here"))
+				}
+			}(c)
+		}
+	}()
+
+	prev := openfluxExitIPTargets
+	defer func() { openfluxExitIPTargets = prev }()
+	openfluxExitIPTargets = []string{"bad.example:80", "good.example:80"}
+
+	ip, target, err := openfluxExitIPFetch(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("openfluxExitIPFetch: %v", err)
+	}
+	if ip != "198.51.100.9" {
+		t.Fatalf("ip = %q, want 198.51.100.9", ip)
+	}
+	if target != "good.example:80" {
+		t.Fatalf("target = %q, want good.example:80", target)
+	}
+}
+
+// TestOpenFluxSessionParkedAndWorking: реальная Session с запаркованным
+// (captcha) и рабочим (direct → loopback exit) носителем — сессия живёт,
+// рабочий носитель не затронут парковкой.
+func TestOpenFluxSessionParkedAndWorking(t *testing.T) {
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+
+	caps := transport.CapabilityIPv4 | transport.CapabilityTCP |
+		transport.CapabilityUDP | transport.CapabilityICMPErrors
+	sess, err := transport.NewSession(transport.PeerParameters{
+		Capabilities: caps, MaxPacketSize: transport.MaxNegotiatedPacket,
+	}, false)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	ctx := transport.ContextPlaceholder
+	secret := openfluxTestSecret
+
+	badRaw := newStubCarrier(errors.New("auth: yandex docs: captcha required"))
+	badWrap := &openfluxCarrierWrap{Transport: badRaw, name: "vyandex", typ: "stub", secret: secret}
+	if err := sess.AddTransport("vyandex", badWrap, secret, ctx, 50); err != nil {
+		t.Fatalf("AddTransport vyandex: %v", err)
+	}
+
+	goodRaw, err := registry.New("direct", "", map[string]any{"dial": dial}, registry.Options{
+		Base: transport.DefaultConfig(), LowMemory: true, StrictDirect: true,
+	})
+	if err != nil {
+		t.Fatalf("registry.New direct: %v", err)
+	}
+	goodWrap := &openfluxCarrierWrap{
+		Transport: goodRaw, name: "direct", typ: "direct",
+		params: map[string]any{"dial": dial}, secret: secret,
+	}
+	if err := sess.AddTransport("direct", goodWrap, secret, ctx, 100); err != nil {
+		t.Fatalf("AddTransport direct: %v", err)
+	}
+
+	if err := sess.Start(); err != nil {
+		t.Fatalf("session start (parked + working): %v", err)
+	}
+	defer sess.Stop()
+
+	if !sess.IsConnected() {
+		t.Fatal("session not connected with working carrier")
+	}
+	live := sess.LiveTransports()
+	if len(live) == 0 || live[0] != "direct" {
+		t.Fatalf("live transports = %v, want direct", live)
+	}
+	parked, _, _, _ := badWrap.parkState()
+	if !parked {
+		t.Fatal("captcha carrier not parked")
+	}
+	parked, _, _, _ = goodWrap.parkState()
+	if parked {
+		t.Fatal("working carrier parked")
+	}
+	if goodWrap.raw() != goodRaw {
+		t.Fatal("working carrier raw was touched")
+	}
+}
+
+// TestOpenFluxRevivableParked: классификация провала старта — оживаемая
+// парковка (captcha/login) не фатальна, parse/сеть — фатальны.
+func TestOpenFluxRevivableParked(t *testing.T) {
+	mk := func(carriers map[string]*openfluxCarrierStatus, order []string) *openfluxAdapter {
+		return &openfluxAdapter{carriers: carriers, carrierOrder: order}
+	}
+	revivable := mk(map[string]*openfluxCarrierStatus{
+		"vyandex": {State: ofCarrierParked, ErrorType: "captcha"},
+		"boards":  {State: ofCarrierParked, ErrorType: "login"},
+	}, []string{"vyandex", "boards"})
+	if !revivable.revivableParkedLocked() {
+		t.Fatal("captcha/login parked carriers must be revivable")
+	}
+
+	dead := mk(map[string]*openfluxCarrierStatus{
+		"direct": {State: ofCarrierFailed, ErrorType: "network"},
+		"avito":  {State: ofCarrierParked, ErrorType: "parse"},
+	}, []string{"direct", "avito"})
+	if dead.revivableParkedLocked() {
+		t.Fatal("network-failed + parse-parked carriers are not revivable")
+	}
+
+	empty := mk(map[string]*openfluxCarrierStatus{}, nil)
+	if empty.revivableParkedLocked() {
+		t.Fatal("no carriers must not be revivable")
+	}
+}
+
+// TestOpenFluxParkReasonRedaction: parkReason санитайзится с секретом —
+// секрет не утекает в статус.
+func TestOpenFluxParkReasonRedaction(t *testing.T) {
+	const secret = "leak-secret-123456"
+	stub := newStubCarrier(errors.New("yandex docs: captcha required (key " + secret + ")"))
+	w := &openfluxCarrierWrap{Transport: stub, name: "vyandex", secret: secret}
+	if err := w.Start(); err == nil {
+		t.Fatal("captcha error swallowed")
+	}
+	_, reason, _, _ := w.parkState()
+	if reason == "" {
+		t.Fatal("empty park reason")
+	}
+	if strings.Contains(reason, secret) {
+		t.Fatalf("secret leaked into parkReason: %q", reason)
+	}
+	if !strings.Contains(reason, "«secret»") {
+		t.Fatalf("secret not masked: %q", reason)
+	}
+}
+
+// TestOpenFluxExitIPStopDuringFetch: stop во время перебора целей —
+// результат замера отбрасывается по поколению, кэш не трогается;
+// после stop новый замер не запускается.
+func TestOpenFluxExitIPStopDuringFetch(t *testing.T) {
+	// SOCKS-стаб: принимает и молчит (greeting никогда)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	prevTargets := openfluxExitIPTargets
+	prevTimeout := openfluxExitIPTimeout
+	defer func() {
+		openfluxExitIPTargets = prevTargets
+		openfluxExitIPTimeout = prevTimeout
+	}()
+	openfluxExitIPTargets = []string{ln.Addr().String()}
+	openfluxExitIPTimeout = 200 * time.Millisecond
+
+	// ручной адаптер (inst != nil — «запущен»)
+	openfluxMu.Lock()
+	a := &openfluxAdapter{
+		socksAddr: ln.Addr().String(),
+		inst:      &openfluxInstance{},
+		gen:       7,
+		stopCh:    make(chan struct{}),
+	}
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = nil
+		openfluxMu.Unlock()
+	}()
+	a.mu.Lock()
+	a.exitIP.IP = "1.2.3.4" // кэш до замера
+	a.mu.Unlock()
+
+	openfluxExitIPRefresh()
+	a.mu.Lock()
+	busy, inProgress := a.exitIPBusy, a.exitIP.InProgress
+	a.mu.Unlock()
+	if !busy || !inProgress {
+		t.Fatalf("refresh not started: busy=%v inProgress=%v", busy, inProgress)
+	}
+
+	// stop: поколение инвалидируется (как openfluxStop, без его cleanup)
+	a.mu.Lock()
+	a.gen++
+	a.stopped = true
+	a.exitIPBusy = false
+	a.exitIP.InProgress = false
+	a.mu.Unlock()
+
+	time.Sleep(500 * time.Millisecond) // замер дотухнет по бюджету
+	a.mu.Lock()
+	ip, ipErr, inProgress := a.exitIP.IP, a.exitIP.Error, a.exitIP.InProgress
+	a.mu.Unlock()
+	if ip != "1.2.3.4" || ipErr != "" {
+		t.Fatalf("stale fetch result recorded: ip=%q error=%q", ip, ipErr)
+	}
+	if inProgress {
+		t.Fatal("inProgress not reset")
+	}
+
+	// после stop новый замер не запускается
+	openfluxExitIPRefresh()
+	a.mu.Lock()
+	busy, inProgress = a.exitIPBusy, a.exitIP.InProgress
+	a.mu.Unlock()
+	if busy || inProgress {
+		t.Fatalf("refresh started after stop: busy=%v inProgress=%v", busy, inProgress)
+	}
+}
+
+// TestMain изолирует cookie-store тестов от реальных путей расширения.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "openflux-cookies-test")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mkdir temp:", err)
+		os.Exit(1)
+	}
+	defer os.RemoveAll(dir)
+	openfluxCookieStorePathOverride = filepath.Join(dir, "cookies.json")
+	os.Exit(m.Run())
+}
+
+// TestOpenFluxParseCookieHeader: разбор Cookie-header (формат WKWebView).
+func TestOpenFluxParseCookieHeader(t *testing.T) {
+	jar := parseCookieHeader("yandex_gid=221; Session_id=3:abc; empty=; ; bad")
+	want := map[string]string{"yandex_gid": "221", "Session_id": "3:abc", "empty": ""}
+	if len(jar) != len(want) {
+		t.Fatalf("jar = %v, want %v", jar, want)
+	}
+	for k, v := range want {
+		if jar[k] != v {
+			t.Errorf("jar[%q] = %q, want %q", k, jar[k], v)
+		}
+	}
+	if parseCookieHeader("") != nil && len(parseCookieHeader("")) != 0 {
+		t.Fatal("empty header parsed")
+	}
+}
+
+// TestOpenFluxSubmitCookies: приём cookies (парсинг, сохранение в store,
+// снятие парковки, статус hasCookies/cookiesAt, redaction значений) и
+// переживание store'ом рестарта адаптера.
+func TestOpenFluxSubmitCookies(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "cookies.json")
+	prev := openfluxCookieStorePathOverride
+	openfluxCookieStorePathOverride = storePath
+	defer func() { openfluxCookieStorePathOverride = prev }()
+
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxTestDirectLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// неизвестный носитель → ошибка
+	if _, _, err := openfluxSubmitCookies("nope", "a=1"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("unknown carrier error = %v", err)
+	}
+	// пустой cookie → ошибка
+	if _, _, err := openfluxSubmitCookies("direct", "  "); err == nil {
+		t.Fatal("empty cookie accepted")
+	}
+
+	// приём: значения вида секретов НЕ должны попасть в лог/статус
+	const cookieVal = "secret-cookie-value-42"
+	n, restarted, err := openfluxSubmitCookies("direct", "Session_id="+cookieVal+"; yandex_gid=221")
+	if err != nil {
+		t.Fatalf("openfluxSubmitCookies: %v", err)
+	}
+	if n != 2 || restarted {
+		t.Fatalf("submit = (%d, %v), want (2, false)", n, restarted)
+	}
+
+	// статус: hasCookies/cookiesAt
+	var st struct {
+		Carriers []struct {
+			Name       string    `json:"name"`
+			HasCookies bool      `json:"hasCookies"`
+			CookiesAt  time.Time `json:"cookiesAt"`
+		} `json:"carriers"`
+	}
+	if err := json.Unmarshal(openfluxStatusJSON(), &st); err != nil {
+		t.Fatalf("status json: %v", err)
+	}
+	if len(st.Carriers) != 1 || st.Carriers[0].Name != "direct" || !st.Carriers[0].HasCookies {
+		t.Fatalf("carriers = %+v, want direct with hasCookies", st.Carriers)
+	}
+	if st.Carriers[0].CookiesAt.IsZero() {
+		t.Fatal("cookiesAt not set")
+	}
+
+	// redaction: значения не в статусе и не в логе
+	statusBlob := string(openfluxStatusJSON())
+	logBlob := string(openfluxLogJSON(0))
+	for _, blob := range []string{statusBlob, logBlob} {
+		if strings.Contains(blob, cookieVal) {
+			t.Fatal("cookie value leaked into adapter output")
+		}
+	}
+	// факт приёма — в логе
+	if !strings.Contains(logBlob, "cookies applied (2 cookies)") {
+		t.Fatalf("log has no cookies-applied event: %s", logBlob)
+	}
+
+	// store-файл пережил рестарт адаптера: hasCookies у нового инстанса
+	openfluxStop()
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart (restart): %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+	st.Carriers = nil
+	if err := json.Unmarshal(openfluxStatusJSON(), &st); err != nil {
+		t.Fatalf("status json (restart): %v", err)
+	}
+	if len(st.Carriers) != 1 || !st.Carriers[0].HasCookies {
+		t.Fatalf("carriers after restart = %+v, want direct with hasCookies", st.Carriers)
+	}
+	// файл на диске существует и прав 0600
+	fi, err := os.Stat(storePath)
+	if err != nil {
+		t.Fatalf("store file: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("store file mode = %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+// TestOpenFluxCookiesParkedRestart: submit cookies на parked-адаптере
+// (сессия мертва) — cookies сохраняются и адаптер рестартует; новая
+// попытка стартует сессию с тем же конфигом.
+func TestOpenFluxCookiesParkedRestart(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxTestDirectLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// симулируем parked-адаптер (все носители по captcha): руками, чтобы
+	// не ждать 20-секундного падения реальной сессии
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	a.state = ofStateParked
+	a.mu.Unlock()
+
+	n, restarted, err := openfluxSubmitCookies("direct", "Session_id=abc123")
+	if err != nil {
+		t.Fatalf("openfluxSubmitCookies (parked): %v", err)
+	}
+	if n != 1 || !restarted {
+		t.Fatalf("submit = (%d, %v), want (1, true) on parked adapter", n, restarted)
+	}
+	// рестарт асинхронный: ждём поднятия нового поколения
+	openfluxWaitState(t, ofStateConnected, 20*time.Second)
+}
+
+// TestOpenFluxRetryEndpoint: ручной retry — снятие парковки у живого
+// адаптера, ошибка на неизвестном носителе, рестарт на parked-адаптере.
+func TestOpenFluxRetryEndpoint(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+
+	// без адаптера
+	if err := openfluxRetry(""); err == nil {
+		t.Fatal("retry without adapter accepted")
+	}
+
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxTestDirectLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// неизвестный носитель
+	if err := openfluxRetry("nope"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("unknown carrier retry = %v", err)
+	}
+	// все носители — ок, событие в логе
+	if err := openfluxRetry(""); err != nil {
+		t.Fatalf("openfluxRetry(all): %v", err)
+	}
+	if !strings.Contains(string(openfluxLogJSON(0)), "manual retry") {
+		t.Fatal("log has no retry event")
+	}
+
+	// parked-адаптер: retry рестартует
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	a.state = ofStateParked
+	a.mu.Unlock()
+	if err := openfluxRetry(""); err != nil {
+		t.Fatalf("openfluxRetry (parked): %v", err)
+	}
+	openfluxWaitState(t, ofStateConnected, 20*time.Second)
+}
+
+// TestOpenFluxParseCookieHeaderFirstWins: дубликаты имён схлопываются —
+// побеждает первое вхождение (стандарт Cookie-заголовка: более
+// специфичные пути впереди).
+func TestOpenFluxParseCookieHeaderFirstWins(t *testing.T) {
+	jar := parseCookieHeader("a=first; b=2; a=second; a=")
+	if len(jar) != 2 {
+		t.Fatalf("jar = %v, want 2 unique names", jar)
+	}
+	if jar["a"] != "first" {
+		t.Errorf("jar[a] = %q, want first occurrence %q", jar["a"], "first")
+	}
+	if jar["b"] != "2" {
+		t.Errorf("jar[b] = %q, want %q", jar["b"], "2")
+	}
+}
+
+// TestOpenFluxRestartSerialized: два параллельных submit cookies на
+// parked-адаптере — рестарт ОДИН (коалесцирование), поколение не
+// страдает; запланированный рестарт чужого поколения не останавливает
+// новый адаптер.
+func TestOpenFluxRestartSerialized(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxTestDirectLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	a.state = ofStateParked
+	a.mu.Unlock()
+
+	// параллельные submit'ы: обе гороутины рестарта стартуют, но
+	// выполняется один
+	prevRestarts := atomic.LoadUint64(&openfluxRestarts)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := openfluxSubmitCookies("direct", "Session_id=x"+strconv.Itoa(i)); err != nil {
+				t.Errorf("submit: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	// рестарты асинхронны — ждём выполнения и нового поколения
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if atomic.LoadUint64(&openfluxRestarts) == prevRestarts+1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("restarts = %d, want %d", atomic.LoadUint64(&openfluxRestarts), prevRestarts+1)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// и только один: небольшая пауза — второй (коалесцированный) не добавит
+	time.Sleep(300 * time.Millisecond)
+	if got := atomic.LoadUint64(&openfluxRestarts); got != prevRestarts+1 {
+		t.Fatalf("restarts = %d, want exactly one", got)
+	}
+	openfluxWaitState(t, ofStateConnected, 20*time.Second)
+
+	// рестарт чужого поколения: адаптер заменён внешним start'ом —
+	// запланированный рестарт старого не должен остановить новый
+	openfluxMu.Lock()
+	stale := &openfluxAdapter{cfgJSON: string(cfgJSON), stopCh: make(chan struct{})}
+	openfluxMu.Unlock()
+	stale.restartAdapter() // поколение не совпадает → skipped
+	if st := openfluxAdapterState(); st != ofStateConnected {
+		t.Fatalf("current adapter state = %q after stale restart, want connected", st)
+	}
+}
+
+// TestDiagBodyLimit413: тело больше лимита — 413 с внятной ошибкой, а не
+// молчаливо обрезанный JSON.
+func TestDiagBodyLimit413(t *testing.T) {
+	diagMu.Lock()
+	diagToken = "t"
+	diagMu.Unlock()
+
+	big := strings.Repeat("x", diagCookiesLimit+1)
+	r := httptest.NewRequest(http.MethodPost, "/openflux/cookies?token=t", strings.NewReader(big))
+	w := httptest.NewRecorder()
+	diagOpenFluxCookies(w, r)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("cookies status = %d, want 413", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "body too large") {
+		t.Fatalf("body = %q", w.Body.String())
+	}
+
+	// retry — тот же лимит-механизм (64KiB)
+	r = httptest.NewRequest(http.MethodPost, "/openflux/retry?token=t", strings.NewReader(strings.Repeat("x", diagBodyLimit+1)))
+	w = httptest.NewRecorder()
+	diagOpenFluxRetry(w, r)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("retry status = %d, want 413", w.Code)
+	}
+
+	// в пределах лимита — парсится дальше (404/валидный путь, не 413)
+	r = httptest.NewRequest(http.MethodPost, "/openflux/retry?token=t", strings.NewReader(`{"carrier":"x"}`))
+	w = httptest.NewRecorder()
+	diagOpenFluxRetry(w, r)
+	if w.Code == http.StatusRequestEntityTooLarge {
+		t.Fatal("small body rejected with 413")
 	}
 }

@@ -89,8 +89,8 @@ final class OpenFluxDetailModel: ObservableObject {
 struct OpenFluxDetailView: View {
     @EnvironmentObject private var vm: VM
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     @StateObject private var model = OpenFluxDetailModel()
+    @State private var showAuth = false
     let server: ServerItem
 
     var body: some View {
@@ -118,9 +118,15 @@ struct OpenFluxDetailView: View {
                 }
             }
         }
-        .onAppear { syncPolling() }
+        .onAppear {
+            syncPolling()
+            OpenFluxNotifications.requestIfNeeded()
+        }
         .onDisappear { model.stop() }
         .onChange(of: vm.vpnStatus) { _, _ in syncPolling() }
+        .sheet(isPresented: $showAuth) {
+            OpenFluxAuthSheet(carrier: authCarrier, startURL: authStartURL)
+        }
     }
 
     private func syncPolling() {
@@ -147,8 +153,36 @@ struct OpenFluxDetailView: View {
         .padding(.vertical, 120)
     }
 
+    /// Стартовый URL проверки: страница капчи; при reason=login или пустом
+    /// URL — логин в аккаунт Яндекса
+    private var authStartURL: URL {
+        let captcha = model.status?.captcha
+        if captcha?.reason != "login",
+           let url = captcha?.url, !url.isEmpty,
+           let parsed = URL(string: url)
+        {
+            return parsed
+        }
+        return URL(string: "https://passport.yandex.ru/auth")!
+    }
+
+    private var authCarrier: String {
+        model.status?.captcha?.carrier ?? "vyandex"
+    }
+
+    private func retryCarrier(_ carrier: OpenFluxCarrier) {
+        Task { _ = await OpenFluxStatusClient.retry(carrier: carrier.type) }
+    }
+
+    private func retryAll() {
+        Task { _ = await OpenFluxStatusClient.retry(carrier: nil) }
+    }
+
     private var liveContent: some View {
         List {
+            if model.status?.state == "parked" {
+                parkedBanner
+            }
             stateSection
             carriersSection
             if let captcha = model.status?.captcha {
@@ -156,6 +190,35 @@ struct OpenFluxDetailView: View {
             }
             exitIPSection
             logSection
+        }
+    }
+
+    private var parkedBanner: some View {
+        Section {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.octagon.fill")
+                    .foregroundStyle(.orange)
+                Text("Туннель остановлен: требуется проверка Яндекса")
+                    .font(.subheadline.weight(.medium))
+            }
+            HStack(spacing: 12) {
+                Button {
+                    showAuth = true
+                } label: {
+                    Label("Пройти проверку", systemImage: "checkmark.shield")
+                }
+                .buttonStyle(.borderedProminent)
+                Button {
+                    retryAll()
+                } label: {
+                    Label("Повторить", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                Spacer()
+            }
+            Text("Войдите в аккаунт Яндекса или пройдите капчу — cookies передадутся в туннель, после чего он перезапустится")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -227,6 +290,14 @@ struct OpenFluxDetailView: View {
             if let carriers = model.status?.carriers, !carriers.isEmpty {
                 ForEach(carriers) { carrier in
                     CarrierRow(carrier: carrier)
+                        .swipeActions(edge: .trailing) {
+                            Button {
+                                retryCarrier(carrier)
+                            } label: {
+                                Label("Повторить", systemImage: "arrow.clockwise")
+                            }
+                            .tint(.blue)
+                        }
                 }
             } else if model.status != nil {
                 Text("Нет данных о носителях")
@@ -249,29 +320,33 @@ struct OpenFluxDetailView: View {
                      : "Носитель \(captcha.carrier ?? "—") требует капчу")
                     .font(.subheadline.weight(.medium))
             }
-            if let url = captcha.url, let parsed = URL(string: url) {
+            if let url = captcha.url, !url.isEmpty {
                 Text(url)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
-                HStack(spacing: 12) {
-                    Button {
-                        openURL(parsed)
-                    } label: {
-                        Label("Открыть", systemImage: "safari")
-                    }
+                    .textSelection(.enabled)
+            }
+            HStack(spacing: 12) {
+                Button {
+                    showAuth = true
+                } label: {
+                    Label("Пройти проверку", systemImage: "checkmark.shield")
+                }
+                .buttonStyle(.borderedProminent)
+                if let url = captcha.url, !url.isEmpty {
                     Button {
                         UIPasteboard.general.string = url
                     } label: {
                         Label("Копировать", systemImage: "doc.on.doc")
                     }
-                    Spacer()
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
-                Text("Автоматическая передача cookies появится в следующих версиях: пока пройдите проверку в Safari вручную")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Spacer()
             }
+            Text("Проверка откроется во встроенном окне: пройдите капчу или войдите в аккаунт — cookies Яндекса передадутся в туннель автоматически")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         } header: {
             Text("Требуется проверка")
         }
@@ -364,6 +439,7 @@ struct OpenFluxDetailView: View {
         case "connecting": return "Подключение…"
         case "degraded": return "Туннель работает, носители не отвечают"
         case "failed": return "Ошибка: VPN остановлен"
+        case "parked": return "Остановлен: требуется проверка Яндекса"
         case "stopped": return "Остановлен"
         default: return state ?? "—"
         }
@@ -375,6 +451,7 @@ struct OpenFluxDetailView: View {
         case "connecting": return Theme.transitioning
         case "degraded": return .orange
         case "failed": return .red
+        case "parked": return .orange
         default: return Theme.disconnected
         }
     }
@@ -385,6 +462,7 @@ struct OpenFluxDetailView: View {
         case "connecting": return Theme.transitioning
         case "failed": return .red
         case "captcha-required": return .purple
+        case "parked": return .orange
         default: return Theme.disconnected
         }
     }
@@ -395,6 +473,7 @@ struct OpenFluxDetailView: View {
         case "connecting": return "подключение…"
         case "failed": return "ошибка"
         case "captcha-required": return "требует капчу"
+        case "parked": return "припаркован"
         default: return state ?? "—"
         }
     }
@@ -467,8 +546,22 @@ private struct CarrierRow: View {
                     .foregroundStyle(.red.opacity(0.8))
                     .lineLimit(2)
             }
+            if carrier.state == "parked",
+               let next = OpenFluxDetailView.shortTime(carrier.nextRetryAt)
+            {
+                Text("повтор после \(next)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if let doc = OpenFluxDetailView.docStatusText(carrier.docStatus) {
                 Text(doc)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let hasCookies = carrier.hasCookies {
+                Text(hasCookies
+                     ? "cookies: переданы\(OpenFluxDetailView.shortTime(carrier.cookiesAt).map { " · \($0)" } ?? "")"
+                     : "cookies: нет")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

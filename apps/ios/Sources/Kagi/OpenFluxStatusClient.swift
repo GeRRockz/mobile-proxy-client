@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 
 /// Клиент статусного API OpenFlux-адаптера: те же 127.0.0.1:19777 и токен,
 /// что у диагностического сервера журнала (TunnelLogStore). Работает, пока
@@ -48,6 +49,37 @@ enum OpenFluxStatusClient {
               let http = response as? HTTPURLResponse, http.statusCode == 202
         else { return false }
         return (try? JSONDecoder().decode(OpenFluxExitIPStart.self, from: data))?.started ?? false
+    }
+
+    /// POST /openflux/cookies — сырая cookie-строка (как из WKWebView)
+    /// в живой носитель; restart=true — адаптер был parked и перезапускается
+    static func submitCookies(carrier: String, cookie: String) async -> OpenFluxSubmitResult? {
+        await post("/openflux/cookies", body: ["carrier": carrier, "cookie": cookie])
+    }
+
+    /// POST /openflux/retry — снять парковку/backoff носителя (nil — все)
+    static func retry(carrier: String?) async -> OpenFluxSubmitResult? {
+        var body: [String: String] = [:]
+        if let carrier {
+            body["carrier"] = carrier
+        }
+        return await post("/openflux/retry", body: body)
+    }
+
+    private static func post(_ path: String, body: [String: String]) async -> OpenFluxSubmitResult? {
+        guard var request = makeRequest(path: path, method: "POST") else { return nil }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse
+        else { return nil }
+        guard var result = try? JSONDecoder().decode(OpenFluxSubmitResult.self, from: data) else {
+            return OpenFluxSubmitResult(error: "HTTP \(http.statusCode)")
+        }
+        if !(200..<300).contains(http.statusCode), (result.error ?? "").isEmpty {
+            result.error = "HTTP \(http.statusCode)"
+        }
+        return result
     }
 }
 
@@ -103,6 +135,9 @@ struct OpenFluxCarrier: Codable, Identifiable {
     var errorType: String?
     var docStatus: String?
     var updated: String?
+    var hasCookies: Bool?
+    var cookiesAt: String?
+    var nextRetryAt: String?
     var id: String { (type ?? "") + "|" + (name ?? "") }
 }
 
@@ -147,4 +182,50 @@ struct OpenFluxLogEntry: Codable, Identifiable {
 
 struct OpenFluxExitIPStart: Codable {
     var started: Bool?
+}
+
+struct OpenFluxSubmitResult: Codable {
+    var applied: Bool?
+    var carrier: String?
+    var cookies: Int?
+    var restart: Bool?
+    var ok: Bool?
+    var error: String?
+}
+
+// MARK: - Уведомления
+
+/// Локальные уведомления о капче OpenFlux. Best-effort: источник событий —
+/// polling статуса из VM, пока приложение живо (foreground или активная
+/// background-task); когда приложение приостановлено/выгружено системой,
+/// polling не идёт и уведомление не придёт.
+@MainActor
+enum OpenFluxNotifications {
+    private static var authRequested = false
+
+    /// Разовый запрос авторизации (первый показ страницы OpenFlux)
+    static func requestIfNeeded() {
+        guard !authRequested else { return }
+        authRequested = true
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    /// Одно уведомление на одно captcha-событие (идентификатор = captcha.time)
+    static func notifyCaptcha(time: String) {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "OpenFlux"
+            content.body = "Требуется проверка Яндекса"
+            content.sound = .default
+            let request = UNNotificationRequest(
+                identifier: "openflux-captcha-\(time)",
+                content: content,
+                trigger: nil
+            )
+            center.add(request)
+        }
+    }
 }

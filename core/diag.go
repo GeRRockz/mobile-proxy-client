@@ -6,7 +6,9 @@ package main
 import "C"
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -47,8 +49,8 @@ var (
 // GET  /openflux/exit-ip  — кэшированный результат {ip,time,error}.
 // Прочее — 404.
 func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/openflux/exit-ip" && r.Method == http.MethodPost {
-		diagOpenFluxExitIPPost(w, r)
+	if strings.HasPrefix(r.URL.Path, "/openflux/") && r.Method == http.MethodPost {
+		diagOpenFluxPost(w, r)
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -92,9 +94,9 @@ func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-// diagOpenFluxExitIPPost — POST /openflux/exit-ip (токен обязателен):
-// запускает асинхронный refresh, ответ 202 {"started":true}.
-func diagOpenFluxExitIPPost(w http.ResponseWriter, r *http.Request) {
+// diagOpenFluxPost — POST /openflux/* (токен обязателен): exit-ip,
+// cookies, retry.
+func diagOpenFluxPost(w http.ResponseWriter, r *http.Request) {
 	diagMu.Lock()
 	token := diagToken
 	diagMu.Unlock()
@@ -102,10 +104,105 @@ func diagOpenFluxExitIPPost(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	openfluxExitIPRefresh()
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusAccepted)
-	_, _ = w.Write([]byte(`{"started":true}`))
+	switch r.URL.Path {
+	case "/openflux/exit-ip":
+		openfluxExitIPRefresh()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"started":true}`))
+	case "/openflux/cookies":
+		diagOpenFluxCookies(w, r)
+	case "/openflux/retry":
+		diagOpenFluxRetry(w, r)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// diagBodyLimits — лимиты тела POST-запросов (cookie-строка Яндекса
+// бывает большой).
+const (
+	diagBodyLimit    = 64 * 1024
+	diagCookiesLimit = 256 * 1024
+)
+
+// diagReadBody читает тело с явным лимитом: больше limit — 413
+// {"error":"body too large"} (LimitReader молча режет JSON — это хуже).
+func diagReadBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(mustJSON(map[string]string{"error": "read body: " + err.Error()}))
+		return nil, false
+	}
+	if int64(len(body)) > limit {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_, _ = w.Write(mustJSON(map[string]string{"error": "body too large"}))
+		return nil, false
+	}
+	return body, true
+}
+
+// diagOpenFluxCookies — POST /openflux/cookies:
+// {"carrier":"vyandex","cookie":"name1=v1; name2=v2"} → 200
+// {"applied":true,"carrier":"vyandex","cookies":N,"restart":bool} или
+// 400 {"error":"..."} (адаптер не запущен, носитель не найден, пустой
+// cookie). Значения cookies в ответе/логе не отдаются.
+func diagOpenFluxCookies(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Carrier string `json:"carrier"`
+		Cookie  string `json:"cookie"`
+	}
+	body, ok := diagReadBody(w, r, diagCookiesLimit)
+	if !ok {
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(mustJSON(map[string]string{"error": "json: " + err.Error()}))
+		return
+	}
+	if req.Carrier == "" || req.Cookie == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(mustJSON(map[string]string{"error": "carrier and cookie are required"}))
+		return
+	}
+	n, restarted, err := openfluxSubmitCookies(req.Carrier, req.Cookie)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(mustJSON(map[string]string{"error": err.Error()}))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(mustJSON(map[string]any{
+		"applied": true, "carrier": req.Carrier, "cookies": n, "restart": restarted,
+	}))
+}
+
+// diagOpenFluxRetry — POST /openflux/retry: {"carrier":"avito"} или {} →
+// 200 {"ok":true} / 400 {"error":"..."}.
+func diagOpenFluxRetry(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Carrier string `json:"carrier"`
+	}
+	body, ok := diagReadBody(w, r, diagBodyLimit)
+	if !ok {
+		return
+	}
+	if len(body) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write(mustJSON(map[string]string{"error": "json: " + err.Error()}))
+			return
+		}
+	}
+	if err := openfluxRetry(req.Carrier); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(mustJSON(map[string]string{"error": err.Error()}))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(mustJSON(map[string]bool{"ok": true}))
 }
 
 // diagOpenFluxGet — GET /openflux/* (токен уже проверен вызывающим).

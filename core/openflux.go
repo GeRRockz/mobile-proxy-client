@@ -12,11 +12,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/share"
@@ -53,6 +57,7 @@ const (
 	ofStateConnecting = "connecting" // фоновый Session.Start / хендшейк
 	ofStateConnected  = "connected"  // Session.IsConnected() == true
 	ofStateDegraded   = "degraded"   // сессия поднята, но живого носителя нет
+	ofStateParked     = "parked"     // все носители запаркованы, есть оживляемые (captcha/login)
 	ofStateFailed     = "failed"     // фоновый старт упал окончательно
 	ofStateStopped    = "stopped"
 )
@@ -62,7 +67,43 @@ const (
 	ofCarrierUp         = "up"
 	ofCarrierConnecting = "connecting"
 	ofCarrierFailed     = "failed"
-	ofCarrierCaptcha    = "captcha-required"
+	ofCarrierParked     = "parked" // captcha/login/parse: ретраи прекращены до nextRetryAt
+)
+
+// Политика рестартов носителей (см. openfluxCarrierWrap):
+// captcha/login/parse → парковка; сетевые → экспоненциальный backoff;
+// залипшая попытка → таймаут + как сетевая.
+const (
+	openfluxBackoffStart = 5 * time.Second  // первый сетевой backoff
+	openfluxBackoffMax   = 5 * time.Minute  // потолок
+	openfluxParkInterval = 15 * time.Minute // повторная попытка после парковки
+)
+
+// openfluxAttemptTimeout — потолок одной попытки Start («залипший
+// connecting»: avito мог висеть в enterRooms бесконечно). Var — для тестов.
+var openfluxAttemptTimeout = 60 * time.Second
+
+// openfluxNextBackoff — расписание сетевого backoff: 0 → 5s → 10 → 20 →
+// 40 → 80 → 160 → 300s → 300s.
+func openfluxNextBackoff(prev time.Duration) time.Duration {
+	if prev < openfluxBackoffStart {
+		return openfluxBackoffStart
+	}
+	next := prev * 2
+	if next > openfluxBackoffMax {
+		return openfluxBackoffMax
+	}
+	return next
+}
+
+var (
+	// errOpenFluxParked — гейт парковки: ретраи supervise становятся
+	// дешёвыми no-op (реальные попытки — только после parkUntil).
+	errOpenFluxParked   = errors.New("carrier parked: captcha/login/parse; retry scheduled")
+	errOpenFluxBackoff  = errors.New("carrier in backoff; retry scheduled")
+	errOpenFluxInFlight = errors.New("carrier start attempt already in flight")
+	// errOpenFluxAttemptTimeout — залипшая попытка Start.
+	errOpenFluxAttemptTimeout = errors.New("carrier: attempt timed out (stuck connecting)")
 )
 
 // openfluxLinkConfig декодирует ссылку и проверяет ограничения адаптера:
@@ -172,47 +213,260 @@ func openfluxClassifyError(text string) (errType, docStatus string) {
 		return "forbidden", ofDocUnavailable
 	case strings.Contains(t, "404"), strings.Contains(t, "not found"), strings.Contains(t, "deleted"), strings.Contains(t, "removed"):
 		return "missing", ofDocUnavailable
-	case strings.Contains(t, "unreachable"), strings.Contains(t, "refused"), strings.Contains(t, "timeout"), strings.Contains(t, "no route"):
+	case strings.Contains(t, "unreachable"), strings.Contains(t, "refused"), strings.Contains(t, "timeout"), strings.Contains(t, "timed out"), strings.Contains(t, "no route"):
 		return "network", ofDocUnavailable
 	default:
 		return "error", ofDocUnknown
 	}
 }
 
-// ---- обёртка носителя: перехват ошибок Start и подписки ErrorNotifier ----
+// ---- обёртка носителя: гейт рестартов, перехват ошибок, пересоздание ----
 
 // openfluxBuildHooks — колбэки построения (nil у изолированных инстансов
 // пинга/тестов: без записи в глобальное состояние).
 type openfluxBuildHooks struct {
 	onCarrierStart func(name string, err error)
 	onCaptcha      func(name, url, reason string)
+	// cookieStore/cookieKey: персистентные cookies носителей — jar
+	// применяется ДО старта (UseCookieStore), чтобы рестарт туннеля
+	// подхватил сохранённые cookies яндекса без нового визита в WKWebView.
+	cookieStore *transport.CookieStore
+	cookieKey   func(typ, url string) string
 }
 
-// openfluxCarrierWrap оборачивает raw-транспорт: Session стартует/рестартит
-// носители в фоне, и перехват Start-ошибок — единственная точка, где видны
-// причины («room list», «captcha required», «action_url missing»).
-// SetErrorNotifier пробрасывается менеджеру (он подписывается на обёртку),
-// сами репорты идут через Manager.NotifyCaptcha → captchaNotifier.
+// openfluxCarrierWrap оборачивает raw-транспорт и является ГЕЙТОМ
+// рестартов: Session.superviseLink ретраит упавшие носители своим
+// расписанием (1с → 30с) — на устройстве это цикл captcha-ретраев каждые
+// 5-10 с. Политика обёртки:
+//   - captcha/login/parse (action_url missing) → ПАРКОВКА: попытки
+//     прекращаются до parkUntil (15 мин) — повтор только по сроку;
+//   - сетевые ошибки → экспоненциальный backoff 5с →…→ 5 мин (см.
+//     openfluxNextBackoff), сброс при успехе;
+//   - попытка дольше openfluxAttemptTimeout («залипший connecting»,
+//     avito-кейс) → носитель паркуется, следующая попытка =
+//     ПЕРЕСОЗДАНИЕ raw-транспорта (свайп внутри обёртки): старый raw
+//     завис в Start навсегда, его Stop финален. Конвейер сессии
+//     (encrypted/batched, keyStore) над обёрткой не трогаем — scrypt
+//     НЕ повторяется (RemoveTransport+re-add через их API создал бы
+//     новый keyStore, свайп — нет).
+//
+// Гейт-блоки возвращают дешёвые ошибки — supervise тикает, но реальных
+// попыток (и аллокаций) нет: в установившемся режиме пересозданий нет.
+// attemptInFlight + attemptSeq сериализуют попытки: пока Start не
+// завершился, новая не начинается; запоздалый результат зависшей попытки
+// игнорируется (свайп отбрасывает её raw).
+// SetErrorNotifier пробрасывается менеджеру (он подписывается на обёртку)
+// и переустанавливается на пересозданный raw, сами репорты идут через
+// Manager.NotifyCaptcha → captchaNotifier.
 type openfluxCarrierWrap struct {
 	transport.Transport
 	name     string
 	typ      string
+	url      string
+	params   map[string]any
 	priority int
+	secret   string // для redaction parkReason
 	hooks    *openfluxBuildHooks
+
+	mu              sync.Mutex
+	notifier        func(err error, transportName, url, html, reason string)
+	parked          bool
+	parkReason      string
+	parkUntil       time.Time
+	needsSwap       bool // после таймаута: следующая попытка = пересоздание raw
+	nextAt          time.Time
+	backoff         time.Duration
+	attempts        uint64
+	attemptInFlight bool
+	attemptSeq      uint64 // поколение попытки: запоздалые defer'ы не действуют
+}
+
+// raw — текущий внутренний транспорт (свайп меняет поле).
+func (w *openfluxCarrierWrap) raw() transport.Transport {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.Transport
 }
 
 func (w *openfluxCarrierWrap) Start() error {
-	err := w.Transport.Start()
+	w.mu.Lock()
+	now := time.Now()
+	switch {
+	case w.parked && now.Before(w.parkUntil):
+		w.mu.Unlock()
+		return errOpenFluxParked
+	case w.parked:
+		// срок парковки истёк — снимаем, попытка разрешена
+		w.parked = false
+		w.parkReason = ""
+	case w.attemptInFlight && !w.needsSwap:
+		// попытка ещё не завершилась (медленная, но < таймаута) — не
+		// дублируем Start на том же raw
+		w.mu.Unlock()
+		return errOpenFluxInFlight
+	case now.Before(w.nextAt):
+		w.mu.Unlock()
+		return errOpenFluxBackoff
+	}
+	// needsSwap: зависшая попытка отбрасывается вместе со своим raw
+	w.attempts++
+	recreate := w.needsSwap
+	w.needsSwap = false
+	w.attemptInFlight = true
+	w.mu.Unlock()
+
+	var err error
+	if recreate {
+		if rerr := w.recreate(); rerr != nil {
+			err = rerr
+		}
+	}
+	if err == nil {
+		err = w.attemptStart()
+	}
+
+	w.mu.Lock()
+	if err == nil {
+		w.backoff = 0
+		w.nextAt = time.Time{}
+	} else if errors.Is(err, errOpenFluxAttemptTimeout) {
+		w.parked = true
+		w.parkReason = "attempt timed out (stuck connecting); transport will be recreated on next retry"
+		w.parkUntil = now.Add(openfluxNextBackoff(w.backoff))
+		w.backoff = openfluxNextBackoff(w.backoff)
+		w.needsSwap = true
+	} else if errType, _ := openfluxClassifyError(err.Error()); errType == "captcha" || errType == "login" || errType == "parse" {
+		w.parked = true
+		w.parkReason = openfluxSanitize(err.Error(), w.secret)
+		w.parkUntil = now.Add(openfluxParkInterval)
+	} else {
+		w.backoff = openfluxNextBackoff(w.backoff)
+		w.nextAt = now.Add(w.backoff)
+	}
+	w.mu.Unlock()
+
 	if w.hooks != nil && w.hooks.onCarrierStart != nil {
 		w.hooks.onCarrierStart(w.name, err)
 	}
 	return err
 }
 
+// attemptStart — реальная попытка с таймаутом «залипшего connecting»:
+// по таймауту возвращаемся НЕ ДОЖИДАЯСЬ завержшения Start (иначе зависли
+// бы навсегда вместе с Session.Stop на wg.Wait); запоздалый результат
+// игнорируется — buffered-канал получает его без блока, а seq-гвард не
+// даёт запоздалому defer тронуть состояние новой попытки.
+func (w *openfluxCarrierWrap) attemptStart() error {
+	w.mu.Lock()
+	tr := w.Transport
+	w.attemptSeq++
+	seq := w.attemptSeq
+	w.mu.Unlock()
+
+	errCh := make(chan error, 1)
+	go func() {
+		defer func() {
+			w.mu.Lock()
+			if w.attemptSeq == seq {
+				w.attemptInFlight = false
+			}
+			w.mu.Unlock()
+		}()
+		errCh <- tr.Start()
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-time.After(openfluxAttemptTimeout):
+		return errOpenFluxAttemptTimeout
+	}
+}
+
+// recreate — пересоздание raw после таймаута: старый останавливаем
+// асинхронно (его Stop может не разблокировать зависший Start — не ждём),
+// новый строим тем же registry.New и свайпим; подписка ErrorNotifier и
+// cookie-provider идут через обёртку, менеджеру ничего менять не надо.
+// scrypt не повторяется: keyStore конвейера сессии живёт над обёрткой.
+func (w *openfluxCarrierWrap) recreate() error {
+	w.mu.Lock()
+	old := w.Transport
+	notifier := w.notifier
+	w.attemptInFlight = false // зависшая попытка отброшена вместе с raw
+	w.mu.Unlock()
+
+	if old != nil {
+		go func() { _ = old.Stop() }() // best-effort, не блокируем
+	}
+	raw, err := registry.New(w.typ, w.url, w.params, registry.Options{
+		Base:         transport.DefaultConfig(),
+		LowMemory:    true,
+		StrictDirect: true,
+	})
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.Transport = raw
+	w.mu.Unlock()
+	if notifier != nil {
+		if en, ok := raw.(transport.ErrorNotifier); ok {
+			en.SetErrorNotifier(notifier)
+		}
+	}
+	return nil
+}
+
+// unpark — снятие парковки (cookies-submit / ручной retry): гейт
+// открывается, счётчики сбрасываются — supervise-цикл делает новую
+// попытку по своему расписанию (≤30 с). needsSwap и attemptInFlight НЕ
+// трогаем: мёртвый raw пересоздаётся своим путём, зависшая попытка — тоже.
+func (w *openfluxCarrierWrap) unpark() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.parked = false
+	w.parkReason = ""
+	w.parkUntil = time.Time{}
+	w.nextAt = time.Time{}
+	w.backoff = 0
+	w.attempts = 0
+}
+
+// parkState — снапшот гейта для статуса: парковка/причина, ближайшая
+// реальная попытка, счётчик попыток.
+func (w *openfluxCarrierWrap) parkState() (parked bool, reason string, retryAt time.Time, attempts uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.parked {
+		return true, w.parkReason, w.parkUntil, w.attempts
+	}
+	return false, "", w.nextAt, w.attempts
+}
+
 func (w *openfluxCarrierWrap) SetErrorNotifier(fn func(err error, transportName, url, html, reason string)) {
-	if en, ok := w.Transport.(transport.ErrorNotifier); ok {
+	w.mu.Lock()
+	w.notifier = fn
+	raw := w.Transport
+	w.mu.Unlock()
+	if en, ok := raw.(transport.ErrorNotifier); ok {
 		en.SetErrorNotifier(fn)
 	}
+}
+
+// FetchCookies/ApplyCookies — cookie-provider на текущем raw (свайп
+// меняет транспорт, провайдер всегда актуален; менеджер подписан на
+// обёртку).
+func (w *openfluxCarrierWrap) FetchCookies() (map[string]string, error) {
+	if p, ok := w.raw().(manager.CookieProvider); ok {
+		return p.FetchCookies()
+	}
+	return nil, nil
+}
+
+func (w *openfluxCarrierWrap) ApplyCookies(jar map[string]string) error {
+	if p, ok := w.raw().(manager.CookieProvider); ok {
+		return p.ApplyCookies(jar)
+	}
+	return nil
 }
 
 // openfluxInstance — поднятый туннель OpenFlux: согласованная Session
@@ -233,7 +487,9 @@ func (o *openfluxInstance) close() {
 	if o.tun != nil {
 		o.tun.Close()
 	}
-	_ = o.sess.Stop()
+	if o.sess != nil {
+		_ = o.sess.Stop()
+	}
 }
 
 // openfluxBackend — SOCKS5-фронтенд поверх туннеля OpenFlux.
@@ -318,19 +574,29 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance
 			_ = sess.Stop()
 			return nil, fmt.Errorf("transport %s: %w", spec.Name, err)
 		}
-		wrap := &openfluxCarrierWrap{Transport: raw, name: spec.Name, typ: spec.Type, priority: spec.Priority, hooks: hooks}
+		wrap := &openfluxCarrierWrap{
+			Transport: raw, name: spec.Name, typ: spec.Type, url: spec.URL,
+			params: spec.Params, priority: spec.Priority, secret: c.Secret, hooks: hooks,
+		}
 		if err := sess.AddTransport(spec.Name, wrap, c.Secret, kdfContext, spec.Priority); err != nil {
 			_ = sess.Stop()
 			return nil, fmt.Errorf("add transport %s: %w", spec.Name, err)
 		}
-		// cookie-provider ищем на RAW-транспорте (обёртка их не пробрасывает)
-		provider, _ := raw.(manager.CookieProvider)
-		if err := mgr.Add(spec.Name, spec.Type, wrap, spec.Priority, provider); err != nil {
+		// cookie-provider — сама обёртка (делегирует текущему raw: свайп
+		// при пересоздании меняет транспорт, провайдер остаётся актуален)
+		if err := mgr.Add(spec.Name, spec.Type, wrap, spec.Priority, wrap); err != nil {
 			_ = sess.Stop()
 			return nil, fmt.Errorf("manager add %s: %w", spec.Name, err)
 		}
 		if spec.Type != "direct" && spec.Type != "oneme" {
 			mgr.SetURL(spec.Name, spec.URL)
+		}
+		if hooks != nil && hooks.cookieStore != nil && hooks.cookieKey != nil {
+			if key := hooks.cookieKey(spec.Type, spec.URL); key != "" {
+				// ошибка UseCookieStore (битый jar в store) не блокирует
+				// старт: store грузится пустым
+				_ = mgr.UseCookieStore(hooks.cookieStore, spec.Name, key)
+			}
 		}
 		inst.carriers = append(inst.carriers, wrap)
 	}
@@ -364,8 +630,8 @@ func openfluxTuneBuffers() {
 // к рабочему (см. константы coreConnectMemLimit/coreMemLimit в main.go).
 // Ужимает только startOpenFluxTunnel; восстановление — при первом
 // connected (до старта Xray), при fail фонового старта и в openfluxStop.
-func openfluxTightMemLimit()   { debug.SetMemoryLimit(coreConnectMemLimit) }
-func openfluxRestoreMemLimit() { debug.SetMemoryLimit(coreMemLimit) }
+func openfluxTightMemLimit()   { setCoreMemLimit(coreConnectMemLimit) }
+func openfluxRestoreMemLimit() { setCoreMemLimit(coreMemLimit) }
 
 // openfluxAdapterIs — глобальная точка всё ещё этот адаптер (поколение).
 func openfluxAdapterIs(a *openfluxAdapter) bool {
@@ -451,6 +717,217 @@ func openfluxUp(c share.Config) (*openfluxInstance, error) {
 	return inst, nil
 }
 
+// ---- cookies: приём, персистентность, retry ----
+
+// openfluxCookieStorePathOverride — путь cookie-store для тестов.
+var openfluxCookieStorePathOverride string
+
+// openfluxCookieStoreFile — файл персистентных cookies носителей: рядом с
+// журналом расширения (каталог diag logPath, доступен расширению; при
+// незапущенном diag — временный каталог). Их CookieStore пишет атомарно с
+// правами 0600; значения cookies в лог/статус не попадают никогда.
+func openfluxCookieStoreFile() string {
+	if openfluxCookieStorePathOverride != "" {
+		return openfluxCookieStorePathOverride
+	}
+	diagMu.Lock()
+	logPath := diagLogPath
+	diagMu.Unlock()
+	dir := filepath.Dir(logPath)
+	if logPath == "" || dir == "" || dir == "." {
+		dir = os.TempDir()
+	}
+	return filepath.Join(dir, "openflux-cookies.json")
+}
+
+// openfluxCarrierKey — ключ jar'а носителя в store (как их mobile:
+// тип + URL носителя).
+func openfluxCarrierKey(typ, url string) string {
+	return strings.TrimSpace(typ + " " + url)
+}
+
+// parseCookieHeader разбирает Cookie-header ("a=1; b=2" — формат
+// WKWebView/CookieManager) в map имя→значение. Дубликаты имён (разные
+// домены/пути) схлопываются: побеждает ПЕРВОЕ вхождение — стандартное
+// поведение Cookie-заголовка (более специфичные пути идут первыми);
+// Swift-сторона шлёт уже дедуплицированную строку, это страховка.
+func parseCookieHeader(header string) map[string]string {
+	jar := make(map[string]string)
+	for _, part := range strings.Split(header, ";") {
+		name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if ok && name != "" {
+			if _, exists := jar[name]; !exists {
+				jar[name] = value
+			}
+		}
+	}
+	return jar
+}
+
+// openfluxSubmitCookies применяет cookies носителя (POST /openflux/cookies):
+// сохраняет в персистентный store, применяет к живому носителю через
+// Manager.ApplyCookiesFor и снимает парковку (supervise сделает новую
+// попытку). Если адаптер в parked (сессия мертва — все носители были
+// запаркованы по captcha/login),cookies сохраняются и адаптер
+// рестартует целиком: build подхватит jar ДО старта. Возвращает (applied,
+// restarted, err); значения cookies наружу не отдаёт — только счётчик.
+func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
+	jar := parseCookieHeader(cookieHeader)
+	if len(jar) == 0 {
+		return 0, false, errors.New("cookies not parsed")
+	}
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	if a == nil {
+		return 0, false, errors.New("adapter not running")
+	}
+
+	a.mu.Lock()
+	cs := a.carriers[carrier]
+	if cs == nil {
+		a.mu.Unlock()
+		return 0, false, fmt.Errorf("carrier %q not found", carrier)
+	}
+	store, key := a.cookieStore, a.carrierKeys[carrier]
+	inst := a.inst
+	parkedAdapter := a.state == ofStateParked
+	a.mu.Unlock()
+	if store == nil || key == "" {
+		return 0, false, errors.New("cookie store not available")
+	}
+	if err := store.Save(key, jar); err != nil {
+		return 0, false, fmt.Errorf("cookie store: %w", err)
+	}
+
+	if inst != nil {
+		// живая сессия: применяем и снимаем парковку носителя
+		_ = inst.mgr.ApplyCookiesFor(carrier, jar) // обёртка no-op для не-cookie носителей
+		for _, w := range inst.carriers {
+			if w.name == carrier {
+				w.unpark()
+			}
+		}
+	}
+
+	a.mu.Lock()
+	cs.HasCookies = true
+	cs.CookiesAt = time.Now()
+	if cs.State == ofCarrierParked {
+		cs.State = ofCarrierConnecting
+		cs.Error, cs.ErrorType = "", ""
+	}
+	a.openfluxLogLocked("cookies", carrier, fmt.Sprintf("cookies applied (%d cookies)", len(jar)))
+	a.mu.Unlock()
+
+	if parkedAdapter {
+		// сессия мертва: рестарт целиком (cookies подхватятся из store)
+		go a.restartAdapter()
+		return len(jar), true, nil
+	}
+	return len(jar), false, nil
+}
+
+// openfluxRetry снимает парковку/backoff носителя (или всех) — supervise
+// делает новую попытку (≤30 с по их расписанию). Для parked-адаптера
+// (мёртвая сессия) — полный рестарт.
+func openfluxRetry(carrier string) error {
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	if a == nil {
+		return errors.New("adapter not running")
+	}
+	a.mu.Lock()
+	state := a.state
+	inst := a.inst
+	a.mu.Unlock()
+	if state == ofStateParked {
+		go a.restartAdapter()
+		return nil
+	}
+	if inst == nil {
+		return errors.New("adapter not running")
+	}
+	n := 0
+	a.mu.Lock()
+	for _, w := range inst.carriers {
+		if carrier != "" && w.name != carrier {
+			continue
+		}
+		w.unpark()
+		n++
+		if cs := a.carriers[w.name]; cs != nil {
+			if cs.State == ofCarrierParked || cs.State == ofCarrierFailed {
+				cs.State = ofCarrierConnecting
+				cs.Error, cs.ErrorType = "", ""
+			}
+			cs.Updated = time.Now()
+		}
+	}
+	if n == 0 {
+		a.mu.Unlock()
+		return fmt.Errorf("carrier %q not found", carrier)
+	}
+	who := carrier
+	if who == "" {
+		who = "all carriers"
+	}
+	a.openfluxLogLocked("retry", carrier, "manual retry: "+who)
+	a.mu.Unlock()
+	return nil
+}
+
+// openfluxRestartMu/openfluxRestartInFlight — рестарты адаптера
+// сериализованы: два почти одновременных retry/cookies-submit не должны
+// остановить уже НОВОЕ поколение; повторный рестарт во время идущего
+// коалесцируется (cookies второго submit'а лежат в store и подхватятся
+// текущим рестартом, если он ещё не прошёл build, или следующим retry).
+var (
+	openfluxRestartMu       sync.Mutex
+	openfluxRestartInFlight bool
+	// openfluxRestarts — счётчик выполненных рестартов (диагностика/тесты).
+	openfluxRestarts uint64
+)
+
+// restartAdapter — полный рестарт адаптера с тем же конфигом (cookies
+// подхватятся из store при build). Вызывается из cookies/retry-flow на
+// parked-адаптере (сессия мертва). Останавливает только СВОЁ поколение.
+func (a *openfluxAdapter) restartAdapter() {
+	openfluxRestartMu.Lock()
+	if openfluxRestartInFlight {
+		openfluxRestartMu.Unlock()
+		a.logf("restart", "", "restart already in flight: coalesced")
+		return
+	}
+	openfluxRestartInFlight = true
+	openfluxRestartMu.Unlock()
+	defer func() {
+		openfluxRestartMu.Lock()
+		openfluxRestartInFlight = false
+		openfluxRestartMu.Unlock()
+	}()
+
+	a.mu.Lock()
+	cfg, onFail, onConnectedCB := a.cfgJSON, a.onFail, a.onConnectedCB
+	a.mu.Unlock()
+	if cfg == "" {
+		return
+	}
+	a.logf("restart", "", "restarting adapter (cookies/parked)")
+	if !openfluxStopIfCurrent(a) {
+		// поколение уже сменилось (внешний stop/start) — не трогаем новое
+		a.logf("restart", "", "restart skipped: adapter replaced")
+		return
+	}
+	if _, err := openfluxStartEx(cfg, onFail, onConnectedCB); err != nil {
+		// новый адаптер не создан — логируем в старый (жив как объект статуса)
+		a.logf("restart", "", "restart failed: %s", openfluxSanitize(err.Error(), a.secret))
+		return
+	}
+	atomic.AddUint64(&openfluxRestarts, 1)
+}
+
 // ---- адаптер: состояния, per-carrier, лог, exit-ip ----
 
 // openfluxLogCap — ёмкость ring-буфера журнала адаптера.
@@ -473,14 +950,18 @@ type openfluxLogEntry struct {
 
 // openfluxCarrierStatus — per-carrier состояние (redacted).
 type openfluxCarrierStatus struct {
-	Type      string    `json:"type"`
-	Name      string    `json:"name"`
-	Priority  int       `json:"priority"`
-	State     string    `json:"state"` // up | connecting | failed | captcha-required
-	Error     string    `json:"error"`
-	ErrorType string    `json:"errorType"`
-	DocStatus string    `json:"docStatus"` // unknown | ok | captcha | login | unavailable
-	Updated   time.Time `json:"updated"`
+	Type        string    `json:"type"`
+	Name        string    `json:"name"`
+	Priority    int       `json:"priority"`
+	State       string    `json:"state"` // up | connecting | failed | parked
+	Error       string    `json:"error"`
+	ErrorType   string    `json:"errorType"`
+	DocStatus   string    `json:"docStatus"`   // unknown | ok | captcha | login | unavailable
+	Attempts    uint64    `json:"attempts"`    // реальные попытки запуска (гейт)
+	NextRetryAt time.Time `json:"nextRetryAt"` // следующая реальная попытка (парковка/backoff)
+	HasCookies  bool      `json:"hasCookies"`
+	CookiesAt   time.Time `json:"cookiesAt"`
+	Updated     time.Time `json:"updated"`
 }
 
 // openfluxCaptchaStatus — незакрытая капча/логин-требование.
@@ -494,6 +975,7 @@ type openfluxCaptchaStatus struct {
 // openfluxExitIPResult — кэш exit-IP.
 type openfluxExitIPResult struct {
 	IP         string    `json:"ip"`
+	Target     string    `json:"target"` // какая цель из списка сработала
 	Time       time.Time `json:"time"`
 	Error      string    `json:"error"`
 	InProgress bool      `json:"inProgress"`
@@ -523,13 +1005,18 @@ type openfluxAdapter struct {
 	carrierOrder []string // по приоритету, как в спеках
 	captcha      *openfluxCaptchaStatus
 
-	inst        *openfluxInstance
-	srv         *socks5Server
-	socksAddr   string
-	secret      string
-	onFail      func() // после окончательной ошибки старта (startOpenFluxTunnel: stopXray)
-	onConnected func() // единожды при первом connected (startOpenFluxTunnel: отложенный старт Xray)
-	stopCh      chan struct{}
+	inst          *openfluxInstance
+	srv           *socks5Server
+	socksAddr     string
+	secret        string
+	cfgJSON       string                                     // конфиг адаптера (рестарт после cookies на мёртвой сессии)
+	onFail        func()                                     // после окончательной ошибки старта (startOpenFluxTunnel: stopXray)
+	onConnected   func()                                     // единожды при первом connected (startOpenFluxTunnel: отложенный старт Xray)
+	onConnectedCB func(a *openfluxAdapter, socksAddr string) // исходный колбэк (для рестарта)
+	stopCh        chan struct{}
+
+	cookieStore *transport.CookieStore
+	carrierKeys map[string]string // имя носителя → ключ jar'а в store
 
 	log        []openfluxLogEntry
 	logCursor  int64
@@ -595,7 +1082,7 @@ func (a *openfluxAdapter) setStateLocked(state, reason string) {
 	}
 	a.state = state
 	a.stateAt = time.Now()
-	if state == ofStateFailed {
+	if state == ofStateFailed || state == ofStateParked {
 		a.startErr = reason
 	}
 	a.openfluxLogLocked("state", "", state+" "+reason)
@@ -612,7 +1099,9 @@ func (a *openfluxAdapter) carrierLocked(name string) *openfluxCarrierStatus {
 }
 
 // recordCarrierStart — из перехвата Start обёртки: ошибка носителя
-// (старт или фоновый рестарт), nil — носитель стартовал.
+// (старт или фоновый рестарт), nil — носитель стартовал. Паркуемые
+// классы (captcha/login/parse) — состояние parked: сам гейт обёртки
+// прекращает попытки до nextRetryAt.
 func (a *openfluxAdapter) recordCarrierStart(name string, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -621,7 +1110,7 @@ func (a *openfluxAdapter) recordCarrierStart(name string, err error) {
 	c.Updated = time.Now()
 	if err == nil {
 		// рестарт после ошибки — ошибка больше не актуальна
-		if c.State == ofCarrierFailed || c.State == ofCarrierCaptcha {
+		if c.State == ofCarrierFailed || c.State == ofCarrierParked {
 			c.State = ofCarrierConnecting
 			c.Error, c.ErrorType = "", ""
 		}
@@ -631,8 +1120,9 @@ func (a *openfluxAdapter) recordCarrierStart(name string, err error) {
 	c.Error = openfluxSanitize(err.Error(), a.secret)
 	c.ErrorType = errType
 	c.DocStatus = doc
-	if errType == "captcha" || errType == "login" {
-		c.State = ofCarrierCaptcha
+	if errors.Is(err, errOpenFluxAttemptTimeout) || errType == "captcha" || errType == "login" || errType == "parse" {
+		// таймаут-парковку гейт обёртки отразит в nextRetryAt/needsSwap
+		c.State = ofCarrierParked
 	} else {
 		c.State = ofCarrierFailed
 	}
@@ -640,11 +1130,12 @@ func (a *openfluxAdapter) recordCarrierStart(name string, err error) {
 }
 
 // recordCaptcha — из Manager.SetCaptchaNotifier / SetRemoteAuthNotifier.
+// Капча носителя = парковка (гейт обёртки прекратит попытки).
 func (a *openfluxAdapter) recordCaptcha(name, url, reason string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	c := a.carrierLocked(name)
-	c.State = ofCarrierCaptcha
+	c.State = ofCarrierParked
 	switch reason {
 	case "login":
 		c.DocStatus = ofDocLogin
@@ -661,6 +1152,22 @@ func (a *openfluxAdapter) recordCaptcha(name, url, reason string) {
 		Time:    time.Now(),
 	}
 	a.openfluxLogLocked("captcha", name, "captcha/login required: "+reason)
+}
+
+// revivableParkedLocked — есть ли носитель, запаркованный по captcha/login
+// (оживляем подачей cookies): тогда провал Session.Start не фатален.
+// Вызывающий держит a.mu.
+func (a *openfluxAdapter) revivableParkedLocked() bool {
+	for _, name := range a.carrierOrder {
+		c := a.carriers[name]
+		if c == nil {
+			continue
+		}
+		if c.State == ofCarrierParked && (c.ErrorType == "captcha" || c.ErrorType == "login") {
+			return true
+		}
+	}
+	return false
 }
 
 // connectLoop — фоновый Session.Start: окончательная ошибка → состояние
@@ -690,13 +1197,23 @@ func (a *openfluxAdapter) connectLoop(inst *openfluxInstance) {
 		return
 	}
 	if startErr != nil {
-		msg := openfluxSanitize(startErr.Error(), a.secret)
-		a.setStateLocked(ofStateFailed, msg)
+		// Все носители в гейте, но есть ОЖИВАЕМЫЕ (captcha/login —
+		// пользователь может подать cookies) → не фатально: адаптер в
+		// parked (Xray не стартовал, VPN-иконка живёт, статус объясняет).
+		// Failed — только если оживляемых нет (все мертвы по сетевым
+		// причинам). Session.Stop уже вызван их Start'ом — сессия мертва,
+		// оживание = cookies + переподключение.
+		revivable := a.revivableParkedLocked()
+		if revivable {
+			a.setStateLocked(ofStateParked, "all carriers parked (captcha/login): submit cookies and reconnect")
+		} else {
+			a.setStateLocked(ofStateFailed, openfluxSanitize(startErr.Error(), a.secret))
+		}
 		srv, inst0 := a.srv, a.inst
 		a.srv, a.inst = nil, nil
 		a.mu.Unlock()
 		openfluxRestoreMemLimit()
-		if a.onFailGuarded() {
+		if !revivable && a.onFailGuarded() {
 			// stopXray выполнен: гасит Xray и адаптер (идемпотентно)
 			return
 		}
@@ -752,12 +1269,20 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 		mode := inst.sess.Mode()
 		active := inst.sess.ActiveTransport()
 		type carrierLive struct {
-			name string
-			up   bool
+			name     string
+			up       bool
+			parked   bool
+			reason   string
+			retryAt  time.Time
+			attempts uint64
 		}
 		cl := make([]carrierLive, 0, len(inst.carriers))
 		for _, w := range inst.carriers {
-			cl = append(cl, carrierLive{name: w.name, up: w.Transport.IsConnected()})
+			parked, reason, retryAt, attempts := w.parkState()
+			cl = append(cl, carrierLive{
+				name: w.name, up: w.raw().IsConnected(),
+				parked: parked, reason: reason, retryAt: retryAt, attempts: attempts,
+			})
 		}
 
 		var fireConnected func()
@@ -769,6 +1294,16 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 		}
 		for _, c := range cl {
 			cs := a.carrierLocked(c.name)
+			cs.Attempts = c.attempts
+			cs.NextRetryAt = c.retryAt
+			if c.parked {
+				if cs.State != ofCarrierParked {
+					cs.State = ofCarrierParked
+					cs.Updated = time.Now()
+				}
+				cs.Error = c.reason
+				continue
+			}
 			if c.up {
 				if cs.State != ofCarrierUp {
 					cs.State = ofCarrierUp
@@ -839,18 +1374,30 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	}
 
 	a := &openfluxAdapter{
-		state:     ofStateStarting,
-		stateAt:   time.Now(),
-		startedAt: time.Now(),
-		carriers:  make(map[string]*openfluxCarrierStatus),
-		secret:    secret,
-		onFail:    onFail,
-		stopCh:    make(chan struct{}),
+		state:         ofStateStarting,
+		stateAt:       time.Now(),
+		startedAt:     time.Now(),
+		carriers:      make(map[string]*openfluxCarrierStatus),
+		carrierKeys:   make(map[string]string),
+		secret:        secret,
+		cfgJSON:       cfgJSON,
+		onFail:        onFail,
+		onConnectedCB: onConnected,
+		stopCh:        make(chan struct{}),
+	}
+	// персистентные cookies: store рядом с журналом расширения; ошибка
+	// загрузки (битый файл) не блокирует старт — store стартует пустым
+	cookieStore, err := transport.NewCookieStore(openfluxCookieStoreFile())
+	if err != nil {
+		cookieStore = nil
 	}
 	hooks := &openfluxBuildHooks{
 		onCarrierStart: a.recordCarrierStart,
 		onCaptcha:      a.recordCaptcha,
+		cookieStore:    cookieStore,
+		cookieKey:      openfluxCarrierKey,
 	}
+	a.cookieStore = cookieStore
 	inst, err := openfluxBuild(link, hooks)
 	if err != nil {
 		return "", err
@@ -867,8 +1414,13 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	a.mu.Lock()
 	for _, w := range inst.carriers {
 		a.carrierOrder = append(a.carrierOrder, w.name)
+		a.carrierKeys[w.name] = openfluxCarrierKey(w.typ, w.url)
 		c := a.carrierLocked(w.name)
 		c.Type, c.Priority = w.typ, w.priority
+		// сохранённые cookies носителя (jar из store применён при build)
+		if cookieStore != nil && len(cookieStore.Load(a.carrierKeys[w.name])) > 0 {
+			c.HasCookies = true
+		}
 	}
 	a.mu.Unlock()
 	a.logf("start", "", "adapter built: %d carriers, socks %s", len(inst.carriers), a.socksAddr)
@@ -894,6 +1446,12 @@ func openfluxStop() {
 	if a == nil {
 		return
 	}
+	openfluxStopAdapter(a)
+}
+
+// openfluxStopAdapter останавливает адаптер; openfluxMu держит ВЫЗЫВАЮЩИЙ
+// (или никто — обычный openfluxStop), внутри только a.mu и cleanup.
+func openfluxStopAdapter(a *openfluxAdapter) {
 	a.mu.Lock()
 	if a.stopped {
 		a.mu.Unlock()
@@ -901,8 +1459,8 @@ func openfluxStop() {
 	}
 	a.stopped = true
 	a.gen++ // фоновые гороутины этого поколения больше не действуют
-	// failed не затираем stopped'ом: причина смерти VPN живёт в статусе
-	if a.state != ofStateFailed {
+	// failed/parked не затираем stopped'ом: причина смерти VPN живёт в статусе
+	if a.state != ofStateFailed && a.state != ofStateParked {
 		a.setStateLocked(ofStateStopped, "(stopped)")
 	} else {
 		a.openfluxLogLocked("stop", "", "cleanup after failure")
@@ -924,6 +1482,20 @@ func openfluxStop() {
 	if inst != nil {
 		inst.close()
 	}
+}
+
+// openfluxStopIfCurrent останавливает адаптер ТОЛЬКО если глобальная точка
+// всё ещё он: проверка и остановка — под одним openfluxMu, поэтому старт
+// (openfluxStartEx идёт под openfluxMu) не может вклиниться между ними.
+// Возвращает false, если поколение уже сменилось.
+func openfluxStopIfCurrent(a *openfluxAdapter) bool {
+	openfluxMu.Lock()
+	defer openfluxMu.Unlock()
+	if openfluxA != a {
+		return false
+	}
+	openfluxStopAdapter(a)
+	return true
 }
 
 // ---- статус/лог/exit-ip JSON ----
@@ -958,6 +1530,16 @@ func openfluxStatusJSON() []byte {
 		}
 	}
 
+	// память — вне a.mu (ReadMemStats останавливает мир)
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	memData := map[string]any{
+		"heapAlloc": ms.HeapAlloc,
+		"heapSys":   ms.HeapSys,
+		"numGC":     ms.NumGC,
+		"memLimit":  coreMemLimitSnapshot(),
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	carriers := make([]map[string]any, 0, len(a.carrierOrder))
@@ -970,7 +1552,9 @@ func openfluxStatusJSON() []byte {
 		carriers = append(carriers, map[string]any{
 			"type": c.Type, "name": c.Name, "priority": c.Priority,
 			"state": c.State, "error": c.Error, "errorType": c.ErrorType,
-			"docStatus": c.DocStatus, "updated": c.Updated,
+			"docStatus": c.DocStatus, "attempts": c.Attempts,
+			"nextRetryAt": c.NextRetryAt, "hasCookies": c.HasCookies,
+			"cookiesAt": c.CookiesAt, "updated": c.Updated,
 		})
 		// worst-статус документа: captcha > login > unavailable > unknown > ok
 		if c.DocStatus != ofDocOK && (docWorst == ofDocOK || docRank(c.DocStatus) > docRank(docWorst)) {
@@ -980,6 +1564,7 @@ func openfluxStatusJSON() []byte {
 	return mustJSON(map[string]any{
 		"schema":     1,
 		"state":      a.state,
+		"memory":     memData,
 		"error":      a.startErr,
 		"startedAt":  a.startedAt,
 		"stateSince": a.stateAt,
@@ -1055,8 +1640,31 @@ func openfluxLogJSON(since int64) []byte {
 	return mustJSON(map[string]any{"entries": entries, "next": next, "dropped": dropped})
 }
 
-// openfluxExitIPTarget — цель запроса exit-IP (переопределяется в тестах).
-var openfluxExitIPTarget = "api.ipify.org:80"
+// openfluxExitIPTargets — цели запроса exit-IP с фолбэком: успех = первый
+// валидный IP (net.ParseIP), ~8 с на цель (переопределяется в тестах).
+var openfluxExitIPTargets = []string{
+	"api.ipify.org:80",
+	"ifconfig.me:80",
+	"ipecho.net:80",
+	"checkip.amazonaws.com:80",
+}
+
+// openfluxExitIPTimeout — бюджет на цель. Var — для тестов.
+var openfluxExitIPTimeout = 8 * time.Second
+
+// openfluxExitIPFetch — последовательный перебор целей через SOCKS
+// адаптера; возвращает IP и сработавшую цель.
+func openfluxExitIPFetch(socksAddr string) (string, string, error) {
+	var errs []string
+	for _, tgt := range openfluxExitIPTargets {
+		ip, err := openfluxSocksGetIP(socksAddr, tgt, openfluxExitIPTimeout)
+		if err == nil {
+			return ip, tgt, nil
+		}
+		errs = append(errs, tgt+": "+err.Error())
+	}
+	return "", "", errors.New(strings.Join(errs, "; "))
+}
 
 // openfluxExitIPRefresh запускает асинхронный запрос exit-IP ЧЕРЕЗ адаптер
 // (SOCKS5-фронтенд → gVisor → сессия), не системным http напрямую.
@@ -1068,31 +1676,41 @@ func openfluxExitIPRefresh() {
 		return
 	}
 	a.mu.Lock()
-	if a.exitIPBusy {
+	if a.exitIPBusy || a.stopped || a.inst == nil {
+		// после stop новый замер не запускаем
 		a.mu.Unlock()
 		return
 	}
 	addr := a.socksAddr
+	gen := a.gen
 	a.exitIPBusy = true
 	a.exitIP.InProgress = true
 	a.mu.Unlock()
 
 	go func() {
-		ip, err := openfluxSocksGetIP(addr, openfluxExitIPTarget, 15*time.Second)
+		ip, target, err := openfluxExitIPFetch(addr)
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		if a.gen != gen || a.stopped {
+			// остановлено во время замера: результат неактуален, кэш не
+			// трогаем (сокеты замера умрут вместе с SOCKS-листенером
+			// адаптера, перебор целей дотухнет по своему бюджету)
+			return
+		}
 		a.exitIPBusy = false
 		a.exitIP.InProgress = false
 		a.exitIP.Time = time.Now()
 		if err != nil {
 			a.exitIP.Error = openfluxSanitize(err.Error(), a.secret)
 			a.exitIP.IP = ""
+			a.exitIP.Target = ""
 			a.openfluxLogLocked("exit-ip", "", "refresh failed: "+a.exitIP.Error)
 			return
 		}
 		a.exitIP.IP = ip
+		a.exitIP.Target = target
 		a.exitIP.Error = ""
-		a.openfluxLogLocked("exit-ip", "", "exit ip: "+ip)
+		a.openfluxLogLocked("exit-ip", "", "exit ip: "+ip+" ("+target+")")
 	}()
 }
 
