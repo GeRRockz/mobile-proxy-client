@@ -197,24 +197,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func restartXray(config: String) {
         os_log("restarting xray due to network change", log: log, type: .default)
 
-        // Сохранённый конфиг может быть обёрткой naive/mieru/awg: startXray её
-        // не примет, поэтому глушим и поднимаем через профильные точки входа
+        // Гасим всё одним stopXray(): он в ядре вызывает naiveStop()/mieruStop()/
+        // awgStop() перед остановкой Xray, т.е. корректно останавливает и
+        // адаптеры обёрток, и сам инстанс. Отдельные профильные stop-вызовы
+        // не нужны (и без stopXray Xray оставался бы жив — старт обёртки
+        // падал бы с "xray is already running"). Запуск ниже по-прежнему
+        // ветвится по типу обёртки.
+        stopXray()
+
+        // Перезапуск с тем же конфигом; C-API потокобезопасен, Swift-состояние не мутируется
+        // Обёртки naive/mieru/awg: startXray их не примет — поднимаем через
+        // профильные точки входа
         let isNaive = config.contains("\"naive\"")
         let isMieru = config.contains("\"mieru\"")
         let isAwg = config.contains("\"awg\"")
-        if isNaive || isMieru || isAwg {
-            if isMieru {
-                stopMieru()
-            } else if isAwg {
-                stopAwg()
-            } else {
-                stopNaive()
-            }
-        } else {
-            stopXray()
-        }
-
-        // Перезапуск с тем же конфигом; C-API потокобезопасен, Swift-состояние не мутируется
         let errStr: String? = config.withCString { cstr in
             let err: UnsafeMutablePointer<CChar>?
             if isNaive || isMieru || isAwg {
