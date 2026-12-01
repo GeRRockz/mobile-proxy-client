@@ -26,6 +26,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         os_log("startTunnel called", log: log, type: .default)
 
+        // Редирект stderr в журнал — до любой работы ядра: Go-паники (со
+        // стеком) должны попадать в файл, а не теряться вместе с процессом.
+        // Ошибки редиректа не роняют startTunnel — просто без журнала.
+        redirectStderrToLog()
+        let iso = ISO8601DateFormatter().string(from: Date())
+        fputs("=== tunnel start \(iso) ===\n", stderr)
+
         guard let config = (protocolConfiguration as? NETunnelProviderProtocol)?
             .providerConfiguration?["config"] as? String,
             !config.isEmpty
@@ -164,6 +171,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: @escaping () -> Void
     ) {
         os_log("stopTunnel reason=%d", log: log, type: .default, reason.rawValue)
+        fputs("=== tunnel stop reason=\(reason.rawValue) ===\n", stderr)
         stopXray()
         pathMonitor.cancel()
         savedConfig = nil
@@ -205,6 +213,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     
     private func restartXray(config: String) {
         os_log("restarting xray due to network change", log: log, type: .default)
+        fputs("--- restart begin ---\n", stderr)
 
         // Гасим всё одним stopXray(): он в ядре вызывает naiveStop()/mieruStop()/
         // awgStop() перед остановкой Xray, т.е. корректно останавливает и
@@ -250,8 +259,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         if let errStr {
             os_log("startXray failed: %{public}@", log: log, type: .error, errStr)
+            fputs("--- restart failed: \(errStr) ---\n", stderr)
             return
         }
+        fputs("--- restart ok ---\n", stderr)
         let version: String = {
             guard let v = xrayVersion() else { return "unknown" }
             defer { freeString(v) }
@@ -282,5 +293,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let ok = getsockopt(fd, 2, 2, &buf, &len) == 0
             return ok && buf.starts(with: Array(utunPrefix))
         }
+    }
+
+    /// Перенаправляет stderr процесса расширения в файл журнала: контейнер
+    /// App Group (тогда приложение может его прочитать), при недоступности —
+    /// Application Support контейнера расширения (приложение файл не увидит).
+    /// Ротация: текущий kagi-tunnel-stderr.log → kagi-tunnel-stderr.old.log
+    /// (заменяя прежний .old) — после краха следующий старт не затирает улики.
+    /// Ошибки freopen/ротации игнорируем: журнал — диагностика, не функция.
+    /// Go-паники пишут в fd 2 системным write — freopen подменяет его, поэтому
+    /// стек паники попадает в журнал.
+    private func redirectStderrToLog() {
+        guard let logURL = Self.tunnelStderrURL() else { return }
+        let fm = FileManager.default
+        let dir = logURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let oldURL = dir.appendingPathComponent("kagi-tunnel-stderr.old.log")
+        if fm.fileExists(atPath: oldURL.path) {
+            try? fm.removeItem(at: oldURL)
+        }
+        if fm.fileExists(atPath: logURL.path) {
+            try? fm.moveItem(at: logURL, to: oldURL)
+        }
+        _ = freopen(logURL.path, "a", stderr)
+    }
+
+    /// Путь файла журнала stderr: App Group (доступен приложению), fallback —
+    /// Application Support контейнера расширения.
+    private static func tunnelStderrURL() -> URL? {
+        if let container = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: "group.ru.gerrockz.kagi")
+        {
+            return container.appendingPathComponent("kagi-tunnel-stderr.log")
+        }
+        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            return appSupport
+                .appendingPathComponent("Kagi", isDirectory: true)
+                .appendingPathComponent("kagi-tunnel-stderr.log")
+        }
+        return nil
     }
 }

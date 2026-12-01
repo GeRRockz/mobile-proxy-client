@@ -643,7 +643,16 @@ type mieruTunnelWrapper struct {
 // (освобождается через freeString). При ошибке запуска Xray адаптер гасится.
 //
 //export startMieruTunnel
-func startMieruTunnel(wrapperJSON *C.char, errOut **C.char) *C.char {
+func startMieruTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("startMieruTunnel", r)
+			stopXray() // паника обходит штатный cleanup — гасим полу-поднятое
+			*errOut = C.CString(panicErr(r))
+			ret = nil
+		}
+	}()
 	var w mieruTunnelWrapper
 	if err := json.Unmarshal([]byte(C.GoString(wrapperJSON)), &w); err != nil {
 		*errOut = C.CString(shortError("startMieruTunnel: " + err.Error()))
@@ -688,7 +697,15 @@ func startMieruTunnel(wrapperJSON *C.char, errOut **C.char) *C.char {
 }
 
 //export startMieru
-func startMieru(configJSON *C.char, errOut **C.char) *C.char {
+func startMieru(configJSON *C.char, errOut **C.char) (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("startMieru", r)
+			*errOut = C.CString(panicErr(r))
+			ret = nil
+		}
+	}()
 	addr, err := mieruStart(C.GoString(configJSON))
 	if err != nil {
 		*errOut = C.CString("startMieru: " + err.Error())
@@ -699,5 +716,6 @@ func startMieru(configJSON *C.char, errOut **C.char) *C.char {
 
 //export stopMieru
 func stopMieru() {
+	defer recoverVoidLog("stopMieru")
 	mieruStop()
 }

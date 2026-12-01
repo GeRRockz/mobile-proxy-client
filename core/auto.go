@@ -118,7 +118,16 @@ func assembleAutoConfig(payloadJSON string) (string, error) {
 // stopXray (адаптеры + Xray).
 //
 //export startAutoTunnel
-func startAutoTunnel(payloadJSON *C.char, errOut **C.char) *C.char {
+func startAutoTunnel(payloadJSON *C.char, errOut **C.char) (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("startAutoTunnel", r)
+			stopXray() // паника обходит штатный cleanup — гасим полу-поднятое
+			*errOut = C.CString(panicErr(r))
+			ret = nil
+		}
+	}()
 	merged, err := assembleAutoConfig(C.GoString(payloadJSON))
 	if err != nil {
 		*errOut = C.CString(shortError("startAutoTunnel: " + err.Error()))

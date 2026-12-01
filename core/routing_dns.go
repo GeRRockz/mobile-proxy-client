@@ -52,7 +52,15 @@ type managedDNSSettings struct {
 // при ошибке (текст ошибки в errOut).
 //
 //export prepareXrayConfig
-func prepareXrayConfig(configJSON *C.char, optionsJSON *C.char, errOut **C.char) *C.char {
+func prepareXrayConfig(configJSON *C.char, optionsJSON *C.char, errOut **C.char) (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("prepareXrayConfig", r)
+			*errOut = C.CString(panicErr(r))
+			ret = nil
+		}
+	}()
 	out, err := transformXrayConfig(C.GoString(configJSON), C.GoString(optionsJSON))
 	if err != nil {
 		*errOut = C.CString(shortError(err.Error()))

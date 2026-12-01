@@ -2622,6 +2622,9 @@ struct SettingsView: View {
     /// URL выбранного пресета; nil — «Свой вариант» (произвольный URL)
     @State private var selectedPreset: String?
 
+    /// Журнал туннеля для sheet (nil — sheet закрыт)
+    @State private var tunnelLog: TunnelLogPayload?
+
     /// Первый непустой check-url-via-proxy из подписок (пресет «Из подписки»)
     private var subCheckURL: String? {
         vm.subs.first { !$0.checkURL.isEmpty }?.checkURL
@@ -2644,8 +2647,7 @@ struct SettingsView: View {
 
     /// Секция «Геобазы»: версия/дата/размеры, обновление, автообновление
     @ViewBuilder
-    private var geoSection: some View {
-        Section("Геобазы") {
+    private var geoSection: some View {        Section("Геобазы") {
             if !geo.appGroupAvailable {
                 Text("App Group недоступна при текущей подписи — списки загрузятся автоматически при подключении VPN")
                     .font(.caption)
@@ -2686,6 +2688,34 @@ struct SettingsView: View {
         .onAppear {
             vm.geo.fromSettingsAppear(intervalDays: vm.routingDNS.geoUpdateIntervalDays, autoUpdate: vm.routingDNS.geoAutoUpdate)
         }
+    }
+
+    /// Секция «Диагностика»: журналы stderr туннеля (текущий и предыдущий
+    /// запуск) — там видны Go-паники со стеком и маркеры запуска/перезапуска.
+    /// Читаются из App Group; при недоступной App Group — подсказка.
+    private var diagnosticsSection: some View {
+        Section("Диагностика") {
+            if TunnelLogStore.appGroupContainer == nil {
+                Text("Журнал недоступен: App Group не работает с текущей подписью")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Button("Журнал туннеля") {
+                    showTunnelLog(title: "Журнал туннеля", url: TunnelLogStore.currentURL)
+                }
+                Button("Журнал туннеля (предыдущий запуск)") {
+                    showTunnelLog(title: "Журнал (предыдущий запуск)", url: TunnelLogStore.previousURL)
+                }
+                Text("Stderr процесса расширения: паники ядра со стеком и маркеры запуска/перезапуска")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Открыть журнал в sheet: файл отсутствует/пуст — «Журнал пуст».
+    private func showTunnelLog(title: String, url: URL?) {
+        tunnelLog = TunnelLogPayload(title: title, text: TunnelLogStore.read(url) ?? "Журнал пуст")
     }
 
     var body: some View {
@@ -2785,6 +2815,7 @@ struct SettingsView: View {
                     }
                 }
                 geoSection
+                diagnosticsSection
                 Section("О приложении") {
                     LabeledContent("Версия", value: "0.1 (прототип)")
                     LabeledContent("Ядро", value: "Xray-core")
@@ -2797,6 +2828,46 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Настройки")
+            .sheet(item: $tunnelLog) { payload in
+                TunnelLogSheet(payload: payload)
+            }
+        }
+    }
+}
+
+/// Payload журнала туннеля для sheet (Identifiable для sheet(item:)).
+private struct TunnelLogPayload: Identifiable {
+    let title: String
+    let text: String
+    var id: String { title }
+}
+
+/// Sheet журнала туннеля: текст моноширинно (прокрутка, выделение копированием)
+/// и «Поделиться» (шарит текст целиком).
+private struct TunnelLogSheet: View {
+    let payload: TunnelLogPayload
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(payload.text)
+                    .font(.system(.caption2, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+            }
+            .navigationTitle(payload.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Готово") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    ShareLink(item: payload.text)
+                }
+            }
         }
     }
 }

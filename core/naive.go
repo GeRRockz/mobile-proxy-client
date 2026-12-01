@@ -419,7 +419,16 @@ type naiveTunnelWrapper struct {
 // (освобождается через freeString). При ошибке запуска Xray адаптер гасится.
 //
 //export startNaiveTunnel
-func startNaiveTunnel(wrapperJSON *C.char, errOut **C.char) *C.char {
+func startNaiveTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("startNaiveTunnel", r)
+			stopXray() // паника обходит штатный cleanup — гасим полу-поднятое
+			*errOut = C.CString(panicErr(r))
+			ret = nil
+		}
+	}()
 	var w naiveTunnelWrapper
 	if err := json.Unmarshal([]byte(C.GoString(wrapperJSON)), &w); err != nil {
 		*errOut = C.CString(shortError("startNaiveTunnel: " + err.Error()))
@@ -520,7 +529,15 @@ func tunnelSocksXrayConfig(socksHost string, socksPort int, udpProxy bool) map[s
 }
 
 //export startNaive
-func startNaive(configJSON *C.char, errOut **C.char) *C.char {
+func startNaive(configJSON *C.char, errOut **C.char) (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("startNaive", r)
+			*errOut = C.CString(panicErr(r))
+			ret = nil
+		}
+	}()
 	addr, err := naiveStart(C.GoString(configJSON))
 	if err != nil {
 		*errOut = C.CString("startNaive: " + err.Error())
@@ -531,5 +548,6 @@ func startNaive(configJSON *C.char, errOut **C.char) *C.char {
 
 //export stopNaive
 func stopNaive() {
+	defer recoverVoidLog("stopNaive")
 	naiveStop()
 }

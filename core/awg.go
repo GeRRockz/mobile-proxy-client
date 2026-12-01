@@ -904,7 +904,16 @@ type awgTunnelWrapper struct {
 // (освобождается через freeString). При ошибке запуска Xray адаптер гасится.
 //
 //export startAwgTunnel
-func startAwgTunnel(wrapperJSON *C.char, errOut **C.char) *C.char {
+func startAwgTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("startAwgTunnel", r)
+			stopXray() // паника обходит штатный cleanup — гасим полу-поднятое
+			*errOut = C.CString(panicErr(r))
+			ret = nil
+		}
+	}()
 	var w awgTunnelWrapper
 	if err := json.Unmarshal([]byte(C.GoString(wrapperJSON)), &w); err != nil {
 		*errOut = C.CString(shortError("startAwgTunnel: " + err.Error()))
@@ -949,7 +958,15 @@ func startAwgTunnel(wrapperJSON *C.char, errOut **C.char) *C.char {
 }
 
 //export startAwg
-func startAwg(configJSON *C.char, errOut **C.char) *C.char {
+func startAwg(configJSON *C.char, errOut **C.char) (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("startAwg", r)
+			*errOut = C.CString(panicErr(r))
+			ret = nil
+		}
+	}()
 	addr, err := awgStart(C.GoString(configJSON))
 	if err != nil {
 		*errOut = C.CString("startAwg: " + err.Error())
@@ -960,6 +977,7 @@ func startAwg(configJSON *C.char, errOut **C.char) *C.char {
 
 //export stopAwg
 func stopAwg() {
+	defer recoverVoidLog("stopAwg")
 	awgStop()
 }
 
@@ -968,7 +986,16 @@ func stopAwg() {
 // "host":..., "port":...} или {"error":"..."} (C-строка, freeString).
 //
 //export awgLinkInfo
-func awgLinkInfo(linkJSON *C.char) *C.char {
+func awgLinkInfo(linkJSON *C.char) (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("awgLinkInfo", r)
+			// ответ-JSON с ошибкой — как у обычного пути разбора
+			raw, _ := json.Marshal(map[string]string{"error": panicErr(r)})
+			ret = C.CString(string(raw))
+		}
+	}()
 	cfg, err := parseAwgLink(C.GoString(linkJSON))
 	if err != nil {
 		raw, _ := json.Marshal(map[string]string{"error": shortError("awgLinkInfo: " + err.Error())})

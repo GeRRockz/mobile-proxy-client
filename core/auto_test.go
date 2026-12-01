@@ -3,8 +3,11 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"os"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // TestAssembleAutoConfigMieru: mieru-адаптер + минимальный xray-конфиг →
@@ -122,6 +125,107 @@ func TestAssembleAutoConfigErrors(t *testing.T) {
 	naiveMu.Unlock()
 	if mieruLeaked || naiveLeaked {
 		t.Error("adapter state leaked after assembleAutoConfig errors")
+	}
+}
+
+// TestAutoAdaptersRestartCycle — ручной диагностический тест цикла
+// старт/стоп адаптеров авто-туннеля (воспроизводит рестарт при смене
+// Wi-Fi<->4G; главный подозреваемый — awg: CreateNetTUN/Close при повторе,
+// amneziawg-go/gvisor). Запускается при заданном хотя бы одном из
+// MIERU_URL / AWG_URL / NAIVE_URL (NAIVE_URL — JSON секции NaiveConfig),
+// иначе пропускается:
+//
+//	MIERU_URL=mierus://... AWG_URL=vpn://... \
+//		go test -run TestAutoAdaptersRestartCycle -v -timeout 5m
+//
+// 3 цикла: assembleAutoConfig (Xray не запускаем — на Linux нет tun) →
+// проверка живости listener'ов (TCP-коннект на адрес каждого адаптера) →
+// stopXray. Паника или зависание теста = источник падения расширения.
+func TestAutoAdaptersRestartCycle(t *testing.T) {
+	var adapters []any
+	if link := os.Getenv("MIERU_URL"); link != "" {
+		adapters = append(adapters, map[string]any{"type": "mieru", "config": map[string]any{"url": link}})
+	}
+	if link := os.Getenv("AWG_URL"); link != "" {
+		adapters = append(adapters, map[string]any{"type": "awg", "config": map[string]any{"url": link}})
+	}
+	if raw := os.Getenv("NAIVE_URL"); raw != "" {
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatalf("NAIVE_URL is not a naive section JSON: %v", err)
+		}
+		adapters = append(adapters, map[string]any{"type": "naive", "config": cfg})
+	}
+	if len(adapters) == 0 {
+		t.Skip("MIERU_URL / AWG_URL / NAIVE_URL not set")
+	}
+
+	xray := map[string]any{"outbounds": []any{
+		map[string]any{"tag": "direct", "protocol": "freedom"},
+		map[string]any{"tag": "block", "protocol": "blackhole"},
+	}}
+	payload, err := json.Marshal(map[string]any{
+		"autoTunnel": true,
+		"adapters":   adapters,
+		"xray":       xray,
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	for cycle := 1; cycle <= 3; cycle++ {
+		merged, err := assembleAutoConfig(string(payload))
+		if err != nil {
+			t.Fatalf("cycle %d: assembleAutoConfig: %v", cycle, err)
+		}
+		if merged == "" {
+			t.Fatalf("cycle %d: empty merged config", cycle)
+		}
+
+		// живость: listener каждого адаптера принимает TCP-соединение
+		var addrs []string
+		naiveMu.Lock()
+		if naiveListener != nil {
+			addrs = append(addrs, naiveListener.Addr().String())
+		}
+		naiveMu.Unlock()
+		mieruMu.Lock()
+		if mieruListener != nil {
+			addrs = append(addrs, mieruListener.Addr().String())
+		}
+		mieruMu.Unlock()
+		awgMu.Lock()
+		if awgListener != nil {
+			addrs = append(addrs, awgListener.Addr().String())
+		}
+		awgMu.Unlock()
+		if len(addrs) != len(adapters) {
+			t.Fatalf("cycle %d: поднято %d адаптеров из %d", cycle, len(addrs), len(adapters))
+		}
+		for _, addr := range addrs {
+			conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+			if err != nil {
+				t.Fatalf("cycle %d: адаптер %s не принимает TCP: %v", cycle, addr, err)
+			}
+			conn.Close()
+		}
+
+		stopXray()
+
+		// после стопа все listener'ы закрыты
+		naiveMu.Lock()
+		naiveAlive := naiveListener != nil
+		naiveMu.Unlock()
+		mieruMu.Lock()
+		mieruAlive := mieruListener != nil
+		mieruMu.Unlock()
+		awgMu.Lock()
+		awgAlive := awgListener != nil
+		awgMu.Unlock()
+		if naiveAlive || mieruAlive || awgAlive {
+			t.Fatalf("cycle %d: адаптеры не погашены после stopXray", cycle)
+		}
+		t.Logf("cycle %d ok: %d adapters, listeners: %v", cycle, len(adapters), addrs)
 	}
 }
 

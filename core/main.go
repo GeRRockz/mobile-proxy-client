@@ -38,6 +38,7 @@ var (
 //
 //export setTunFd
 func setTunFd(fd C.int) {
+	defer recoverVoidLog("setTunFd")
 	_ = os.Setenv("xray.tun.fd", fmt.Sprintf("%d", int(fd)))
 }
 
@@ -46,6 +47,7 @@ func setTunFd(fd C.int) {
 //
 //export setXrayAssetPath
 func setXrayAssetPath(path *C.char) {
+	defer recoverVoidLog("setXrayAssetPath")
 	_ = os.Setenv("xray.location.asset", C.GoString(path))
 }
 
@@ -54,7 +56,14 @@ func setXrayAssetPath(path *C.char) {
 // и возвращает задержку в миллисекундах. -1 при ошибке.
 //
 //export pingConfig
-func pingConfig(configJSON *C.char, testURL *C.char) C.longlong {
+func pingConfig(configJSON *C.char, testURL *C.char) (ret C.longlong) {
+	ret = -1
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("pingConfig", r)
+			ret = -1
+		}
+	}()
 	ms, err := pingOne(C.GoString(configJSON), C.GoString(testURL))
 	if err != nil {
 		return -1
@@ -67,7 +76,15 @@ func pingConfig(configJSON *C.char, testURL *C.char) C.longlong {
 // freeString; nil при успехе).
 //
 //export pingConfig2
-func pingConfig2(configJSON *C.char, testURL *C.char, errOut **C.char) C.longlong {
+func pingConfig2(configJSON *C.char, testURL *C.char, errOut **C.char) (ret C.longlong) {
+	ret = -1
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("pingConfig2", r)
+			*errOut = C.CString(panicErr(r))
+			ret = -1
+		}
+	}()
 	ms, err := pingOne(C.GoString(configJSON), C.GoString(testURL))
 	if err != nil {
 		*errOut = C.CString(shortError(err.Error()))
@@ -83,6 +100,28 @@ func shortError(s string) string {
 		return string(r[:300])
 	}
 	return s
+}
+
+// panicErr формирует текст ошибки из пойманной паники. Паника внутри
+// cgo-экспорта убивает весь процесс расширения (значок VPN гаснет),
+// поэтому каждый экспорт ловит её recover'ом и возвращает как обычную
+// ошибку по своей сигнатуре (errOut / -1 / nil), плюс лог в stderr.
+func panicErr(r any) string {
+	return "internal panic: " + shortError(fmt.Sprint(r))
+}
+
+// logPanic — лог пойманной паники экспорта в stderr (диагностика на
+// устройстве); вызывается из recover-defer перед формировкой ответа.
+func logPanic(export string, r any) {
+	fmt.Fprintf(os.Stderr, "cgo %s: %s\n", export, panicErr(r))
+}
+
+// recoverVoidLog — recover для void-экспортов: глушит панику с логом в
+// stderr (канала ошибки наружу у таких функций нет).
+func recoverVoidLog(export string) {
+	if r := recover(); r != nil {
+		logPanic(export, r)
+	}
 }
 
 func pingOne(configJSON, testURL string) (int64, error) {
@@ -358,7 +397,18 @@ func normalizeXHTTP(configJSON string) string {
 // Возвращает nil при успехе или строку с ошибкой (освобождается через freeString).
 //
 //export startXray
-func startXray(configJSON *C.char) *C.char {
+func startXray(configJSON *C.char) (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("startXray", r)
+			// паника обходит штатные cleanup-пути — гасим возможные
+			// полу-поднятые адаптеры/инстанс, иначе повторный старт
+			// упрётся в "already running"
+			stopXray()
+			ret = C.CString(panicErr(r))
+		}
+	}()
 	// Мягкий лимит памяти Go-runtime (не heap-only и не RSS-процесса):
 	// 40 МБ + агрессивный GC. Native-память расширения в лимит не входит.
 	debug.SetGCPercent(50)
@@ -400,6 +450,7 @@ func startXrayInternal(cfg string) error {
 //
 //export stopXray
 func stopXray() {
+	defer recoverVoidLog("stopXray")
 	naiveStop()
 	mieruStop()
 	awgStop()
@@ -414,7 +465,14 @@ func stopXray() {
 // xrayRunning возвращает 1, если экземпляр запущен.
 //
 //export xrayRunning
-func xrayRunning() C.int {
+func xrayRunning() (ret C.int) {
+	ret = 0
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("xrayRunning", r)
+			ret = 0
+		}
+	}()
 	mu.Lock()
 	defer mu.Unlock()
 	if instance != nil {
@@ -426,7 +484,14 @@ func xrayRunning() C.int {
 // xrayVersion возвращает версию ядра (строка, освобождается через freeString).
 //
 //export xrayVersion
-func xrayVersion() *C.char {
+func xrayVersion() (ret *C.char) {
+	ret = nil // nil -> Swift-сторона показывает "unknown"
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("xrayVersion", r)
+			ret = nil
+		}
+	}()
 	v := core.Version()
 	return C.CString(v)
 }
@@ -434,11 +499,21 @@ func xrayVersion() *C.char {
 // coreMemStats возвращает JSON со статистикой памяти runtime (освобождается через freeString).
 //
 //export coreMemStats
-func coreMemStats() *C.char {
+func coreMemStats() (ret *C.char) {
+	ret = nil // nil -> Swift-сторона показывает "unknown"
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("coreMemStats", r)
+			ret = nil
+		}
+	}()
 	return C.CString(memStatsJSON())
 }
 
 // freeString освобождает строку, возвращённую из Go.
+// recover-обёртки не имеет: C.free не паникует в Go-смысле (сегфолт
+// recover и так не ловит), а любое лишнее действие здесь — риск для
+// корректности освобождения.
 //
 //export freeString
 func freeString(s *C.char) {

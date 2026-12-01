@@ -54,9 +54,9 @@ func TestPingOneManual(t *testing.T) {
 	t.Logf("config: %s, testURL: %s, parallel: %d", path, testURL, n)
 
 	var (
-		wg       sync.WaitGroup
-		failed   int
-		failMu   sync.Mutex
+		wg     sync.WaitGroup
+		failed int
+		failMu sync.Mutex
 	)
 	for i := 0; i < n; i++ {
 		wg.Add(1)
