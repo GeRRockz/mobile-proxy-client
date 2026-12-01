@@ -83,6 +83,17 @@ const (
 // connecting»: avito мог висеть в enterRooms бесконечно). Var — для тестов.
 var openfluxAttemptTimeout = 60 * time.Second
 
+// openfluxNotConnectedTimeout — потолок «Start вернул nil, но носитель так
+// и не подключился»: striped-транспорты (avito/cups) возвращают успех при
+// ОДНОЙ стартовавшей lane, а supervise выходит при успешном Start —
+// ретраев больше нет вообще. По истечении — перезапуск носителя через их
+// runtime-API (RemoveTransport+AddTransportPostStart), после
+// openfluxMaxSwapFails циклов — парковка до ручного retry. Var — для
+// тестов.
+var openfluxNotConnectedTimeout = 2 * time.Minute
+
+const openfluxMaxSwapFails = 3
+
 // openfluxNextBackoff — расписание сетевого backoff: 0 → 5s → 10 → 20 →
 // 40 → 80 → 160 → 300s → 300s.
 func openfluxNextBackoff(prev time.Duration) time.Duration {
@@ -279,6 +290,9 @@ type openfluxCarrierWrap struct {
 	attempts        uint64
 	attemptInFlight bool
 	attemptSeq      uint64 // поколение попытки: запоздалые defer'ы не действуют
+
+	lastStartOK time.Time // последний успешный Start (не-connected-таймаут от него)
+	swapFails   uint      // циклы перезапуска «стартован, но не подключился»
 }
 
 // raw — текущий внутренний транспорт (свайп меняет поле).
@@ -329,6 +343,8 @@ func (w *openfluxCarrierWrap) Start() error {
 	if err == nil {
 		w.backoff = 0
 		w.nextAt = time.Time{}
+		w.lastStartOK = now
+		w.swapFails = 0
 	} else if errors.Is(err, errOpenFluxAttemptTimeout) {
 		w.parked = true
 		w.parkReason = "attempt timed out (stuck connecting); transport will be recreated on next retry"
@@ -416,6 +432,39 @@ func (w *openfluxCarrierWrap) recreate() error {
 	return nil
 }
 
+// markNotConnected — попытка удалась, но носитель не подключился за
+// openfluxNotConnectedTimeout: попытка считается неудачной — выставляем
+// needsSwap (следующий Start пересоздаст raw) и backoff. Вызывает
+// watchLoop. Возвращает false, если лимит циклов исчерпан — тогда носитель
+// паркуется до ручного retry.
+func (w *openfluxCarrierWrap) markNotConnected() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.parked {
+		return false
+	}
+	w.swapFails++
+	w.needsSwap = true
+	w.backoff = openfluxNextBackoff(w.backoff)
+	w.nextAt = time.Now().Add(w.backoff)
+	if w.swapFails >= openfluxMaxSwapFails {
+		w.parked = true
+		w.parkReason = "carrier stuck connecting after transport restarts; manual retry needed"
+		w.parkUntil = time.Now().Add(openfluxParkInterval)
+		return false
+	}
+	return true
+}
+
+// stuckConnecting — «Start вернул nil, но IsConnected всё ещё false» дольше
+// openfluxNotConnectedTimeout (не parked, без запланированного свайпа).
+func (w *openfluxCarrierWrap) stuckConnecting() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.parked && !w.needsSwap && !w.lastStartOK.IsZero() &&
+		time.Since(w.lastStartOK) > openfluxNotConnectedTimeout
+}
+
 // unpark — снятие парковки (cookies-submit / ручной retry): гейт
 // открывается, счётчики сбрасываются — supervise-цикл делает новую
 // попытку по своему расписанию (≤30 с). needsSwap и attemptInFlight НЕ
@@ -474,11 +523,22 @@ func (w *openfluxCarrierWrap) ApplyCookies(jar map[string]string) error {
 // (cookie-обмен/captcha-репорты) и TCPTunnel (gVisor-стек) поверх сессии.
 // Диалы идут через gVisor, домены резолвит сам туннель системным резолвером.
 type openfluxInstance struct {
-	sess     *transport.Session
-	mgr      *manager.Manager
-	tun      *tunnel.TCPTunnel
-	carriers []*openfluxCarrierWrap // raw-обёртки для IsConnected/Stats
-	secret   string
+	sess       *transport.Session
+	mgr        *manager.Manager
+	tun        *tunnel.TCPTunnel
+	carriers   []*openfluxCarrierWrap // raw-обёртки для IsConnected/Stats
+	secret     string
+	kdfContext string // для перезапуска носителей (AddTransportPostStart)
+}
+
+// findCarrier — обёртка носителя по имени.
+func (o *openfluxInstance) findCarrier(name string) *openfluxCarrierWrap {
+	for _, w := range o.carriers {
+		if w.name == name {
+			return w
+		}
+	}
+	return nil
 }
 
 // close гасит инстанс: gVisor-стек, затем carriers сессии. SOCKS5-фронтенд
@@ -563,7 +623,7 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance
 		}
 	})
 
-	inst := &openfluxInstance{sess: sess, mgr: mgr, secret: c.Secret}
+	inst := &openfluxInstance{sess: sess, mgr: mgr, secret: c.Secret, kdfContext: kdfContext}
 	for _, spec := range specs {
 		raw, err := registry.New(spec.Type, spec.URL, spec.Params, registry.Options{
 			Base:         transport.DefaultConfig(),
@@ -962,6 +1022,8 @@ type openfluxCarrierStatus struct {
 	HasCookies  bool      `json:"hasCookies"`
 	CookiesAt   time.Time `json:"cookiesAt"`
 	Updated     time.Time `json:"updated"`
+
+	URL string `json:"-"` // URL носителя (для captcha-блока статуса)
 }
 
 // openfluxCaptchaStatus — незакрытая капча/логин-требование.
@@ -1275,6 +1337,7 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 			reason   string
 			retryAt  time.Time
 			attempts uint64
+			stuck    bool
 		}
 		cl := make([]carrierLive, 0, len(inst.carriers))
 		for _, w := range inst.carriers {
@@ -1282,10 +1345,13 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 			cl = append(cl, carrierLive{
 				name: w.name, up: w.raw().IsConnected(),
 				parked: parked, reason: reason, retryAt: retryAt, attempts: attempts,
+				stuck: w.stuckConnecting(),
 			})
 		}
+		var w0 *openfluxCarrierWrap // носитель текущей итерации ниже
 
 		var fireConnected func()
+		var restartCarriers []string
 		firstConnected := false
 		a.mu.Lock()
 		if a.gen != gen || a.stopped || a.inst != inst {
@@ -1293,7 +1359,11 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 			return
 		}
 		for _, c := range cl {
+			w0 = inst.findCarrier(c.name)
 			cs := a.carrierLocked(c.name)
+			if w0 == nil {
+				continue
+			}
 			cs.Attempts = c.attempts
 			cs.NextRetryAt = c.retryAt
 			if c.parked {
@@ -1304,10 +1374,33 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 				cs.Error = c.reason
 				continue
 			}
+			if !c.up && c.stuck {
+				// Start вернул nil, но носитель не подключился за таймаут:
+				// попытка неудачна — перезапуск носителя (RemoveTransport +
+				// AddTransportPostStart; needsSwap уже выставлен)
+				restart := w0.markNotConnected()
+				stuckParked, reason, retryAt, attempts := w0.parkState()
+				cs.Attempts, cs.NextRetryAt = attempts, retryAt
+				if stuckParked {
+					cs.State = ofCarrierParked
+					cs.Error = reason
+				} else {
+					cs.State = ofCarrierFailed
+					cs.Error = fmt.Sprintf("not connected within %s; restarting carrier", openfluxNotConnectedTimeout)
+					cs.ErrorType = "network"
+				}
+				cs.DocStatus = ofDocUnavailable
+				cs.Updated = time.Now()
+				if restart {
+					restartCarriers = append(restartCarriers, c.name)
+				}
+				continue
+			}
 			if c.up {
 				if cs.State != ofCarrierUp {
 					cs.State = ofCarrierUp
 					cs.DocStatus = ofDocOK
+					cs.ErrorType = "" // носитель ожил: captcha/login снята
 					cs.Updated = time.Now()
 				}
 			} else if cs.State == ofCarrierUp {
@@ -1341,7 +1434,35 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 		if fireConnected != nil {
 			fireConnected()
 		}
+		for _, name := range restartCarriers {
+			if err := openfluxRestartCarrierInSession(inst, name); err != nil {
+				a.logf("carrier", name, "restart failed: %s", openfluxSanitize(err.Error(), a.secret))
+			} else {
+				a.logf("carrier", name, "carrier restarted (was stuck connecting)")
+			}
+		}
 	}
+}
+
+// openfluxRestartCarrierInSession перезапускает «стартованный, но не
+// подключившийся» носитель их runtime-путём: RemoveTransport гасит линк
+// (supervise уже вышел при успешном Start — ретраев нет), а
+// AddTransportPostStart строит новый линк и стартует его конвейер
+// (batched.Start → гейт обёртки: needsSwap → пересоздание raw). Один
+// перезапуск = один новый keyStore (scrypt 32 МиБ) — это редкое событие.
+// Вызывается ВНЕ a.mu (порядок блокировок: sess.mu без a.mu).
+func openfluxRestartCarrierInSession(inst *openfluxInstance, name string) error {
+	w := inst.findCarrier(name)
+	if w == nil {
+		return fmt.Errorf("carrier %q not found", name)
+	}
+	if err := inst.sess.RemoveTransport(name); err != nil {
+		return fmt.Errorf("remove: %w", err)
+	}
+	if err := inst.sess.AddTransportPostStart(name, w, inst.secret, inst.kdfContext, w.priority); err != nil {
+		return fmt.Errorf("add post-start: %w", err)
+	}
+	return nil
 }
 
 // ---- lifecycle ----
@@ -1416,7 +1537,7 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 		a.carrierOrder = append(a.carrierOrder, w.name)
 		a.carrierKeys[w.name] = openfluxCarrierKey(w.typ, w.url)
 		c := a.carrierLocked(w.name)
-		c.Type, c.Priority = w.typ, w.priority
+		c.Type, c.Priority, c.URL = w.typ, w.priority, w.url
 		// сохранённые cookies носителя (jar из store применён при build)
 		if cookieStore != nil && len(cookieStore.Load(a.carrierKeys[w.name])) > 0 {
 			c.HasCookies = true
@@ -1500,6 +1621,34 @@ func openfluxStopIfCurrent(a *openfluxAdapter) bool {
 
 // ---- статус/лог/exit-ip JSON ----
 
+// captchaStatusLocked — captcha-блок статуса: последний notifier-event
+// (Manager.SetCaptchaNotifier) ИЛИ, если его нет, вычисленный из носителей
+// с errorType captcha/login (в т.ч. parked): пока такой носитель есть,
+// кнопка «Пройти проверку» в приложении должна быть видна. URL — из
+// конфига носителя, reason — из классификации, time — последнее событие.
+// Очищается, когда носитель ожил (watchLoop чистит errorType) или cookies
+// применены (submit чистит).
+func (a *openfluxAdapter) captchaStatusLocked() *openfluxCaptchaStatus {
+	if a.captcha != nil {
+		return a.captcha
+	}
+	for _, name := range a.carrierOrder {
+		c := a.carriers[name]
+		if c == nil {
+			continue
+		}
+		if c.ErrorType == "captcha" || c.ErrorType == "login" {
+			return &openfluxCaptchaStatus{
+				Carrier: name,
+				URL:     openfluxSanitize(c.URL, a.secret),
+				Reason:  c.ErrorType,
+				Time:    c.Updated,
+			}
+		}
+	}
+	return nil
+}
+
 // openfluxStatusJSON собирает JSON статуса (redacted). Порядок блокировок:
 // данные сессии собираются ДО a.mu.
 func openfluxStatusJSON() []byte {
@@ -1575,7 +1724,7 @@ func openfluxStatusJSON() []byte {
 		},
 		"session":    sessData,
 		"carriers":   carriers,
-		"captcha":    a.captcha,
+		"captcha":    a.captchaStatusLocked(),
 		"socksAddr":  a.socksAddr,
 		"logCursor":  a.logCursor,
 		"logDropped": a.logDropped,
@@ -1641,12 +1790,52 @@ func openfluxLogJSON(since int64) []byte {
 }
 
 // openfluxExitIPTargets — цели запроса exit-IP с фолбэком: успех = первый
-// валидный IP (net.ParseIP), ~8 с на цель (переопределяется в тестах).
+// валидный IP в теле (openfluxExtractIP), ~8 с на цель. Формат
+// "host:port[/path]". Первыми — plain-text сервисы (по данным с
+// устройства нода достаёт не всё: api.ipify/ifconfig.me/amazonaws —
+// i/o timeout, ipecho.net отвечает HTML). Переопределяется в тестах.
 var openfluxExitIPTargets = []string{
+	"icanhazip.com:80",
+	"ifconfig.io:80/ip",
+	"api.2ip.io:80",
+	"ipecho.net:80/plain",
 	"api.ipify.org:80",
 	"ifconfig.me:80",
-	"ipecho.net:80",
 	"checkip.amazonaws.com:80",
+}
+
+// openfluxIPCandidateRE — кандидаты IP в тексте ответа (IPv4/IPv6:
+// цифры, точки, двоеточия, hex); валидация — net.ParseIP.
+var openfluxIPCandidateRE = regexp.MustCompile(`[0-9A-Fa-f.:]{2,45}`)
+
+// openfluxExtractIP — первый валидный IP в теле (HTML/текст/мусор):
+// ipecho.net отдаёт 2+ КиБ HTML с IP внутри, старый построчный парсер
+// его не видел.
+func openfluxExtractIP(body string) (string, bool) {
+	for _, m := range openfluxIPCandidateRE.FindAllString(body, -1) {
+		if net.ParseIP(m) != nil {
+			return m, true
+		}
+	}
+	return "", false
+}
+
+// splitTarget разбирает "host:port[/path]".
+func splitTarget(target string) (host string, port int, path string, err error) {
+	path = "/"
+	if i := strings.Index(target, "/"); i >= 0 {
+		path = target[i:]
+		target = target[:i]
+	}
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return "", 0, "", err
+	}
+	port, err = strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, "", fmt.Errorf("bad target %q", target)
+	}
+	return host, port, path, nil
 }
 
 // openfluxExitIPTimeout — бюджет на цель. Var — для тестов.
@@ -1657,7 +1846,7 @@ var openfluxExitIPTimeout = 8 * time.Second
 func openfluxExitIPFetch(socksAddr string) (string, string, error) {
 	var errs []string
 	for _, tgt := range openfluxExitIPTargets {
-		ip, err := openfluxSocksGetIP(socksAddr, tgt, openfluxExitIPTimeout)
+		ip, err := openfluxSocksGetIP(socksAddr, tgt, openfluxExitIPTimeout) // target вида host:port[/path]
 		if err == nil {
 			return ip, tgt, nil
 		}
@@ -1730,13 +1919,9 @@ func openfluxExitIPJSON() []byte {
 // openfluxSocksGetIP — HTTP GET через локальный SOCKS5 адаптера (полный
 // пользовательский путь), ответ — голый IP.
 func openfluxSocksGetIP(socksAddr, target string, timeout time.Duration) (string, error) {
-	host, portStr, err := net.SplitHostPort(target)
+	host, port, path, err := splitTarget(target)
 	if err != nil {
 		return "", err
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return "", fmt.Errorf("bad target %q", target)
 	}
 
 	conn, err := net.DialTimeout("tcp", socksAddr, timeout)
@@ -1773,7 +1958,7 @@ func openfluxSocksGetIP(socksAddr, target string, timeout time.Duration) (string
 		return "", fmt.Errorf("socks CONNECT failed, rep=%d", rep[1])
 	}
 
-	httpReq := "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: curl/8\r\nConnection: close\r\n\r\n"
+	httpReq := "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: curl/8\r\nConnection: close\r\n\r\n"
 	if _, err := conn.Write([]byte(httpReq)); err != nil {
 		return "", fmt.Errorf("http write: %w", err)
 	}
@@ -1785,11 +1970,8 @@ func openfluxSocksGetIP(socksAddr, target string, timeout time.Duration) (string
 	if sep := strings.Index(body, "\r\n\r\n"); sep >= 0 {
 		body = body[sep+4:]
 	}
-	// ipify отвечает голым IP; допускаем мусор вокруг
-	for _, line := range strings.Split(body, "\n") {
-		if v := strings.TrimSpace(line); net.ParseIP(v) != nil {
-			return v, nil
-		}
+	if ip, ok := openfluxExtractIP(body); ok {
+		return ip, nil
 	}
 	return "", fmt.Errorf("no ip in response (%d bytes)", len(resp))
 }

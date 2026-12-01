@@ -603,6 +603,8 @@ func TestOpenFluxClassifyError(t *testing.T) {
 		{"action_url missing (keys: [a b])", "parse", ofDocUnknown},
 		{"striped: no lane started: client mode: --url must contain base64 room list", "config", ofDocUnknown},
 		{"avito: 403 room is not found in MongoDB", "forbidden", ofDocUnavailable},
+		{"cups: GET room status 403", "forbidden", ofDocUnavailable},
+		{"cups: no rooms joined: all rooms are gone", "error", ofDocUnknown},
 		{"dial tcp: connection refused", "network", ofDocUnavailable},
 		{"i/o timeout", "network", ofDocUnavailable},
 		{"something odd", "error", ofDocUnknown},
@@ -1923,5 +1925,239 @@ func TestDiagBodyLimit413(t *testing.T) {
 	diagOpenFluxRetry(w, r)
 	if w.Code == http.StatusRequestEntityTooLarge {
 		t.Fatal("small body rejected with 413")
+	}
+}
+
+// TestOpenFluxExtractIP: извлечение IP из тела — plain text, HTML
+// (ipecho.net отдаёт 2+ КиБ HTML), мусор, IPv6.
+func TestOpenFluxExtractIP(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+		ok   bool
+	}{
+		{"plain", "203.0.113.7\n", "203.0.113.7", true},
+		{"html", `<html><head><title>IP</title></head><body>Your IP is 198.51.100.9 - hello</body></html>`, "198.51.100.9", true},
+		{"garbage", "no ip here, just text and 123 numbers", "", false},
+		{"ipv6", "2001:db8::1\n", "2001:db8::1", true},
+		{"leading garbage", "version 1.2 build 203.0.113.7 ok", "203.0.113.7", true},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			ip, ok := openfluxExtractIP(tt.body)
+			if ok != tt.ok || (ok && ip != tt.want) {
+				t.Fatalf("extract = (%q, %v), want (%q, %v)", ip, ok, tt.want, tt.ok)
+			}
+		})
+	}
+}
+
+// TestOpenFluxSplitTarget: "host:port[/path]".
+func TestOpenFluxSplitTarget(t *testing.T) {
+	host, port, path, err := splitTarget("ipecho.net:80/plain")
+	if err != nil || host != "ipecho.net" || port != 80 || path != "/plain" {
+		t.Fatalf("split = (%q, %d, %q, %v)", host, port, path, err)
+	}
+	host, port, path, err = splitTarget("icanhazip.com:80")
+	if err != nil || host != "icanhazip.com" || port != 80 || path != "/" {
+		t.Fatalf("split = (%q, %d, %q, %v)", host, port, path, err)
+	}
+}
+
+// TestOpenFluxCaptchaFromCarriers: captcha-блок вычисляется из носителей с
+// errorType captcha/login (в т.ч. parked) — пока notifier-события нет;
+// очищается, когда носитель ожил (errorType сброшен).
+func TestOpenFluxCaptchaFromCarriers(t *testing.T) {
+	openfluxMu.Lock()
+	a := &openfluxAdapter{
+		carrierOrder: []string{"vyandex", "direct"},
+		carriers: map[string]*openfluxCarrierStatus{
+			"vyandex": {Name: "vyandex", State: ofCarrierParked, ErrorType: "captcha",
+				URL: "https://doc.example/doc", Updated: time.Now()},
+			"direct": {Name: "direct", State: ofCarrierUp, ErrorType: "", Updated: time.Now()},
+		},
+		secret: openfluxTestSecret,
+	}
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = nil
+		openfluxMu.Unlock()
+	}()
+
+	var st struct {
+		Captcha *struct {
+			Carrier string `json:"carrier"`
+			URL     string `json:"url"`
+			Reason  string `json:"reason"`
+		} `json:"captcha"`
+	}
+	if err := json.Unmarshal(openfluxStatusJSON(), &st); err != nil {
+		t.Fatalf("status json: %v", err)
+	}
+	if st.Captcha == nil {
+		t.Fatal("captcha is null while a parked captcha carrier exists")
+	}
+	if st.Captcha.Carrier != "vyandex" || st.Captcha.Reason != "captcha" ||
+		!strings.Contains(st.Captcha.URL, "doc.example") {
+		t.Fatalf("captcha = %+v", st.Captcha)
+	}
+
+	// носитель ожил — captcha очищается
+	a.mu.Lock()
+	a.carriers["vyandex"].ErrorType = ""
+	a.mu.Unlock()
+	st.Captcha = nil
+	if err := json.Unmarshal(openfluxStatusJSON(), &st); err != nil {
+		t.Fatalf("status json: %v", err)
+	}
+	if st.Captcha != nil {
+		t.Fatalf("captcha not cleared after carrier revived: %+v", st.Captcha)
+	}
+}
+
+// TestOpenFluxCarrierNotConnectedTimeout: «Start вернул nil, но носитель
+// не подключился» — по истечении таймаута попытка неудачна (needsSwap +
+// backoff, состояние failed), после лимита циклов — парковка; успешный
+// старт сбрасывает счётчик. Гейт supervise ретраев не трогаем: перезапуск
+// делает openfluxRestartCarrierInSession (следующий тест).
+func TestOpenFluxCarrierNotConnectedTimeout(t *testing.T) {
+	prev := openfluxNotConnectedTimeout
+	defer func() { openfluxNotConnectedTimeout = prev }()
+	openfluxNotConnectedTimeout = 150 * time.Millisecond
+
+	// «стартованный, но не подключённый»: Start = nil, IsConnected = false
+	stub := newStubCarrier(nil)
+	w := &openfluxCarrierWrap{Transport: stub, name: "avito", typ: "stub"}
+
+	if err := w.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if w.stuckConnecting() {
+		t.Fatal("carrier stuck immediately after successful start")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if !w.stuckConnecting() {
+		t.Fatal("carrier not marked stuck after not-connected timeout")
+	}
+
+	// попытка неудачна: needsSwap выставлен, backoff запланирован
+	if !w.markNotConnected() {
+		t.Fatal("first not-connected cycle must schedule a restart")
+	}
+	w.mu.Lock()
+	needsSwap, backoff, swapFails := w.needsSwap, w.backoff, w.swapFails
+	w.mu.Unlock()
+	if !needsSwap || backoff == 0 || swapFails != 1 {
+		t.Fatalf("gate = (swap=%v backoff=%v fails=%d), want swap+backoff, 1 fail", needsSwap, backoff, swapFails)
+	}
+	if w.stuckConnecting() {
+		t.Fatal("stuckConnecting must be false while swap is scheduled")
+	}
+
+	// лимит циклов: парковка
+	for i := 0; i < openfluxMaxSwapFails; i++ {
+		w.mu.Lock()
+		w.lastStartOK = time.Now().Add(-time.Hour) // снова «не подключился»
+		w.needsSwap = false
+		w.mu.Unlock()
+		if w.markNotConnected() && i == openfluxMaxSwapFails-1 {
+			t.Fatal("cycle limit not enforced")
+		}
+	}
+	parked, reason, _, _ := w.parkState()
+	if !parked || !strings.Contains(reason, "manual retry") {
+		t.Fatalf("parked = (%v, %q), want parked with manual-retry reason", parked, reason)
+	}
+}
+
+// TestOpenFluxRestartCarrierInSession: перезапуск «стартованного, но не
+// подключившегося» носителя их runtime-путём (RemoveTransport +
+// AddTransportPostStart): новый линк стартует конвейер (гейт зовёт Start),
+// сессия и рабочий носитель не затронуты.
+func TestOpenFluxRestartCarrierInSession(t *testing.T) {
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+
+	caps := transport.CapabilityIPv4 | transport.CapabilityTCP |
+		transport.CapabilityUDP | transport.CapabilityICMPErrors
+	sess, err := transport.NewSession(transport.PeerParameters{
+		Capabilities: caps, MaxPacketSize: transport.MaxNegotiatedPacket,
+	}, false)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	secret, ctx := openfluxTestSecret, transport.ContextPlaceholder
+
+	goodRaw, err := registry.New("direct", "", map[string]any{"dial": dial}, registry.Options{
+		Base: transport.DefaultConfig(), LowMemory: true, StrictDirect: true,
+	})
+	if err != nil {
+		t.Fatalf("registry.New direct: %v", err)
+	}
+	goodWrap := &openfluxCarrierWrap{Transport: goodRaw, name: "direct", typ: "direct", secret: secret}
+	if err := sess.AddTransport("direct", goodWrap, secret, ctx, 100); err != nil {
+		t.Fatalf("AddTransport direct: %v", err)
+	}
+
+	stub := newStubCarrier(nil) // Start = nil, IsConnected = false
+	stubWrap := &openfluxCarrierWrap{Transport: stub, name: "avito", typ: "stub", secret: secret}
+	if err := sess.AddTransport("avito", stubWrap, secret, ctx, 50); err != nil {
+		t.Fatalf("AddTransport avito: %v", err)
+	}
+
+	if err := sess.Start(); err != nil {
+		t.Fatalf("session start: %v", err)
+	}
+	defer sess.Stop()
+	openfluxWaitStateless(t, sess, true)
+
+	starts, _ := stub.counters()
+	if starts < 1 {
+		t.Fatalf("stub starts = %d, want >=1", starts)
+	}
+
+	// перезапуск «залипшего» avito: RemoveTransport + AddTransportPostStart
+	inst := &openfluxInstance{sess: sess, secret: secret, kdfContext: ctx,
+		carriers: []*openfluxCarrierWrap{goodWrap, stubWrap}}
+	if err := openfluxRestartCarrierInSession(inst, "avito"); err != nil {
+		t.Fatalf("openfluxRestartCarrierInSession: %v", err)
+	}
+	// новый линк стартует конвейер: гейт обёртки снова вызвал Start
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		starts, _ = stub.counters()
+		if starts >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("carrier not restarted: starts = %d", starts)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// сессия жива, рабочий носитель не тронут
+	if !sess.IsConnected() {
+		t.Fatal("session broken by carrier restart")
+	}
+	live := sess.LiveTransports()
+	if len(live) == 0 || live[0] != "direct" {
+		t.Fatalf("live transports = %v, want direct", live)
+	}
+	if goodWrap.raw() != goodRaw {
+		t.Fatal("working carrier raw was touched")
+	}
+}
+
+// openfluxWaitStateless ждёт IsConnected сессии (без адаптера).
+func openfluxWaitStateless(t *testing.T, sess *transport.Session, want bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for sess.IsConnected() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("session IsConnected = %v, want %v", !want, want)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

@@ -153,12 +153,10 @@ struct OpenFluxDetailView: View {
         .padding(.vertical, 120)
     }
 
-    /// Стартовый URL проверки: страница капчи; при reason=login или пустом
-    /// URL — логин в аккаунт Яндекса
+    /// Стартовый URL проверки: captcha.url из статуса, иначе паспорт
+    /// (сам приведёт на капчу или логин при необходимости)
     private var authStartURL: URL {
-        let captcha = model.status?.captcha
-        if captcha?.reason != "login",
-           let url = captcha?.url, !url.isEmpty,
+        if let url = model.status?.captcha?.url, !url.isEmpty,
            let parsed = URL(string: url)
         {
             return parsed
@@ -167,7 +165,20 @@ struct OpenFluxDetailView: View {
     }
 
     private var authCarrier: String {
-        model.status?.captcha?.carrier ?? "vyandex"
+        model.status?.captcha?.carrier ?? verificationCarrier?.type ?? "vyandex"
+    }
+
+    /// Носитель, требующий проверки Яндекса, — по errorType/docStatus
+    /// (парковка с captcha/login бывает и без captcha-поля в статусе)
+    private var verificationCarrier: OpenFluxCarrier? {
+        model.status?.carriers?.first {
+            ($0.errorType == "captcha" || $0.errorType == "login")
+                || ($0.docStatus == "captcha" || $0.docStatus == "login")
+        }
+    }
+
+    private var verificationNeeded: Bool {
+        model.status?.captcha != nil || verificationCarrier != nil
     }
 
     private func retryCarrier(_ carrier: OpenFluxCarrier) {
@@ -185,8 +196,8 @@ struct OpenFluxDetailView: View {
             }
             stateSection
             carriersSection
-            if let captcha = model.status?.captcha {
-                captchaSection(captcha)
+            if verificationNeeded {
+                captchaSection
             }
             exitIPSection
             logSection
@@ -310,40 +321,49 @@ struct OpenFluxDetailView: View {
         }
     }
 
-    private func captchaSection(_ captcha: OpenFluxCaptcha) -> some View {
+    private var verificationTitle: String {
+        let reason = model.status?.captcha?.reason ?? {
+            if verificationCarrier?.errorType == "login" || verificationCarrier?.docStatus == "login" {
+                return "login"
+            }
+            return "captcha"
+        }()
+        let name = model.status?.captcha?.carrier
+            ?? verificationCarrier?.name
+            ?? verificationCarrier?.type
+            ?? "—"
+        return reason == "login"
+            ? "Носитель \(name) требует вход в аккаунт"
+            : "Носитель \(name) требует капчу"
+    }
+
+    private var captchaSection: some View {
         Section {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.shield.fill")
                     .foregroundStyle(.orange)
-                Text(captcha.reason == "login"
-                     ? "Носитель \(captcha.carrier ?? "—") требует вход в аккаунт"
-                     : "Носитель \(captcha.carrier ?? "—") требует капчу")
+                Text(verificationTitle)
                     .font(.subheadline.weight(.medium))
             }
-            if let url = captcha.url, !url.isEmpty {
+            if let url = model.status?.captcha?.url, !url.isEmpty {
                 Text(url)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .textSelection(.enabled)
-            }
-            HStack(spacing: 12) {
                 Button {
-                    showAuth = true
+                    UIPasteboard.general.string = url
                 } label: {
-                    Label("Пройти проверку", systemImage: "checkmark.shield")
+                    Label("Копировать URL", systemImage: "doc.on.doc")
                 }
-                .buttonStyle(.borderedProminent)
-                if let url = captcha.url, !url.isEmpty {
-                    Button {
-                        UIPasteboard.general.string = url
-                    } label: {
-                        Label("Копировать", systemImage: "doc.on.doc")
-                    }
-                    .buttonStyle(.bordered)
-                }
-                Spacer()
+                .buttonStyle(.bordered)
             }
+            Button {
+                showAuth = true
+            } label: {
+                Label("Пройти проверку", systemImage: "checkmark.shield")
+            }
+            .buttonStyle(.borderedProminent)
             Text("Проверка откроется во встроенном окне: пройдите капчу или войдите в аккаунт — cookies Яндекса передадутся в туннель автоматически")
                 .font(.caption)
                 .foregroundStyle(.secondary)
