@@ -510,6 +510,7 @@ struct OpenFluxDetailView: View {
         case "failed": return .red
         case "captcha-required": return .purple
         case "parked": return .orange
+        case "reserve": return Theme.disconnected
         default: return Theme.disconnected
         }
     }
@@ -521,6 +522,7 @@ struct OpenFluxDetailView: View {
         case "failed": return "ошибка"
         case "captcha-required": return "требует капчу"
         case "parked": return "припаркован"
+        case "reserve": return "резерв"
         default: return state ?? "—"
         }
     }

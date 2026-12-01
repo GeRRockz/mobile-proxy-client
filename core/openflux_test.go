@@ -2568,3 +2568,729 @@ func TestOpenFluxWrapOptionalInterfaces(t *testing.T) {
 		t.Fatal("direct through wrap declares no MTU")
 	}
 }
+
+// TestOpenFluxMemCleanupBetweenCarriers: старт с N носителями —
+// openfluxMemCleanup зовётся перед build и после каждого AddTransport
+// (между scrypt-деривациями); порядок teardown→cleanup→build соблюдён
+// (в момент cleanup рестарта старое поколение уже остановлено).
+// ВАЖНО: хук cleanup вызывается под openfluxMu (из build) — в нём нельзя
+// брать openfluxMu; состояние старого адаптера читаем через его a.mu.
+func TestOpenFluxMemCleanupBetweenCarriers(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+
+	// ссылка с ДВУМЯ direct-носителями: один рабочий (loopback exit),
+	// второй мёртвый — build деривирует keyStore для обоих
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: "127.0.0.1:1", Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	var mu sync.Mutex
+	var calls int
+	prev := openfluxMemCleanupFn
+	defer func() { openfluxMemCleanupFn = prev }()
+	openfluxMemCleanupFn = func() {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+	}
+
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// 1 (перед build) + 2 (по носителю) = минимум 3 вызова
+	mu.Lock()
+	got := calls
+	mu.Unlock()
+	if got < 3 {
+		t.Fatalf("mem cleanup calls = %d, want >=3 (pre-build + per carrier)", got)
+	}
+
+	// рестарт: teardown→cleanup→build — в момент первого cleanup рестарта
+	// старый адаптер уже stopped (openfluxStopIfCurrent отработал ДО
+	// openfluxStartEx)
+	mu.Lock()
+	calls = 0
+	mu.Unlock()
+	openfluxMu.Lock()
+	old := openfluxA
+	openfluxMu.Unlock()
+	old.mu.Lock()
+	old.state = ofStateParked
+	old.mu.Unlock()
+	openfluxMemCleanupFn = func() {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			old.mu.Lock()
+			st := old.state
+			old.mu.Unlock()
+			if st != ofStateStopped && st != ofStateParked {
+				t.Errorf("restart cleanup ran before the old generation stopped (state %q)", st)
+			}
+		}
+	}
+	if err := openfluxRetry(""); err != nil {
+		t.Fatalf("openfluxRetry (parked): %v", err)
+	}
+	openfluxWaitState(t, ofStateConnected, 20*time.Second)
+	mu.Lock()
+	got = calls
+	mu.Unlock()
+	if got < 3 {
+		t.Fatalf("restart mem cleanup calls = %d, want >=3", got)
+	}
+}
+
+// TestOpenFluxCarrierFailStreakPark: 9 подряд неудач — backoff, 10-я —
+// парковка до ручного retry; успех и unpark сбрасывают счётчик.
+func TestOpenFluxCarrierFailStreakPark(t *testing.T) {
+	stub := newStubCarrier(errors.New("cups: GET room status 403"))
+	w := &openfluxCarrierWrap{Transport: stub, name: "cupsonline", typ: "stub"}
+
+	attempt := func() {
+		w.mu.Lock()
+		w.nextAt = time.Now().Add(-time.Second) // гейт backoff — реальная попытка
+		w.mu.Unlock()
+		_ = w.Start()
+	}
+
+	// 9 неудач — ещё backoff
+	for i := 0; i < openfluxMaxFailStreak-1; i++ {
+		attempt()
+		parked, _, _, _ := w.parkState()
+		if parked {
+			t.Fatalf("parked after %d failures, want backoff", i+1)
+		}
+	}
+	// 10-я — парковка
+	attempt()
+	parked, reason, _, _ := w.parkState()
+	if !parked {
+		t.Fatal("carrier not parked after 10 consecutive failures")
+	}
+	if !strings.Contains(reason, "10 неудачных попыток подряд") {
+		t.Fatalf("park reason = %q", reason)
+	}
+	// дальнейшие Start — гейт-парковка, raw не трогаем
+	starts, _ := stub.counters()
+	for i := 0; i < 3; i++ {
+		_ = w.Start()
+	}
+	if s2, _ := stub.counters(); s2 != starts {
+		t.Fatalf("parked streak carrier retried: starts %d -> %d", starts, s2)
+	}
+
+	// ручной retry снимает и сбрасывает счётчик
+	w.unpark()
+	parked, _, _, _ = w.parkState()
+	if parked {
+		t.Fatal("unpark did not clear streak parking")
+	}
+	w.mu.Lock()
+	streak := w.failStreak
+	w.mu.Unlock()
+	if streak != 0 {
+		t.Fatalf("failStreak after unpark = %d, want 0", streak)
+	}
+
+	// успех сбрасывает счётчик: 9 неудач → успех → ещё 9 неудач — не
+	// паркуется (счётчик шёл заново)
+	stub.mu.Lock()
+	stub.err = nil
+	stub.mu.Unlock()
+	w.mu.Lock()
+	w.nextAt = time.Now().Add(-time.Second)
+	w.mu.Unlock()
+	if err := w.Start(); err != nil {
+		t.Fatalf("successful start: %v", err)
+	}
+	stub.mu.Lock()
+	stub.err = errors.New("cups: GET room status 403")
+	stub.mu.Unlock()
+	for i := 0; i < openfluxMaxFailStreak-1; i++ {
+		attempt()
+	}
+	parked, _, _, _ = w.parkState()
+	if parked {
+		t.Fatal("parked after success reset the streak — counter not reset")
+	}
+}
+
+// openfluxEconomyLink — ссылка с двумя direct: живой (loopback exit,
+// приоритет 100) и мёртвый (127.0.0.1:1, приоритет 50).
+func openfluxEconomyLink(t *testing.T, dial string) string {
+	t.Helper()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: "127.0.0.1:1", Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	return link
+}
+
+// TestOpenFluxEconomyReserve: после connected не-активные носители (в т.ч.
+// недоподнятые) уходят в резерв — линк снят, состояние "reserve", причина
+// «резерв: активен …»; активный жив, сессия работает.
+func TestOpenFluxEconomyReserve(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxEconomyLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// мёртвый direct-2 — в резерве: wrap-флаг, статус, линк снят
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a := openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		cs := a.carriers["direct-2"]
+		st, active := cs.State, a.activeCarrier
+		a.mu.Unlock()
+		if st == ofCarrierReserve && active == "direct" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct-2 state = %q, active = %q, want reserve/direct", st, active)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	inst := a.instSnapshot()
+	w2 := inst.findCarrier("direct-2")
+	if res, of := w2.reserveState(); !res || of != "direct" {
+		t.Fatalf("direct-2 reserveState = (%v, %q)", res, of)
+	}
+	if got := inst.sess.Transports(); len(got) != 1 || got[0] != "direct" {
+		t.Fatalf("session transports = %v, want only [direct] (reserve removed)", got)
+	}
+	if live := inst.sess.LiveTransports(); len(live) != 1 || live[0] != "direct" {
+		t.Fatalf("live = %v, want [direct]", live)
+	}
+
+	// статус-поля для Swift: state "reserve" + причина
+	var st struct {
+		Carriers []struct {
+			Name  string `json:"name"`
+			State string `json:"state"`
+			Error string `json:"error"`
+		} `json:"carriers"`
+	}
+	if err := json.Unmarshal(openfluxStatusJSON(), &st); err != nil {
+		t.Fatalf("status json: %v", err)
+	}
+	found := false
+	for _, c := range st.Carriers {
+		if c.Name == "direct-2" {
+			found = true
+			if c.State != "reserve" || !strings.Contains(c.Error, "резерв: активен direct") {
+				t.Fatalf("direct-2 status = (%q, %q)", c.State, c.Error)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("direct-2 not in status")
+	}
+	// событие в логе
+	if !strings.Contains(string(openfluxLogJSON(0)), "reserve (active: direct)") {
+		t.Fatalf("log has no reserve event: %s", openfluxLogJSON(0))
+	}
+}
+
+// TestOpenFluxEconomyFailover: активный умирает (exit погашен) — после
+// openfluxFailoverTimeout будится следующий по приоритету: резерв снят,
+// линк возвращён в сессию.
+func TestOpenFluxEconomyFailover(t *testing.T) {
+	prev := openfluxFailoverTimeout
+	defer func() { openfluxFailoverTimeout = prev }()
+	openfluxFailoverTimeout = 300 * time.Millisecond
+
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxEconomyLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	var a *openfluxAdapter
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// ждём резерв direct-2
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a = openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		res := a.carriers["direct-2"].State
+		a.mu.Unlock()
+		if res == ofCarrierReserve {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct-2 not reserved: %q", res)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// гасим exit: активный direct умирает
+	stopExit()
+
+	// failover: direct-2 разбужен (резерв снят, линк возвращён, активный
+	// переключён), в логе событие
+	deadline = time.Now().Add(15 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a = openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		active := a.activeCarrier
+		a.mu.Unlock()
+		inst := a.instSnapshot()
+		inSession := false
+		if inst != nil {
+			for _, n := range inst.sess.Transports() {
+				if n == "direct-2" {
+					inSession = true
+				}
+			}
+		}
+		if active == "direct-2" && inSession {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("failover did not happen: active=%q direct-2 in session=%v", active, inSession)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(string(openfluxLogJSON(0)), "failover: direct dead, activating direct-2") {
+		t.Fatalf("log has no failover event: %s", openfluxLogJSON(0))
+	}
+}
+
+// TestOpenFluxEconomyRetryFromReserve: ручной retry снимает резерв —
+// линк возвращается (носитель мёртвый, ниже приоритетом — цикл вернёт его
+// в резерв; важен факт активации).
+func TestOpenFluxEconomyRetryFromReserve(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxEconomyLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	var a *openfluxAdapter
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a = openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		res := a.carriers["direct-2"].State
+		a.mu.Unlock()
+		if res == ofCarrierReserve {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct-2 not reserved: %q", res)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	if err := openfluxRetry("direct-2"); err != nil {
+		t.Fatalf("openfluxRetry (reserve): %v", err)
+	}
+	// активация асинхронна: ждём событие в логе
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "activated (manual retry)") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no activation event: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// носитель мёртвый и не-активный: экономный цикл вернёт его в резерв
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a = openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		res := a.carriers["direct-2"].State
+		a.mu.Unlock()
+		if res == ofCarrierReserve {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct-2 not re-reserved after retry: %q", res)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// сессия жива
+	if st := openfluxAdapterState(); st != ofStateConnected {
+		t.Fatalf("adapter state = %q after retry cycle, want connected", st)
+	}
+}
+
+// TestOpenFluxWrapReserveGate: гейт резерва — Start дешевле ошибки,
+// raw не трогается; парковка по ошибке сильнее резерва; unpark снимает
+// обе.
+func TestOpenFluxWrapReserveGate(t *testing.T) {
+	stub := newStubCarrier(nil)
+	w := &openfluxCarrierWrap{Transport: stub, name: "x"}
+	w.reserve("direct")
+	for i := 0; i < 3; i++ {
+		if err := w.Start(); err != errOpenFluxReserved {
+			t.Fatalf("reserved Start = %v, want reserve gate error", err)
+		}
+	}
+	if starts, _ := stub.counters(); starts != 0 {
+		t.Fatalf("reserved wrap touched raw: starts=%d", starts)
+	}
+
+	// парковка ошибки сильнее резерва
+	stub.mu.Lock()
+	stub.err = errors.New("auth: yandex docs: captcha required")
+	stub.mu.Unlock()
+	w.mu.Lock()
+	w.parkUntil = time.Now().Add(time.Hour)
+	w.parked = true
+	w.mu.Unlock()
+	if err := w.Start(); err != errOpenFluxParked {
+		t.Fatalf("parked+reserved Start = %v, want parked gate", err)
+	}
+
+	// полный сброс (как openfluxRetry): unpark (ошибочная парковка +
+	// backoff) + unreserve (резерв; needsSwap для свежего raw — тут
+	// проверяем гейт, не пересоздание — сбрасываем)
+	w.unpark()
+	w.unreserve()
+	if res, _ := w.reserveState(); res {
+		t.Fatal("unreserve did not clear reserve")
+	}
+	w.mu.Lock()
+	w.needsSwap = false
+	w.nextAt = time.Now().Add(-time.Second)
+	w.mu.Unlock()
+	if err := w.Start(); err == nil {
+		t.Fatal("captcha error swallowed")
+	}
+	if starts, _ := stub.counters(); starts != 1 {
+		t.Fatalf("starts after unpark = %d, want 1", starts)
+	}
+}
+
+// TestOpenFluxRetryResetsBackoff (баг «carrier in backoff»): ручной retry
+// и рестарт носителя сбрасывают backoff-гейт — следующая попытка реальная,
+// AddTransportPostStart не падает дешёвой ошибкой.
+func TestOpenFluxRetryResetsBackoff(t *testing.T) {
+	// ручной retry: unpark сбрасывает nextAt
+	stub := newStubCarrier(errors.New("dial tcp: connection refused"))
+	w := &openfluxCarrierWrap{Transport: stub, name: "direct"}
+	if err := w.Start(); err == nil {
+		t.Fatal("network error swallowed")
+	}
+	if err := w.Start(); err != errOpenFluxBackoff {
+		t.Fatalf("immediate retry = %v, want backoff gate", err)
+	}
+	w.unpark() // как openfluxRetry
+	if err := w.Start(); err == nil {
+		t.Fatal("network error swallowed after unpark")
+	}
+	if starts, _ := stub.counters(); starts != 2 {
+		t.Fatalf("starts = %d, want 2 (retry must be a REAL attempt)", starts)
+	}
+
+	// рестарт носителя (AddTransportPostStart): гейт сброшен до ре-добавления
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	sess, err := transport.NewSession(transport.PeerParameters{
+		Capabilities:  transport.CapabilityIPv4 | transport.CapabilityTCP | transport.CapabilityUDP,
+		MaxPacketSize: transport.MaxNegotiatedPacket,
+	}, false)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	good, err := registry.New("direct", "", map[string]any{"dial": dial}, registry.Options{
+		Base: transport.DefaultConfig(), LowMemory: true, StrictDirect: true,
+	})
+	if err != nil {
+		t.Fatalf("registry.New: %v", err)
+	}
+	goodWrap := &openfluxCarrierWrap{Transport: good, name: "direct", typ: "direct", secret: openfluxTestSecret}
+	if err := sess.AddTransport("direct", goodWrap, openfluxTestSecret, transport.ContextPlaceholder, 100); err != nil {
+		t.Fatalf("AddTransport: %v", err)
+	}
+	stub2 := newStubCarrier(nil)
+	stub2Wrap := &openfluxCarrierWrap{Transport: stub2, name: "avito", typ: "stub", secret: openfluxTestSecret}
+	if err := sess.AddTransport("avito", stub2Wrap, openfluxTestSecret, transport.ContextPlaceholder, 50); err != nil {
+		t.Fatalf("AddTransport avito: %v", err)
+	}
+	if err := sess.Start(); err != nil {
+		t.Fatalf("session start: %v", err)
+	}
+	defer sess.Stop()
+
+	// носитель в backoff (nextAt в будущем) — рестарт НЕ должен упереться
+	stub2Wrap.mu.Lock()
+	stub2Wrap.nextAt = time.Now().Add(time.Hour)
+	stub2Wrap.backoff = time.Hour
+	stub2Wrap.mu.Unlock()
+	inst := &openfluxInstance{sess: sess, secret: openfluxTestSecret,
+		kdfContext: transport.ContextPlaceholder,
+		carriers:   []*openfluxCarrierWrap{goodWrap, stub2Wrap}}
+	if err := openfluxRestartCarrierInSession(inst, "avito"); err != nil {
+		t.Fatalf("restartCarrierInSession hit the backoff gate: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		starts, _ := stub2.counters()
+		if starts >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("carrier not restarted through the gate: starts=%d", starts)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// openfluxParkWrap — ручная парковка wrap (как сделал бы captcha-путь).
+func openfluxParkWrap(w *openfluxCarrierWrap, reason string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.parked = true
+	w.parkReason = reason
+	w.parkUntil = time.Now().Add(time.Hour)
+}
+
+// TestOpenFluxEconomyFailoverRecovery: активный запарковался (captcha) —
+// резервный НЕ Budится как live (он снят из сессии, up=false), а лучшим
+// по приоритету кандидатом с активацией через AddTransportPostStart — и
+// РЕАЛЬНО поднимается: live, сессия connected, SOCKS жив.
+func TestOpenFluxEconomyFailoverRecovery(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	// ОБА direct — на loopback exit: резервный после будильника реально
+	// подключается
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: dial, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// direct-2 в резерве
+	deadline := time.Now().Add(5 * time.Second)
+	var a *openfluxAdapter
+	for {
+		openfluxMu.Lock()
+		a = openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		res := a.carriers["direct-2"].State
+		a.mu.Unlock()
+		if res == ofCarrierReserve {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct-2 not reserved: %q", res)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// активный паркуется (captcha-путь) и его соединение закрывается —
+	// как в реальном сценарии (носитель умер до парковки; иначе exit
+	// держит два коннекта одного клиента и pong'ами отвечает только в
+	// старый — новый линк не «слышится»)
+	inst := a.instSnapshot()
+	wAct := inst.findCarrier("direct")
+	openfluxParkWrap(wAct, "auth: yandex docs: captcha required")
+	_ = wAct.raw().Stop()
+
+	// failover: direct-2 разбужен, сессия снова подключена через него.
+	// Нюанс их API: AddTransportPostStart не пингует новый линк (startLink
+	// пингует) — линк «слышится» на ближайшем keepalive-тике (≤10 с), до
+	// этого IsConnected держится на fallback'е «connected»-линков.
+	deadline = time.Now().Add(25 * time.Second)
+	for {
+		inst = a.instSnapshot()
+		if inst == nil {
+			t.Fatal("adapter instance gone")
+		}
+		a.mu.Lock()
+		active := a.activeCarrier
+		a.mu.Unlock()
+		live := false
+		for _, n := range inst.sess.LiveTransports() {
+			if n == "direct-2" {
+				live = true
+			}
+		}
+		if active == "direct-2" && live && inst.sess.IsConnected() {
+			break
+		}
+		if time.Now().After(deadline) {
+			w2 := inst.findCarrier("direct-2")
+			rawUp := w2 != nil && w2.raw().IsConnected()
+			resv, _ := w2.reserveState()
+			t.Fatalf("reserve not recovered: active=%q live=%v connected=%v rawUp=%v reserved=%v transports=%v\nlog: %s",
+				active, live, inst.sess.IsConnected(), rawUp, resv, inst.sess.Transports(), openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(string(openfluxLogJSON(0)), "failover: direct parked, activating direct-2") {
+		t.Fatalf("log has no parked-failover event: %s", openfluxLogJSON(0))
+	}
+	// адаптер вернулся в connected (мог мигнуть degraded на смене линка)
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		if st := openfluxAdapterState(); st == ofStateConnected {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("adapter state = %q, want connected", openfluxAdapterState())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// SOCKS жив (greeting no-auth)
+	openfluxMu.Lock()
+	socks := a.socksAddr
+	openfluxMu.Unlock()
+	conn, err := net.Dial("tcp", socks)
+	if err != nil {
+		t.Fatalf("dial socks: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("greeting write: %v", err)
+	}
+	g := make([]byte, 2)
+	if _, err := io.ReadFull(conn, g); err != nil || g[0] != 0x05 || g[1] != 0x00 {
+		t.Fatalf("greeting: %v %v", err, g)
+	}
+}
+
+// TestOpenFluxEconomyAllParkedNoWake: активный и резерв запаркованы по
+// ошибке — никого не будим (нет не-запаркованных кандидатов).
+func TestOpenFluxEconomyAllParkedNoWake(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: dial, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	deadline := time.Now().Add(5 * time.Second)
+	var a *openfluxAdapter
+	for {
+		openfluxMu.Lock()
+		a = openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		res := a.carriers["direct-2"].State
+		a.mu.Unlock()
+		if res == ofCarrierReserve {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct-2 not reserved: %q", res)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// паркуем ОБА по ошибке
+	inst := a.instSnapshot()
+	openfluxParkWrap(inst.findCarrier("direct"), "captcha")
+	openfluxParkWrap(inst.findCarrier("direct-2"), "captcha")
+
+	// несколько тиков — никто не активирован
+	time.Sleep(1200 * time.Millisecond)
+	a.mu.Lock()
+	active := a.activeCarrier
+	a.mu.Unlock()
+	if active != "direct" {
+		t.Fatalf("active changed with all carriers parked: %q", active)
+	}
+	if strings.Contains(string(openfluxLogJSON(0)), "activating") {
+		t.Fatalf("wake happened with all carriers parked: %s", openfluxLogJSON(0))
+	}
+}

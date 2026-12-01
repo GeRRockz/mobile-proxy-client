@@ -67,7 +67,8 @@ const (
 	ofCarrierUp         = "up"
 	ofCarrierConnecting = "connecting"
 	ofCarrierFailed     = "failed"
-	ofCarrierParked     = "parked" // captcha/login/parse: ретраи прекращены до nextRetryAt
+	ofCarrierParked     = "parked"  // captcha/login/parse: ретраи прекращены до nextRetryAt
+	ofCarrierReserve    = "reserve" // экономный режим: носитель в резерве (активен другой)
 )
 
 // Политика рестартов носителей (см. openfluxCarrierWrap):
@@ -98,6 +99,17 @@ var openfluxNotConnectedTimeout = 2 * time.Minute
 // автопопытка, дальше парковка до ручного retry.
 const openfluxMaxSwapFails = 1
 
+// openfluxMaxFailStreak — парковка по счётчику ПОДРЯД неудачных попыток
+// (сетевые/forbidden — ретраи с backoff-потолком 5 мин иначе бесконечны).
+// Успех или ручной retry сбрасывают; смена сети пересоздаёт адаптер —
+// счётчик обнуляется сам.
+const openfluxMaxFailStreak = 10
+
+// openfluxFailoverTimeout — сколько активный носитель экономного режима
+// может быть не-live, прежде чем будится следующий по приоритету. Var —
+// для тестов.
+var openfluxFailoverTimeout = 30 * time.Second
+
 // openfluxNextBackoff — расписание сетевого backoff: 0 → 5s → 10 → 20 →
 // 40 → 80 → 160 → 300s → 300s.
 func openfluxNextBackoff(prev time.Duration) time.Duration {
@@ -117,6 +129,8 @@ var (
 	errOpenFluxParked   = errors.New("carrier parked: captcha/login/parse; retry scheduled")
 	errOpenFluxBackoff  = errors.New("carrier in backoff; retry scheduled")
 	errOpenFluxInFlight = errors.New("carrier start attempt already in flight")
+	// errOpenFluxReserved — гейт резерва экономного режима.
+	errOpenFluxReserved = errors.New("carrier in reserve: economy mode (another carrier is active)")
 	// errOpenFluxAttemptTimeout — залипшая попытка Start.
 	errOpenFluxAttemptTimeout = errors.New("carrier: attempt timed out (stuck connecting)")
 )
@@ -298,6 +312,10 @@ type openfluxCarrierWrap struct {
 
 	lastStartOK time.Time // последний успешный Start (не-connected-таймаут от него)
 	swapFails   uint      // циклы перезапуска «стартован, но не подключился»
+	failStreak  uint      // подряд неудачные попытки (парковка с N-й)
+
+	reserved  bool   // экономный режим: в резерве (линк снят, Start гейтится)
+	reserveOf string // имя активного носителя (причина резерва)
 }
 
 // raw — текущий внутренний транспорт (свайп меняет поле).
@@ -318,6 +336,10 @@ func (w *openfluxCarrierWrap) Start() error {
 		// срок парковки истёк — снимаем, попытка разрешена
 		w.parked = false
 		w.parkReason = ""
+	case w.reserved:
+		// экономный режим: линк снят, стартовать не нужно
+		w.mu.Unlock()
+		return errOpenFluxReserved
 	case w.attemptInFlight && !w.needsSwap:
 		// попытка ещё не завершилась (медленная, но < таймаута) — не
 		// дублируем Start на том же raw
@@ -350,6 +372,7 @@ func (w *openfluxCarrierWrap) Start() error {
 		w.nextAt = time.Time{}
 		w.lastStartOK = now
 		w.swapFails = 0
+		w.failStreak = 0
 	} else if errors.Is(err, errOpenFluxAttemptTimeout) {
 		w.parked = true
 		w.parkReason = "attempt timed out (stuck connecting); transport will be recreated on next retry"
@@ -363,6 +386,15 @@ func (w *openfluxCarrierWrap) Start() error {
 	} else {
 		w.backoff = openfluxNextBackoff(w.backoff)
 		w.nextAt = now.Add(w.backoff)
+		// парковка по счётчику подряд неудач: ретраи с backoff-потолком
+		// не должны долбить вечно (cups 403 на мобильной сети и т.п.)
+		w.failStreak++
+		if w.failStreak >= openfluxMaxFailStreak {
+			w.parked = true
+			w.parkReason = fmt.Sprintf(
+				"%d неудачных попыток подряд; повторите вручную или после смены сети", openfluxMaxFailStreak)
+			w.parkUntil = now.Add(openfluxParkInterval)
+		}
 	}
 	w.mu.Unlock()
 
@@ -461,12 +493,49 @@ func (w *openfluxCarrierWrap) markNotConnected() bool {
 	return true
 }
 
+// reserve — экономный режим: носитель уходит в резерв (линк снимает
+// вызывающий через RemoveTransport; Start гейтится до unreserve).
+func (w *openfluxCarrierWrap) reserve(active string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.reserved = true
+	w.reserveOf = active
+}
+
+// unreserve — вывод из резерва: снимает флаг и backoff-гейт (намеренный
+// немедленный старт — иначе AddTransportPostStart получит дешёвую ошибку
+// «carrier in backoff»). Raw после Stop одноразов (direct закрывает
+// done-канал once; у документных — cancel-контексты), поэтому будим со
+// СВЕЖИМ raw: needsSwap → recreate при следующем Start (как их
+// TransportManager: ре-добав всегда с новым транспортом). Возвращает,
+// был ли носитель в резерве.
+func (w *openfluxCarrierWrap) unreserve() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	was := w.reserved
+	w.reserved = false
+	w.reserveOf = ""
+	w.nextAt = time.Time{}
+	w.backoff = 0
+	if was {
+		w.needsSwap = true
+	}
+	return was
+}
+
+// reserveState — (в резерве, имя активного).
+func (w *openfluxCarrierWrap) reserveState() (bool, string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.reserved, w.reserveOf
+}
+
 // stuckConnecting — «Start вернул nil, но IsConnected всё ещё false» дольше
 // openfluxNotConnectedTimeout (не parked, без запланированного свайпа).
 func (w *openfluxCarrierWrap) stuckConnecting() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return !w.parked && !w.needsSwap && !w.lastStartOK.IsZero() &&
+	return !w.parked && !w.reserved && !w.needsSwap && !w.lastStartOK.IsZero() &&
 		time.Since(w.lastStartOK) > openfluxNotConnectedTimeout
 }
 
@@ -483,6 +552,7 @@ func (w *openfluxCarrierWrap) unpark() {
 	w.nextAt = time.Time{}
 	w.backoff = 0
 	w.attempts = 0
+	w.failStreak = 0
 }
 
 // parkState — снапшот гейта для статуса: парковка/причина, ближайшая
@@ -714,6 +784,10 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance
 			}
 		}
 		inst.carriers = append(inst.carriers, wrap)
+		// транзит scrypt-деривации (32 МиБ) — вернуть ОС ДО следующего
+		// носителя: пики дериваций не пересекаются (restарт по смене сети
+		// умирал именно на этом)
+		openfluxMemCleanup()
 	}
 
 	openfluxTuneBuffers()
@@ -738,6 +812,26 @@ func openfluxTuneBuffers() {
 		tunnel.TCPBufDefault = 1024 * 1024
 		tunnel.TCPBufMax = 4 * 1024 * 1024
 	})
+}
+
+// openfluxMemCleanupFn — освобождение транзитной памяти ОС (GC +
+// FreeOSMemory): scrypt-деривация каждого носителя берёт ~32 МиБ
+// транзитом; без возврата ОС пики дериваций и мусор старого поколения
+// складываются — на устройстве это jetsam. Вызывается перед build (после
+// teardown старого поколения) и между AddTransport. Var-шов для тестов.
+var openfluxMemCleanupFn = func() {
+	runtime.GC()
+	debug.FreeOSMemory()
+}
+
+func openfluxMemCleanup() { openfluxMemCleanupFn() }
+
+// openfluxLogMem — запись памяти (MiB) в events-лог.
+func (a *openfluxAdapter) logMem(phase string) {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	a.logf("memory", "", "%s: heapAlloc=%d MiB heapSys=%d MiB",
+		phase, ms.HeapAlloc/1024/1024, ms.HeapSys/1024/1024)
 }
 
 // openfluxTightMemLimit/openfluxRestoreMemLimit — лимит памяти
@@ -916,13 +1010,26 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 	}
 	offered, offerErr := false, ""
 
+	var wakeCookie *openfluxCarrierWrap
 	if inst != nil {
 		// живая сессия: применяем ЛОКАЛЬНО и снимаем парковку носителя
 		_ = inst.mgr.ApplyCookiesFor(carrier, jar) // обёртка no-op для не-cookie носителей
 		for _, w := range inst.carriers {
 			if w.name == carrier {
+				wasReserved, _ := w.reserveState()
 				w.unpark()
+				if wasReserved {
+					w.unreserve()
+					wakeCookie = w // был в резерве: линк снят — вернуть
+				}
 			}
+		}
+		if wakeCookie != nil {
+			go func(w *openfluxCarrierWrap) {
+				if err := inst.sess.AddTransportPostStart(w.name, w, inst.secret, inst.kdfContext, w.priority); err != nil {
+					a.logf("carrier", w.name, "activate failed (cookies): %s", openfluxSanitize(err.Error(), a.secret))
+				}
+			}(wakeCookie)
 		}
 		// И ПЕРЕДАЁМ EXIT-НОДЕ (OfferCookies): приватный документ может
 		// открывать нода — её носителю нужны те же cookies. Ошибка
@@ -987,19 +1094,29 @@ func openfluxRetry(carrier string) error {
 		return errors.New("adapter not running")
 	}
 	n := 0
+	var wake []*openfluxCarrierWrap
 	a.mu.Lock()
 	for _, w := range inst.carriers {
 		if carrier != "" && w.name != carrier {
 			continue
 		}
-		w.unpark()
+		// резерв фиксируем ДО unpark (unpark гасит ошибочную парковку и
+		// backoff; резерв снимает unreserve — оба = полный сброс)
+		wasReserved, _ := w.reserveState()
+		w.unpark() // сброс парковки ошибки: parked, backoff/nextAt, attempts, failStreak
+		if wasReserved {
+			w.unreserve()
+		}
 		n++
 		if cs := a.carriers[w.name]; cs != nil {
-			if cs.State == ofCarrierParked || cs.State == ofCarrierFailed {
+			if cs.State == ofCarrierParked || cs.State == ofCarrierFailed || cs.State == ofCarrierReserve {
 				cs.State = ofCarrierConnecting
 				cs.Error, cs.ErrorType = "", ""
 			}
 			cs.Updated = time.Now()
+		}
+		if wasReserved {
+			wake = append(wake, w)
 		}
 	}
 	if n == 0 {
@@ -1012,6 +1129,18 @@ func openfluxRetry(carrier string) error {
 	}
 	a.openfluxLogLocked("retry", carrier, "manual retry: "+who)
 	a.mu.Unlock()
+
+	// зарезервированные носители были сняты из сессии — возвращаем линк
+	// (асинхронно: Start может блокировать до attemptTimeout)
+	for _, w := range wake {
+		go func(w *openfluxCarrierWrap) {
+			if err := inst.sess.AddTransportPostStart(w.name, w, inst.secret, inst.kdfContext, w.priority); err != nil {
+				a.logf("carrier", w.name, "activate failed (retry): %s", openfluxSanitize(err.Error(), a.secret))
+				return
+			}
+			a.logf("carrier", w.name, "activated (manual retry)")
+		}(w)
+	}
 	return nil
 }
 
@@ -1057,6 +1186,8 @@ func (a *openfluxAdapter) restartAdapter() {
 		a.logf("restart", "", "restart skipped: adapter replaced")
 		return
 	}
+	// рестарт = connect-фаза: ужатый лимит (scrypt-пики build'а)
+	openfluxTightMemLimit()
 	if _, err := openfluxStartEx(cfg, onFail, onConnectedCB); err != nil {
 		// новый адаптер не создан — логируем в старый (жив как объект статуса)
 		a.logf("restart", "", "restart failed: %s", openfluxSanitize(err.Error(), a.secret))
@@ -1164,6 +1295,10 @@ type openfluxAdapter struct {
 
 	cookieStore *transport.CookieStore
 	carrierKeys map[string]string // имя носителя → ключ jar'а в store
+
+	// экономный режим: один живой носитель
+	activeCarrier   string
+	activeDeadSince time.Time
 
 	log        []openfluxLogEntry
 	logCursor  int64
@@ -1447,6 +1582,8 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 			name     string
 			up       bool
 			parked   bool
+			reserved bool
+			priority int
 			reason   string
 			retryAt  time.Time
 			attempts uint64
@@ -1455,9 +1592,11 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 		cl := make([]carrierLive, 0, len(inst.carriers))
 		for _, w := range inst.carriers {
 			parked, reason, retryAt, attempts := w.parkState()
+			reserved, _ := w.reserveState()
 			cl = append(cl, carrierLive{
 				name: w.name, up: w.raw().IsConnected(),
-				parked: parked, reason: reason, retryAt: retryAt, attempts: attempts,
+				parked: parked, reserved: reserved, priority: w.priority,
+				reason: reason, retryAt: retryAt, attempts: attempts,
 				stuck: w.stuckConnecting(),
 			})
 		}
@@ -1485,6 +1624,14 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 					cs.Updated = time.Now()
 				}
 				cs.Error = c.reason
+				continue
+			}
+			if c.reserved {
+				if cs.State != ofCarrierReserve {
+					cs.State = ofCarrierReserve
+					cs.Error = "резерв: активен " + a.activeCarrier
+					cs.Updated = time.Now()
+				}
 				continue
 			}
 			if !c.up && c.stuck {
@@ -1541,6 +1688,94 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 		} else if a.state == ofStateConnected {
 			a.setStateLocked(ofStateDegraded, "(no live carrier)")
 		}
+
+		// ---- экономный режим: один живой носитель ----
+		// До первого connected НЕ вмешиваемся (гонка носителей за
+		// хендшейк). После: активный = лучший live по приоритету; все
+		// прочие не-запаркованные — в резерв (линк снимается, ноль
+		// соединений/ретраев). Активный мёртв N секунд или запаркован
+		// ошибкой — будим следующий по приоритету.
+		var wakeName, wakeReason string
+		var reserveNames []string
+		if a.handshakeOK {
+			cur := a.activeCarrier
+			var curLive, curParked bool
+			var curPriority int
+			for _, c := range cl {
+				if c.name == cur {
+					curLive, curParked, curPriority = c.up, c.parked, c.priority
+				}
+			}
+			// bestAny — лучший по приоритету не-запаркованный кандидат
+			// (liveOnly: только live). Резервные сняты из сессии (up=false),
+			// но кандидатом быть могут — их будит wake-действие
+			// (unreserve + AddTransportPostStart).
+			bestAny := func(exclude string, liveOnly bool) string {
+				best := ""
+				var bp int = -1 << 30
+				for _, c := range cl {
+					if c.name == exclude || c.parked {
+						continue
+					}
+					if liveOnly && !c.up {
+						continue
+					}
+					if c.priority > bp {
+						best, bp = c.name, c.priority
+					}
+				}
+				return best
+			}
+			switch {
+			case cur == "":
+				// первый выбор: только live (сессия только что поднялась)
+				if best := bestAny("", true); best != "" {
+					wakeName, wakeReason = best, "economy: active carrier "+best
+				}
+			case curParked:
+				// активный запаркован ошибкой (captcha/login/стрик):
+				// сначала live-кандидат, иначе будим лучший резерв —
+				// резервные up=false, но доступны (не запаркованы)
+				if best := bestAny(cur, true); best != "" {
+					wakeName, wakeReason = best, fmt.Sprintf("failover: %s parked, activating %s", cur, best)
+				} else if best := bestAny(cur, false); best != "" {
+					wakeName, wakeReason = best, fmt.Sprintf("failover: %s parked, activating %s", cur, best)
+				}
+			case !curLive:
+				if a.activeDeadSince.IsZero() {
+					a.activeDeadSince = time.Now()
+				}
+				if time.Since(a.activeDeadSince) >= openfluxFailoverTimeout {
+					// сначала live-кандидат, иначе лучший резерв
+					if best := bestAny(cur, true); best != "" {
+						wakeName, wakeReason = best, fmt.Sprintf("failover: %s dead, activating %s", cur, best)
+					} else if best := bestAny(cur, false); best != "" {
+						wakeName, wakeReason = best, fmt.Sprintf("failover: %s dead, activating %s", cur, best)
+					}
+				}
+			default:
+				a.activeDeadSince = time.Time{}
+				// апгрейд: live-кандидат с бОльшим приоритетом
+				if best := bestAny("", true); best != "" && best != cur {
+					for _, c := range cl {
+						if c.name == best && c.priority > curPriority {
+							wakeName, wakeReason = best, fmt.Sprintf("economy: %s live with higher priority, activating", best)
+						}
+					}
+				}
+			}
+			if wakeName != "" {
+				a.activeCarrier = wakeName
+				a.activeDeadSince = time.Time{}
+			}
+			// в резерв — все не-активные не-запаркованные (live и
+			// недоподнятые: ретраи зря не жгутся)
+			for _, c := range cl {
+				if c.name != a.activeCarrier && !c.parked && !c.reserved {
+					reserveNames = append(reserveNames, c.name)
+				}
+			}
+		}
 		a.mu.Unlock()
 		if firstConnected {
 			// хендшейк пройден: scrypt-пиков больше не будет — рабочий
@@ -1555,6 +1790,44 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 				a.logf("carrier", name, "restart failed: %s", openfluxSanitize(err.Error(), a.secret))
 			} else {
 				a.logf("carrier", name, "carrier restarted (was stuck connecting)")
+			}
+		}
+		// экономный режим: снятие линов резерва и будим следующий
+		for _, name := range reserveNames {
+			w := inst.findCarrier(name)
+			if w == nil {
+				continue
+			}
+			w.reserve(a.activeCarrier)
+			// линк снимаем: носитель в резерве не держит соединений
+			_ = inst.sess.RemoveTransport(name)
+			a.mu.Lock()
+			if cs := a.carriers[name]; cs != nil {
+				cs.State = ofCarrierReserve
+				cs.Error = "резерв: активен " + a.activeCarrier
+				cs.Updated = time.Now()
+			}
+			a.mu.Unlock()
+			a.logf("carrier", name, "carrier %s -> reserve (active: %s)", name, a.activeCarrier)
+		}
+		if wakeName != "" {
+			if w := inst.findCarrier(wakeName); w != nil {
+				wasReserved := w.unreserve()
+				if wasReserved {
+					// носитель был снят из сессии — возвращаем линк
+					if err := inst.sess.AddTransportPostStart(wakeName, w, inst.secret, inst.kdfContext, w.priority); err != nil {
+						a.logf("carrier", wakeName, "activate failed: %s", openfluxSanitize(err.Error(), a.secret))
+					}
+				}
+				// не в резерве (connecting/backoff): supervise подхватит —
+				// backoff-гейт уже снят unreserve'ом
+				a.mu.Lock()
+				if cs := a.carriers[wakeName]; cs != nil && cs.State != ofCarrierUp {
+					cs.State = ofCarrierConnecting
+					cs.Updated = time.Now()
+				}
+				a.mu.Unlock()
+				a.logf("carrier", wakeName, "%s", wakeReason)
 			}
 		}
 	}
@@ -1572,6 +1845,9 @@ func openfluxRestartCarrierInSession(inst *openfluxInstance, name string) error 
 	if w == nil {
 		return fmt.Errorf("carrier %q not found", name)
 	}
+	// намеренный немедленный рестарт: снять backoff-гейт, иначе
+	// AddTransportPostStart получает «carrier in backoff» и рестарт падает
+	w.unreserve()
 	if err := inst.sess.RemoveTransport(name); err != nil {
 		return fmt.Errorf("remove: %w", err)
 	}
@@ -1636,10 +1912,16 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 		cookieKey:      openfluxCarrierKey,
 	}
 	a.cookieStore = cookieStore
+	// мусор старого поколения (teardown уже синхронно отработал:
+	// Session.Stop ждёт свои гороутины, tunnel/socks закрыты) — вернуть ОС
+	// ДО build: иначе его heap ложится под scrypt-пиками нового
+	openfluxMemCleanup()
+	a.logMem("before build")
 	inst, err := openfluxBuild(link, hooks)
 	if err != nil {
 		return "", err
 	}
+	a.logMem("after build")
 	srv, err := startSocks5Server(openfluxBackend{tun: inst.tun}, openfluxDialTimeout)
 	if err != nil {
 		inst.close()
