@@ -952,7 +952,8 @@ struct FetchError: Error {
 
     /// Из каждого конфига берёт первый outbound с protocol != "freedom"/"blackhole"
     /// и перезаписывает tag на "BALANCE-<порядковый номер>".
-    /// Отдельная функция: сюда же в будущем добавится outbound моста.
+    /// Outbound'ы адаптеров (naive/mieru/awg) сюда не попадают — их дописывает
+    /// ядро в startAutoTunnel (BALANCE-A*).
     private static func collectBalancerOutbounds(from configs: [[String: Any]]) -> [[String: Any]] {
         var result: [[String: Any]] = []
         for config in configs {
@@ -968,21 +969,79 @@ struct FetchError: Error {
         return result
     }
 
-    /// Авто-конфиг: база — JSON первого сервера, outbounds — BALANCE-* всех серверов
-    /// + direct/block из базы, routing с балансиром "balance" (leastPing).
-    /// Любая ошибка парсинга/сборки -> nil.
-    func buildAutoConfig() -> String? {
-        guard let first = activeServers.first else { return nil }
-        guard let baseData = first.configJSON.data(using: .utf8),
-              var base = (try? JSONSerialization.jsonObject(with: baseData)) as? [String: Any]
-        else { return nil }
+    /// Тип-обёртка конфига сервера: "naive"/"mieru"/"awg" по первому
+    /// совпадению ключа, nil — обычный Xray-конфиг.
+    private static func wrapperType(of configJSON: String) -> String? {
+        if configJSON.contains("\"naive\"") { return "naive" }
+        if configJSON.contains("\"mieru\"") { return "mieru" }
+        if configJSON.contains("\"awg\"") { return "awg" }
+        return nil
+    }
 
-        let configs: [[String: Any]] = activeServers.compactMap { item in
+    /// Авто-конфиг: база — JSON первого Xray-сервера (если Xray-серверов нет,
+    /// но есть обёртки — синтетическая база: tun-inbound + direct/block + DoH,
+    /// по образцу инъекции makeSavedServer и tunnelSocksXrayConfig ядра),
+    /// outbounds — BALANCE-* всех Xray-серверов + direct/block из базы,
+    /// routing с балансиром "balance" (leastPing). Селектор/subjectSelector
+    /// "BALANCE" — префикс, он покрывает и адаптерные outbound'ы BALANCE-A*,
+    /// которые допишет ядро (startAutoTunnel). Обёртки naive/mieru/awg —
+    /// по одному серверу каждого типа (адаптеры синглтоны в ядре) —
+    /// возвращаются списком adapters.
+    /// Любая ошибка парсинга/сборки -> nil; nil и при пустом наборе серверов.
+    func buildAutoConfig() -> (xray: String, adapters: [[String: Any]])? {
+        guard !activeServers.isEmpty else { return nil }
+
+        // Обёртки: первый сервер каждого типа (адаптеры синглтоны), секция
+        // config — вложенный объект {"naive":{...}} обёртки сервера
+        var adapters: [[String: Any]] = []
+        var seenWrapperTypes: Set<String> = []
+        for item in activeServers {
+            guard let type = Self.wrapperType(of: item.configJSON),
+                  !seenWrapperTypes.contains(type),
+                  let data = item.configJSON.data(using: .utf8),
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let section = root[type] as? [String: Any]
+            else { continue }
+            seenWrapperTypes.insert(type)
+            adapters.append(["type": type, "config": section])
+        }
+
+        // Xray-серверы — конфиги без типа-обёртки
+        let xrayServers = activeServers.filter { Self.wrapperType(of: $0.configJSON) == nil }
+        let configs: [[String: Any]] = xrayServers.compactMap { item in
             guard let data = item.configJSON.data(using: .utf8) else { return nil }
             return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         }
         let balanceOutbounds = Self.collectBalancerOutbounds(from: configs)
-        guard !balanceOutbounds.isEmpty else { return nil }
+        if balanceOutbounds.isEmpty && adapters.isEmpty { return nil }
+
+        var base: [String: Any]
+        if let first = xrayServers.first,
+           let baseData = first.configJSON.data(using: .utf8),
+           let parsed = (try? JSONSerialization.jsonObject(with: baseData)) as? [String: Any] {
+            base = parsed
+        } else {
+            // только обёртки: синтетическая база (tun обязателен — prepareConfig
+            // привязывает правила маршрутизации к тегу tun-инбаунда)
+            base = [
+                "log": ["loglevel": "warning"],
+                "inbounds": [[
+                    "tag": "tun",
+                    "port": 0,
+                    "protocol": "tun",
+                    "settings": ["mtu": 1500, "name": "utun9"],
+                ]],
+                "outbounds": [
+                    ["tag": "direct", "protocol": "freedom", "settings": ["domainStrategy": "UseIPv4"]],
+                    ["tag": "block", "protocol": "blackhole"],
+                ],
+                "routing": ["rules": []],
+                "dns": [
+                    "servers": [["address": "https://1.1.1.1/dns-query", "queryStrategy": "UseIPv4"]],
+                    "queryStrategy": "UseIPv4",
+                ],
+            ]
+        }
 
         // Теги proxy-outbound'ов, которые будут удалены (их заменят BALANCE-*)
         var removedTags: Set<String> = []
@@ -1069,11 +1128,14 @@ struct FetchError: Error {
             rules.append(["type": "field", "network": "tcp,udp", "balancerTag": "balance"])
         }
         routing["rules"] = rules
+        // fallback — первый доступный путь: Xray-outbound BALANCE-1, а при
+        // адаптерном авто без Xray-серверов — BALANCE-A1 (допишет ядро)
+        let fallbackTag = balanceOutbounds.isEmpty ? "BALANCE-A1" : "BALANCE-1"
         routing["balancers"] = [[
             "tag": "balance",
             "selector": ["BALANCE"],
             "strategy": ["type": "leastPing"],
-            "fallbackTag": "BALANCE-1",
+            "fallbackTag": fallbackTag,
         ]]
         base["routing"] = routing
 
@@ -1099,7 +1161,7 @@ struct FetchError: Error {
         guard let data = try? JSONSerialization.data(withJSONObject: base),
               let json = String(data: data, encoding: .utf8)
         else { return nil }
-        return json
+        return (json, adapters)
     }
 
     /// Сброс результатов пинга: id серверов после обновления подписки могут смениться
@@ -1518,13 +1580,41 @@ struct FetchError: Error {
         UserDefaults.standard.removeObject(forKey: "activeServerID")
         var config: String
         let name: String
+        // payload авто-туннеля с адаптерами: его Xray-часть подготовлена
+        // prepareConfig ДО упаковки — внешний guard ниже такой payload
+        // не трогает (в adapters есть ключи "naive"/"mieru"/"awg")
+        var isAutoPayload = false
         if isAutoSelected {
             guard let auto = buildAutoConfig() else {
                 errorText = "Не удалось собрать авто-конфиг"
                 return
             }
-            config = auto
             name = "Авто"
+            if auto.adapters.isEmpty {
+                // авто без обёрток — обычная строка Xray-конфига
+                config = auto.xray
+            } else {
+                // prepareConfig — к Xray-части ДО упаковки в payload
+                let prepared = Self.prepareConfig(auto.xray, routingDNS: routingDNS, isAuto: true)
+                if let err = prepared.error {
+                    errorText = err
+                    return
+                }
+                guard let xrayData = prepared.config.data(using: .utf8),
+                      let xrayObj = (try? JSONSerialization.jsonObject(with: xrayData)) as? [String: Any],
+                      let payloadData = try? JSONSerialization.data(withJSONObject: [
+                          "autoTunnel": true,
+                          "adapters": auto.adapters,
+                          "xray": xrayObj,
+                      ]),
+                      let payload = String(data: payloadData, encoding: .utf8)
+                else {
+                    errorText = "Не удалось собрать авто-конфиг"
+                    return
+                }
+                config = payload
+                isAutoPayload = true
+            }
         } else {
             guard let server = selectedServer else {
                 errorText = "Выберите сервер"
@@ -1549,7 +1639,9 @@ struct FetchError: Error {
         // Профили-обёртки ({"naive":{...}} / {"mieru":{...}} / {"awg":{...}})
         // не трогаем: ядро само построит Xray-конфиг из обёртки
         // (startNaiveTunnel / startMieruTunnel / startAwgTunnel внутри туннеля).
-        if !config.contains("\"naive\"") && !config.contains("\"mieru\"") && !config.contains("\"awg\"") {
+        // Payload авто-туннеля тоже не трогаем: его Xray-часть уже
+        // подготовлена до упаковки (см. выше).
+        if !isAutoPayload && !config.contains("\"naive\"") && !config.contains("\"mieru\"") && !config.contains("\"awg\"") {
             let prepared = Self.prepareConfig(config, routingDNS: routingDNS, isAuto: isAutoSelected)
             if let err = prepared.error {
                 errorText = err

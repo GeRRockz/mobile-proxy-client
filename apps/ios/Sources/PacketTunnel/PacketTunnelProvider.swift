@@ -98,13 +98,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
 
+                // Конфиг: payload авто-туннеля (проверяем ПЕРВОЙ — payload
+                // содержит и ключи "naive"/"mieru"/"awg" секций adapters),
+                // обёртка профиля или обычный Xray-конфиг
+                let isAutoTunnel = config.contains("\"autoTunnel\"")
                 let isNaive = config.contains("\"naive\"")
                 let isMieru = config.contains("\"mieru\"")
                 let isAwg = config.contains("\"awg\"")
 
                 let errStr: String? = config.withCString { cstr in
                     let err: UnsafeMutablePointer<CChar>?
-                    if isNaive || isMieru || isAwg {
+                    if isAutoTunnel {
+                        var errOut: UnsafeMutablePointer<CChar>? = nil
+                        let res = startAutoTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                        if let res { freeString(res) }
+                        err = errOut
+                    } else if isNaive || isMieru || isAwg {
                         var errOut: UnsafeMutablePointer<CChar>? = nil
                         let res: UnsafeMutablePointer<CChar>?
                         if isMieru {
@@ -202,18 +211,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // адаптеры обёрток, и сам инстанс. Отдельные профильные stop-вызовы
         // не нужны (и без stopXray Xray оставался бы жив — старт обёртки
         // падал бы с "xray is already running"). Запуск ниже по-прежнему
-        // ветвится по типу обёртки.
+        // ветвится по типу конфига.
         stopXray()
 
         // Перезапуск с тем же конфигом; C-API потокобезопасен, Swift-состояние не мутируется
-        // Обёртки naive/mieru/awg: startXray их не примет — поднимаем через
-        // профильные точки входа
+        // Конфиг: payload авто-туннеля (проверяем ПЕРВОЙ — payload содержит и
+        // ключи "naive"/"mieru"/"awg" секций adapters), обёртка профиля
+        // или обычный Xray-конфиг
+        let isAutoTunnel = config.contains("\"autoTunnel\"")
         let isNaive = config.contains("\"naive\"")
         let isMieru = config.contains("\"mieru\"")
         let isAwg = config.contains("\"awg\"")
         let errStr: String? = config.withCString { cstr in
             let err: UnsafeMutablePointer<CChar>?
-            if isNaive || isMieru || isAwg {
+            if isAutoTunnel {
+                var errOut: UnsafeMutablePointer<CChar>? = nil
+                let res = startAutoTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                if let res { freeString(res) }
+                err = errOut
+            } else if isNaive || isMieru || isAwg {
                 var errOut: UnsafeMutablePointer<CChar>? = nil
                 let res: UnsafeMutablePointer<CChar>?
                 if isMieru {
