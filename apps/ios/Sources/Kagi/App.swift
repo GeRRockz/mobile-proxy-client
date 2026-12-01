@@ -114,10 +114,11 @@ struct ServerItem: Identifiable {
     let configJSON: String
     let desc: String?
 
-    /// Протокол для бейджа: "naive"/"mieru" для обёрток, иначе первый outbound != freedom/blackhole.
+    /// Протокол для бейджа: "naive"/"mieru"/"awg" для обёрток, иначе первый outbound != freedom/blackhole.
     var protocolName: String {
         if configJSON.contains("\"naive\"") { return "naive" }
         if configJSON.contains("\"mieru\"") { return "mieru" }
+        if configJSON.contains("\"awg\"") { return "awg" }
         guard let data = configJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let outbounds = root["outbounds"] as? [[String: Any]] else { return "xray" }
@@ -265,7 +266,7 @@ struct FetchError: Error {
         return ServerItem(
             id: Self.autoServerID,
             subID: subID,
-            name: "🚀 Авто",
+            name: "Авто",
             configJSON: "",
             desc: "автовыбор: \(activeServers.count) серверов"
         )
@@ -468,7 +469,7 @@ struct FetchError: Error {
     }
 
     /// Одиночная share-ссылка (vless://, trojan://, ss://, vmess://, hysteria2://, hy2://,
-    /// naive+https://, naive://, mieru://, mierus://) -> сервер в подписке
+    /// naive+https://, naive://, mieru://, mierus://, vpn://) -> сервер в подписке
     /// «Вручную». false + errorText — ссылка не распознана.
     func addServerFromLink(_ link: String) -> Bool {
         guard let server = Self.makeSavedServerFromShareLink(link) else {
@@ -821,7 +822,7 @@ struct FetchError: Error {
     }
 
     /// Парсинг тела подписки: XRAY_JSON-массив конфигов ИЛИ «классические»
-    /// share-ссылки (vless/trojan/ss/vmess/hysteria2/naive/mieru) в base64/тексте.
+    /// share-ссылки (vless/trojan/ss/vmess/hysteria2/naive/mieru/awg) в base64/тексте.
     /// Возвращает [] если формат не распознан.
     static func parseSubscriptionData(_ data: Data) -> [SavedServer] {
         // 1) XRAY_JSON: массив конфигов
@@ -865,8 +866,9 @@ struct FetchError: Error {
     /// Share-ссылка -> сервер. vless/trojan/ss/vmess/hysteria2 -> полный
     /// Xray-конфиг с proxy/direct/block + routing + tun-inbound;
     /// naive+https:// / naive:// -> JSON-обёртка {"naive":{...}};
-    /// mieru:// / mierus:// -> JSON-обёртка {"mieru":{...}} (Xray-конфиг
-    /// из неё строит ядро, startNaiveTunnel / startMieruTunnel).
+    /// mieru:// / mierus:// -> JSON-обёртка {"mieru":{...}};
+    /// vpn:// -> JSON-обёртка {"awg":{...}} (Xray-конфиг из них строит ядро,
+    /// startNaiveTunnel / startMieruTunnel / startAwgTunnel).
     /// nil — ссылка не распознана.
     private static func makeSavedServerFromShareLink(_ link: String) -> SavedServer? {
         // naive- и mieru-профили: конфиг остаётся обёрткой, tun-inbound не инъектируем
@@ -880,6 +882,18 @@ struct FetchError: Error {
                 name = remarks
             }
             return SavedServer(name: name, json: wrapperJSON, desc: nil)
+        }
+        // awg-профиль: обёртка + имя из ядра (awgLinkInfo: description, иначе
+        // hostName) — парсер кладёт только дефолт "AmneziaWG"
+        if let awgJSON = ShareLinkParser.parseAwgLink(link) {
+            var name = "AmneziaWG"
+            if let info = awgLinkInfoJSON(link),
+               let infoName = info["name"] as? String, !infoName.isEmpty,
+               info["error"] == nil
+            {
+                name = infoName
+            }
+            return SavedServer(name: name, json: awgJSON, desc: nil)
         }
         guard let parsed = ShareLinkParser.parse(link) else { return nil }
         let proxy = ShareLinkParser.proxyOutboundWithTag(parsed.proxyOutbound)
@@ -897,6 +911,19 @@ struct FetchError: Error {
             ],
         ]
         return makeSavedServer(config, fallbackName: parsed.name)
+    }
+
+    /// Разбор vpn://-ссылки ядром (awgLinkInfo): {"name","host","port"} либо
+    /// {"error"} — в обоих случаях словарь, ошибку проверяет вызывающий.
+    /// Живёт здесь (не в ShareLinkParser): требует TunnelCore, а парсер —
+    /// чистый Foundation для Linux-тестов.
+    nonisolated private static func awgLinkInfoJSON(_ link: String) -> [String: Any]? {
+        link.withCString { cstr -> [String: Any]? in
+            guard let info = awgLinkInfo(UnsafeMutablePointer(mutating: cstr)) else { return nil }
+            defer { freeString(info) }
+            guard let data = String(cString: info).data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
     }
 
     /// XRAY_JSON: массив конфигов -> серверы со стабильными id
@@ -1282,8 +1309,9 @@ struct FetchError: Error {
     /// {"naive":{server,port}} (пингуем сам naive-сервер), mieru-обёртка
     /// {"mieru":{url}} — только mierus:// (host + порт из query "port");
     /// для mieru:// (base64) и диапазонов портов TCPing недоступен — замер
-    /// уходит в ядерный пинг (pingOne). Либо первый не-freedom/blackhole
-    /// outbound из конфига Xray.
+    /// уходит в ядерный пинг (pingOne). awg-обёртка — host/port из
+    /// awgLinkInfo, но udpOnly=true (AWG UDP-only): замер уходит в ядерный
+    /// пинг. Либо первый не-freedom/blackhole outbound из конфига Xray.
     /// udpOnly = true (hysteria) — TCPing неприменим, только ядро.
     nonisolated private static func tcpTarget(from configJSON: String) -> (address: String, port: Int, udpOnly: Bool)? {
         if let data = configJSON.data(using: .utf8),
@@ -1309,6 +1337,19 @@ struct FetchError: Error {
                   let port = Int(portStr), port > 0, port <= 65535
             else { return nil }
             return (host, port, false)
+        }
+        // Обёртка awg: host/port через awgLinkInfo; AWG — UDP-only, TCPing
+        // неприменим (udpOnly=true) — замер уйдёт в ядерный пинг
+        if let data = configJSON.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+           let awg = root["awg"] as? [String: Any],
+           let urlStr = awg["url"] as? String, !urlStr.isEmpty
+        {
+            guard let info = awgLinkInfoJSON(urlStr), info["error"] == nil,
+                  let host = info["host"] as? String, !host.isEmpty,
+                  let port = info["port"] as? Int, port > 0, port <= 65535
+            else { return nil }
+            return (host, port, true)
         }
         guard
             let data = configJSON.data(using: .utf8),
@@ -1505,10 +1546,10 @@ struct FetchError: Error {
             return
         }
         // Маршрутизация/DNS: трансформируем конфиг ядром (prepareXrayConfig).
-        // naive- и mieru-профили (обёртки {"naive":{...}} / {"mieru":{...}})
+        // Профили-обёртки ({"naive":{...}} / {"mieru":{...}} / {"awg":{...}})
         // не трогаем: ядро само построит Xray-конфиг из обёртки
-        // (startNaiveTunnel / startMieruTunnel внутри туннеля).
-        if !config.contains("\"naive\"") && !config.contains("\"mieru\"") {
+        // (startNaiveTunnel / startMieruTunnel / startAwgTunnel внутри туннеля).
+        if !config.contains("\"naive\"") && !config.contains("\"mieru\"") && !config.contains("\"awg\"") {
             let prepared = Self.prepareConfig(config, routingDNS: routingDNS, isAuto: isAutoSelected)
             if let err = prepared.error {
                 errorText = err
@@ -1679,6 +1720,7 @@ struct ProtocolBadge: View {
         switch name {
         case "naive": return .orange
         case "mieru": return .teal
+        case "awg": return .indigo
         case "vless": return .blue
         case "vmess": return .cyan
         case "trojan": return .green
@@ -1746,7 +1788,7 @@ struct HomeView: View {
                         showServerPicker = true
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "server.rack")
+                            Text("🚀")
                             Text(auto.name)
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.caption2)
@@ -1763,7 +1805,7 @@ struct HomeView: View {
                         showServerPicker = true
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "server.rack")
+                            ProtocolBadge(name: server.protocolName)
                             Text(server.name)
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.caption2)
@@ -1838,6 +1880,7 @@ struct ServerPickerView: View {
                             dismiss()
                         } label: {
                             HStack {
+                                Text("🚀")
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(auto.name)
                                         .foregroundStyle(.primary)
@@ -2236,7 +2279,7 @@ struct ServersView: View {
 
     /// Схемы share-ссылок для поля ввода и вставки из буфера (единый список,
     /// чтобы диспетчеризация и paste не расходились).
-    private static let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://", "naive://", "naive+https://", "mieru://", "mierus://"]
+    private static let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://", "naive://", "naive+https://", "mieru://", "mierus://", "vpn://"]
 
     /// Диспетчеризация поля ввода: share-ссылка -> «Вручную», http(s) -> подписка
     private func addSubscriptionFromField() {
@@ -2252,7 +2295,7 @@ struct ServersView: View {
                 newSubURL = ""
             }
         } else {
-            vm.errorText = "Введите URL подписки или ссылку сервера (vless://, naive+https://, mierus://…)"
+            vm.errorText = "Введите URL подписки или ссылку сервера (vless://, naive+https://, mierus://, vpn://…)"
         }
     }
 

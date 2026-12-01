@@ -3,6 +3,7 @@ module tunnelcore
 go 1.27
 
 require (
+	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
 	github.com/enfein/mieru/v3 v3.40.0
 	github.com/xtls/xray-core v1.260204.0
 	golang.org/x/net v0.49.0

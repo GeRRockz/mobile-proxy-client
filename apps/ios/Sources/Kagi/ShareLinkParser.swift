@@ -15,6 +15,8 @@ import Foundation
 /// - mierus://user:pass@host?profile=..&port=..&protocol=.. — простой профиль
 ///   mieru; mieru://base64 — полный конфиг (parseMieruLink, обёртка
 ///   {"mieru":{"url":...}} вместо outbound)
+/// - vpn:// (Amnezia, base64url(qCompress(JSON))) — профиль AmneziaWG
+///   (parseAwgLink, обёртка {"awg":{"url":...}} вместо outbound)
 ///
 /// Имя сервера: из #fragment (URL-decoded), иначе host.
 enum ShareLinkParser {
@@ -556,6 +558,28 @@ enum ShareLinkParser {
         let wrapper: [String: Any] = [
             "mieru": ["url": urlPart],
             "remarks": name,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
+              let json = String(data: data, encoding: .utf8)
+        else { return nil }
+        return json
+    }
+
+    // MARK: - vpn:// (AmneziaWG)
+
+    /// vpn:// (Amnezia: base64url от qCompress(JSON), 4 байта длины + zlib)
+    /// -> JSON-обёртка профиля awg: {"awg":{"url":...},"remarks":name}.
+    /// Имя дефолтно "AmneziaWG": расшифровка ссылки (описание сервера) —
+    /// в ядре (awgLinkInfo), а этот файл чистый Foundation для Linux-тестов,
+    /// поэтому имя дополнительно подставляет App при добавлении сервера.
+    /// nil — не awg-ссылка.
+    static func parseAwgLink(_ link: String) -> String? {
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("vpn://") else { return nil }
+
+        let wrapper: [String: Any] = [
+            "awg": ["url": trimmed],
+            "remarks": "AmneziaWG",
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
               let json = String(data: data, encoding: .utf8)
