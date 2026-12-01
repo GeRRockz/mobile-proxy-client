@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
 // TestOpenFluxManual — ручной диагностический тест openflux-адаптера против
@@ -27,6 +29,13 @@ func TestOpenFluxManual(t *testing.T) {
 	link := os.Getenv("OPENFLUX_URL")
 	if link == "" {
 		t.Skip("OPENFLUX_URL not set")
+	}
+	// OPENFLUX_DEBUG=2 — их debug-уровень (utils.SetLevel): детальные
+	// логи носителей (avito/cups) для диагностики с реальной нодой
+	if v := os.Getenv("OPENFLUX_DEBUG"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			utils.SetLevel(n)
+		}
 	}
 
 	target := os.Getenv("OPENFLUX_TARGET")
@@ -113,6 +122,11 @@ func TestOpenFluxManualUDP(t *testing.T) {
 	link := os.Getenv("OPENFLUX_URL")
 	if link == "" {
 		t.Skip("OPENFLUX_URL not set")
+	}
+	if v := os.Getenv("OPENFLUX_DEBUG"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			utils.SetLevel(n)
+		}
 	}
 
 	dns := os.Getenv("OPENFLUX_DNS")

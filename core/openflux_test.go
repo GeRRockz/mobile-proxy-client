@@ -25,6 +25,7 @@ import (
 
 	"github.com/p1neappleXpress/OpenFlux/share"
 	"github.com/p1neappleXpress/OpenFlux/transport"
+	"github.com/p1neappleXpress/OpenFlux/transport/manager"
 	"github.com/p1neappleXpress/OpenFlux/transport/registry"
 )
 
@@ -203,9 +204,20 @@ func TestOpenFluxSpecsContext(t *testing.T) {
 	for i, s := range specs {
 		sources[i] = transport.ContextSource{Type: s.Type, URL: s.URL, Priority: s.Priority}
 	}
-	context, _ := transport.KDFContexts(c.Context, "", sources)
-	if context != "https://yandex.example/doc1" {
-		t.Errorf("context = %q, want doc1 URL (highest-priority named carrier)", context)
+	context, alternates := transport.KDFContexts(c.Context, "", sources)
+	// v0.17+: primary ПРИКРЕПЛЁН (explicit или плейсхолдер) — URL носителей
+	// ушли в legacy-альтернативы (для старых билдов)
+	if context != transport.ContextPlaceholder {
+		t.Errorf("context = %q, want pinned placeholder %q", context, transport.ContextPlaceholder)
+	}
+	found := false
+	for _, alt := range alternates {
+		if alt == "https://yandex.example/doc1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("doc1 URL not in legacy alternates: %v", alternates)
 	}
 	if context != share.ContextOf(c) {
 		t.Errorf("context %q != share.ContextOf %q", context, share.ContextOf(c))
@@ -2229,5 +2241,330 @@ func TestOpenFluxCaptchaScope(t *testing.T) {
 	_ = json.Unmarshal(openfluxStatusJSON(), &st)
 	if st.Captcha == nil || st.Captcha.Scope != "exit" || st.Captcha.Carrier != "vyandex" {
 		t.Fatalf("captcha = %+v, want exit-scope priority", st.Captcha)
+	}
+}
+
+// TestOpenFluxCaptchaSurvivesConnected: exitAuth/локальная captcha НЕ
+// очищаются по connected (проверка нужна носителю/ноде независимо от
+// сессии) — переживают тики watchLoop, пока носитель не поднялся.
+func TestOpenFluxCaptchaSurvivesConnected(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxTestDirectLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// события для носителя, который НЕ поднят (direct — поднят и чистит
+	// свои события легитимно): connected-тики их не трогают
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	a.captcha = &openfluxCaptchaStatus{Scope: "local", Carrier: "vyandex", Reason: "captcha", Time: time.Now()}
+	a.exitAuth = &openfluxCaptchaStatus{Scope: "exit", Carrier: "vyandex", Reason: "login", Time: time.Now()}
+	a.mu.Unlock()
+
+	time.Sleep(1200 * time.Millisecond) // ~5 тиков watchLoop в connected
+	a.mu.Lock()
+	stLocal, stExit := a.captcha, a.exitAuth
+	a.mu.Unlock()
+	if stExit == nil {
+		t.Fatal("exitAuth cleared by connected watchLoop ticks")
+	}
+	if stLocal == nil {
+		t.Fatal("local captcha cleared by connected watchLoop ticks")
+	}
+}
+
+// TestOpenFluxCaptchaClearing: снятие событий — по поднятию носителя
+// (clearCaptchaForLocked), по submit cookies и по stop адаптера.
+func TestOpenFluxCaptchaClearing(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "cookies.json")
+	store, err := transport.NewCookieStore(storePath)
+	if err != nil {
+		t.Fatalf("NewCookieStore: %v", err)
+	}
+	openfluxMu.Lock()
+	a := &openfluxAdapter{
+		state:        ofStateConnecting,
+		carrierOrder: []string{"vyandex", "direct"},
+		carriers: map[string]*openfluxCarrierStatus{
+			"vyandex": {Name: "vyandex", Type: "stub"},
+			"direct":  {Name: "direct", Type: "direct"},
+		},
+		cookieStore: store,
+		carrierKeys: map[string]string{"vyandex": "stub ", "direct": "direct "},
+		secret:      openfluxTestSecret,
+		stopCh:      make(chan struct{}),
+	}
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = nil
+		openfluxMu.Unlock()
+	}()
+
+	a.mu.Lock()
+	a.captcha = &openfluxCaptchaStatus{Scope: "local", Carrier: "vyandex", Time: time.Now()}
+	a.exitAuth = &openfluxCaptchaStatus{Scope: "exit", Carrier: "vyandex", Time: time.Now()}
+	a.mu.Unlock()
+
+	// submit cookies (inst=nil: offer невозможен): локальная captcha снята,
+	// exitAuth ОСТАЁТСЯ — cookies ноде не переданы, пользователь повторит
+	if _, _, err := openfluxSubmitCookies("vyandex", "Session_id=x"); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	a.mu.Lock()
+	stLocal, stExit := a.captcha, a.exitAuth
+	a.mu.Unlock()
+	if stLocal != nil {
+		t.Fatalf("local captcha not cleared by submit: %v", stLocal)
+	}
+	if stExit == nil {
+		t.Fatal("exitAuth cleared by submit without a successful offer")
+	}
+
+	// поднятие ЛОКАЛЬНОГО носителя: чистит только локальную captcha
+	// этого носителя; exitAuth (запрос ноды) НЕ трогает; чужие — не трогает
+	a.mu.Lock()
+	a.captcha = &openfluxCaptchaStatus{Scope: "local", Carrier: "vyandex", Time: time.Now()}
+	a.exitAuth = &openfluxCaptchaStatus{Scope: "exit", Carrier: "vyandex", Time: time.Now()}
+	a.clearLocalCaptchaLocked("vyandex")
+	stLocal, stExit = a.captcha, a.exitAuth
+	a.mu.Unlock()
+	if stLocal != nil {
+		t.Fatalf("clearLocalCaptchaLocked did not clear local captcha: %v", stLocal)
+	}
+	if stExit == nil {
+		t.Fatal("local carrier up cleared exitAuth — exit's request must survive")
+	}
+	a.mu.Lock()
+	a.captcha = &openfluxCaptchaStatus{Scope: "local", Carrier: "boards", Time: time.Now()}
+	a.clearLocalCaptchaLocked("vyandex")
+	stLocal = a.captcha
+	a.mu.Unlock()
+	if stLocal == nil || stLocal.Carrier != "boards" {
+		t.Fatalf("clearLocalCaptchaLocked touched another carrier's event: %v", stLocal)
+	}
+
+	// stop — снято
+	a.mu.Lock()
+	a.exitAuth = &openfluxCaptchaStatus{Scope: "exit", Carrier: "vyandex", Time: time.Now()}
+	a.mu.Unlock()
+	openfluxStop()
+	a.mu.Lock()
+	stExit = a.exitAuth
+	a.mu.Unlock()
+	if stExit != nil {
+		t.Fatal("exitAuth not cleared by stop")
+	}
+}
+
+// TestOpenFluxExitAuthSurvivesLocalUp: up ЛОКАЛЬНОГО носителя не снимает
+// запрос exit-ноды с тем же именем (локальный vyandex ожил — ноде всё
+// ещё нужны cookies); submit с УСПЕШНЫМ offer — снимает.
+func TestOpenFluxExitAuthSurvivesLocalUp(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxTestDirectLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// direct поднят (up) — ставим события на его имя и ждём тики watchLoop:
+	// локальная captcha будет снята поднятым носителем, exitAuth — нет
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	a.captcha = &openfluxCaptchaStatus{Scope: "local", Carrier: "direct", Reason: "captcha", Time: time.Now()}
+	a.exitAuth = &openfluxCaptchaStatus{Scope: "exit", Carrier: "direct", Reason: "login", Time: time.Now()}
+	a.mu.Unlock()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		a.mu.Lock()
+		stLocal, stExit := a.captcha, a.exitAuth
+		a.mu.Unlock()
+		if stLocal == nil {
+			if stExit == nil {
+				t.Fatal("local carrier up cleared exitAuth")
+			}
+			break // локальная снята up'ом, exitAuth жив — как задумано
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("local captcha not cleared by up carrier: %v", stLocal)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// submit с УСПЕШНЫМ offer (loopback-сессия жива): exitAuth снят
+	if _, _, err := openfluxSubmitCookies("direct", "Session_id=ok"); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	a.mu.Lock()
+	stExit := a.exitAuth
+	a.mu.Unlock()
+	if stExit != nil {
+		t.Fatal("exitAuth not cleared by submit with successful offer")
+	}
+}
+
+// TestOpenFluxSubmitOfferFailKeepsExitAuth: падающий OfferCookies (сессия
+// без control-канала) — exitAuth остаётся, локальная captcha снята,
+// ошибка offer в логе.
+func TestOpenFluxSubmitOfferFailKeepsExitAuth(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "cookies.json")
+	store, err := transport.NewCookieStore(storePath)
+	if err != nil {
+		t.Fatalf("NewCookieStore: %v", err)
+	}
+	// «живой» инстанс с незастартованной сессией: OfferCookies падает
+	// (нет live-транспорта для control)
+	sess, err := transport.NewSession(transport.PeerParameters{
+		Capabilities:  transport.CapabilityIPv4 | transport.CapabilityTCP | transport.CapabilityUDP,
+		MaxPacketSize: transport.MaxNegotiatedPacket,
+	}, false)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	mgr := manager.New(sess, nil, openfluxTestSecret, transport.ContextPlaceholder)
+	inst := &openfluxInstance{sess: sess, mgr: mgr, secret: openfluxTestSecret}
+
+	openfluxMu.Lock()
+	a := &openfluxAdapter{
+		state:        ofStateConnecting,
+		carrierOrder: []string{"vyandex"},
+		carriers: map[string]*openfluxCarrierStatus{
+			"vyandex": {Name: "vyandex", Type: "stub"},
+		},
+		cookieStore: store,
+		carrierKeys: map[string]string{"vyandex": "stub "},
+		secret:      openfluxTestSecret,
+		inst:        inst,
+		stopCh:      make(chan struct{}),
+	}
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = nil
+		openfluxMu.Unlock()
+		_ = sess.Stop()
+	}()
+
+	a.mu.Lock()
+	a.captcha = &openfluxCaptchaStatus{Scope: "local", Carrier: "vyandex", Time: time.Now()}
+	a.exitAuth = &openfluxCaptchaStatus{Scope: "exit", Carrier: "vyandex", Time: time.Now()}
+	a.mu.Unlock()
+
+	if _, _, err := openfluxSubmitCookies("vyandex", "Session_id=x"); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	a.mu.Lock()
+	stLocal, stExit := a.captcha, a.exitAuth
+	a.mu.Unlock()
+	if stLocal != nil {
+		t.Fatalf("local captcha not cleared: %v", stLocal)
+	}
+	if stExit == nil {
+		t.Fatal("exitAuth cleared despite failed offer")
+	}
+	if !strings.Contains(string(openfluxLogJSON(0)), "exit offer failed") {
+		t.Fatalf("log has no offer-failure fact: %s", openfluxLogJSON(0))
+	}
+}
+
+// stubOptCarrier — raw, реализующий optional-интерфейсы v0.17.1.
+type stubOptCarrier struct {
+	*stubCarrierTransport
+	preferred bool
+	mtu       int
+}
+
+func (s *stubOptCarrier) Preferred() bool          { return s.preferred }
+func (s *stubOptCarrier) CarrierMTU() int          { return s.mtu }
+func (s *stubOptCarrier) CheapBytes() bool         { return true }
+func (s *stubOptCarrier) PreferredBatchBytes() int { return 4096 }
+func (s *stubOptCarrier) SendWithHeadroom(b []byte) error {
+	return s.Send(b[2:])
+}
+
+// TestOpenFluxWrapOptionalInterfaces: обёртка проецирует optional-интерфейсы
+// raw (Preferred/CarrierMTU/CheapBytes/BatchSizeHinter/HeadroomSender) и
+// отдаёт нулевые дефолты, когда raw их не поддерживает; direct через
+// обёртку остаётся preferred.
+func TestOpenFluxWrapOptionalInterfaces(t *testing.T) {
+	// raw с поддержкой — значения проецируются
+	w := &openfluxCarrierWrap{Transport: &stubOptCarrier{stubCarrierTransport: newStubCarrier(nil), preferred: true, mtu: 9000}, name: "x"}
+	if p, ok := interface{}(w).(transport.PreferredCarrier); !ok || !p.Preferred() {
+		t.Fatal("PreferredCarrier not projected")
+	}
+	if m, ok := interface{}(w).(transport.CarrierMTUer); !ok || m.CarrierMTU() != 9000 {
+		t.Fatal("CarrierMTUer not projected")
+	}
+	if c, ok := interface{}(w).(transport.CheapBytesCarrier); !ok || !c.CheapBytes() {
+		t.Fatal("CheapBytesCarrier not projected")
+	}
+	if h, ok := interface{}(w).(transport.BatchSizeHinter); !ok || h.PreferredBatchBytes() != 4096 {
+		t.Fatal("BatchSizeHinter not projected")
+	}
+
+	// raw без поддержки — нулевые дефолты («нет подсказки»)
+	plain := &openfluxCarrierWrap{Transport: newStubCarrier(nil), name: "y"}
+	if p, ok := interface{}(plain).(transport.PreferredCarrier); !ok || p.Preferred() {
+		t.Fatal("plain wrap must not be preferred")
+	}
+	if m, ok := interface{}(plain).(transport.CarrierMTUer); !ok || m.CarrierMTU() != 0 {
+		t.Fatal("plain wrap must declare no MTU")
+	}
+	if c, ok := interface{}(plain).(transport.CheapBytesCarrier); !ok || c.CheapBytes() {
+		t.Fatal("plain wrap must not be cheap-bytes")
+	}
+
+	// SendWithHeadroom: с поддержкой — делегируется; без — headroom срезается
+	opt := &stubOptCarrier{stubCarrierTransport: newStubCarrier(nil)}
+	wo := &openfluxCarrierWrap{Transport: opt, name: "z"}
+	payload := []byte{0, 0, 1, 2, 3, 4}
+	if err := wo.SendWithHeadroom(payload); err != nil {
+		t.Fatalf("SendWithHeadroom (supported): %v", err)
+	}
+	if starts, _ := opt.counters(); starts != 0 {
+		t.Fatalf("unexpected starts: %d", starts)
+	}
+	wp := &openfluxCarrierWrap{Transport: newStubCarrier(nil), name: "z2"}
+	if err := wp.SendWithHeadroom([]byte{0, 0, 9, 9}); err != nil {
+		t.Fatalf("SendWithHeadroom (unsupported): %v", err)
+	}
+
+	// direct через обёртку — preferred (v0.17.1 поднимает direct над
+	// документ-носителями preferredBoost'ом)
+	raw, err := registry.New("direct", "", map[string]any{"dial": "127.0.0.1:1"}, registry.Options{
+		Base: transport.DefaultConfig(), LowMemory: true, StrictDirect: true,
+	})
+	if err != nil {
+		t.Fatalf("registry.New direct: %v", err)
+	}
+	wd := &openfluxCarrierWrap{Transport: raw, name: "direct", typ: "direct"}
+	p, ok := interface{}(wd).(transport.PreferredCarrier)
+	if !ok || !p.Preferred() {
+		t.Fatal("direct through wrap is not preferred")
+	}
+	if m, ok := interface{}(wd).(transport.CarrierMTUer); !ok || m.CarrierMTU() < 1280 {
+		t.Fatal("direct through wrap declares no MTU")
 	}
 }

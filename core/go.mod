@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
 	github.com/enfein/mieru/v3 v3.40.0
-	github.com/p1neappleXpress/OpenFlux v0.13.0
+	github.com/p1neappleXpress/OpenFlux v0.17.1
 	github.com/xtls/xray-core v1.260204.0
 	golang.org/x/net v0.57.0
 	google.golang.org/protobuf v1.36.11
@@ -74,3 +74,8 @@ require (
 	gvisor.dev/gvisor v0.0.0-20260530041128-23ef90c42be7 // indirect
 	lukechampine.com/blake3 v1.4.1 // indirect
 )
+
+// pion/sctp v1.11.3 + no-op SetOutboundMTU (см. third_party/pion-sctp/
+// openflux_mtu.go): OpenFlux v0.17.1 заменяет pion/sctp своим форком,
+// который не опубликован — без этого replace модуль не собирается.
+replace github.com/pion/sctp => ../third_party/pion-sctp

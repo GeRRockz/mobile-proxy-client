@@ -523,6 +523,56 @@ func (w *openfluxCarrierWrap) ApplyCookies(jar map[string]string) error {
 	return nil
 }
 
+// ---- проекция optional-интерфейсов v0.17.1 ----
+// Сессия/демуксер выясняют возможности носителя type-assertion'ами на
+// raw — то есть на нашей обёртке: без проекции обёртка их скрывала
+// (direct терял preferred-приоритет и большой MTU). Все дефолты —
+// нулевые «нет подсказки», поэтому постоянные методы на обёртке
+// корректны; SendWithHeadroom повторяет логику demuxSide.SendWithHeadroom.
+
+// Preferred — PreferredCarrier: носитель идёт к пиру напрямую (direct).
+func (w *openfluxCarrierWrap) Preferred() bool {
+	if p, ok := w.raw().(transport.PreferredCarrier); ok {
+		return p.Preferred()
+	}
+	return false
+}
+
+// PreferredBatchBytes — BatchSizeHinter: предпочтительный размер батча.
+func (w *openfluxCarrierWrap) PreferredBatchBytes() int {
+	if h, ok := w.raw().(transport.BatchSizeHinter); ok {
+		return h.PreferredBatchBytes()
+	}
+	return 0
+}
+
+// CarrierMTU — CarrierMTUer: размер IP-пакета носителя (0 = не заявлен).
+func (w *openfluxCarrierWrap) CarrierMTU() int {
+	if c, ok := w.raw().(transport.CarrierMTUer); ok {
+		return c.CarrierMTU()
+	}
+	return 0
+}
+
+// CheapBytes — CheapBytesCarrier: байты дёшевы (TCP-поток).
+func (w *openfluxCarrierWrap) CheapBytes() bool {
+	if c, ok := w.raw().(transport.CheapBytesCarrier); ok {
+		return c.CheapBytes()
+	}
+	return false
+}
+
+// SendWithHeadroom — HeadroomSender: носитель, сам framing'ующий записи
+// (direct: префикс длины в 2 запасных байта), получает буфер с headroom и
+// владеет им; без поддержки у raw срезаем headroom и шлём запись как
+// обычно — в точности поведение demuxSide.SendWithHeadroom.
+func (w *openfluxCarrierWrap) SendWithHeadroom(buf []byte) error {
+	if h, ok := w.raw().(transport.HeadroomSender); ok {
+		return h.SendWithHeadroom(buf)
+	}
+	return w.raw().Send(buf[transport.RecordHeadroom:])
+}
+
 // openfluxInstance — поднятый туннель OpenFlux: согласованная Session
 // (транспорты из ссылки, обёрнутые в openfluxCarrierWrap), Manager
 // (cookie-обмен/captcha-репорты) и TCPTunnel (gVisor-стек) поверх сессии.
@@ -615,7 +665,7 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance
 
 	mgr := manager.New(sess, nil, c.Secret, kdfContext)
 	sess.SetControlHandler(mgr.DispatchControl)
-	mgr.SetCaptchaNotifier(func(name, url, html, reason string) {
+	mgr.SetPromptNotifier(func(name, url, html, reason string) {
 		if hooks != nil && hooks.onCaptcha != nil {
 			hooks.onCaptcha(name, url, reason)
 		}
@@ -892,8 +942,11 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 		cs.State = ofCarrierConnecting
 		cs.Error, cs.ErrorType = "", ""
 	}
-	if a.exitAuth != nil && a.exitAuth.Carrier == carrier {
-		a.exitAuth = nil // cookies переданы ноде
+	a.clearLocalCaptchaLocked(carrier) // локально применены — локальная captcha снята
+	if offered {
+		// exit получил cookies (offer прошёл): его запрос снят. При ошибке
+		// offer событие остаётся — пользователь повторит submit
+		a.clearExitAuthLocked(carrier)
 	}
 	a.openfluxLogLocked("cookies", carrier, fmt.Sprintf("cookies applied locally (%d cookies)", len(jar)))
 	switch {
@@ -1463,6 +1516,7 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 					cs.ErrorType = "" // носитель ожил: captcha/login снята
 					cs.Updated = time.Now()
 				}
+				a.clearLocalCaptchaLocked(c.name)
 			} else if cs.State == ofCarrierUp {
 				cs.State = ofCarrierConnecting
 				cs.Updated = time.Now()
@@ -1481,8 +1535,9 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 			} else if a.state == ofStateDegraded {
 				a.setStateLocked(ofStateConnected, "(recovered, mode "+mode+")")
 			}
-			a.captcha = nil
-			a.exitAuth = nil
+			// captcha-события НЕ чистим по connected: проверка нужна
+			// носителю (нашему или exit-ноде) независимо от состояния
+			// сессии — очищаем только при up носителя / submit / stop
 		} else if a.state == ofStateConnected {
 			a.setStateLocked(ofStateDegraded, "(no live carrier)")
 		}
@@ -1652,6 +1707,8 @@ func openfluxStopAdapter(a *openfluxAdapter) {
 	srv, inst := a.srv, a.inst
 	a.srv, a.inst = nil, nil
 	a.onConnected = nil
+	a.captcha = nil
+	a.exitAuth = nil
 	a.exitIPBusy = false
 	a.exitIP.InProgress = false
 	a.mu.Unlock()
@@ -1682,6 +1739,27 @@ func openfluxStopIfCurrent(a *openfluxAdapter) bool {
 }
 
 // ---- статус/лог/exit-ip JSON ----
+
+// clearLocalCaptchaLocked — локальный носитель поднялся / cookies
+// применены: его ЛОКАЛЬНАЯ captcha снята. exitAuth (запрос exit-ноды) НЕ
+// трогаем: up нашего носителя не значит, что exit прошёл проверку.
+// Вызывающий держит a.mu.
+func (a *openfluxAdapter) clearLocalCaptchaLocked(name string) {
+	if a.captcha != nil && a.captcha.Carrier == name {
+		a.captcha = nil
+	}
+}
+
+// clearExitAuthLocked — запрос exit-ноды снят: cookies УСПЕШНО переданы
+// (OfferCookies) или адаптер остановлен. Подтверждения применения от
+// пира нет (v0.17.1: exit применяет CookiesOffer молча; CookiesResponse
+// приходит только по CookiesRequest) — успешный offer достаточен.
+// Вызывающий держит a.mu.
+func (a *openfluxAdapter) clearExitAuthLocked(name string) {
+	if a.exitAuth != nil && a.exitAuth.Carrier == name {
+		a.exitAuth = nil
+	}
+}
 
 // captchaStatusLocked — captcha-блок статуса: последний notifier-event
 // (Manager.SetCaptchaNotifier) ИЛИ, если его нет, вычисленный из носителей
