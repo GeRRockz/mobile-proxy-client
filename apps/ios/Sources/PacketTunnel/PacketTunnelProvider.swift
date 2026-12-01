@@ -113,12 +113,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
 
                 // Конфиг: payload авто-туннеля (проверяем ПЕРВОЙ — payload
-                // содержит и ключи "naive"/"mieru"/"awg" секций adapters),
-                // обёртка профиля или обычный Xray-конфиг
+                // содержит и ключи "naive"/"mieru"/"awg"/"openflux" секций
+                // adapters), обёртка профиля или обычный Xray-конфиг
                 let isAutoTunnel = config.contains("\"autoTunnel\"")
                 let isNaive = config.contains("\"naive\"")
                 let isMieru = config.contains("\"mieru\"")
                 let isAwg = config.contains("\"awg\"")
+                let isOpenFlux = config.contains("\"openflux\"")
 
                 let errStr: String? = config.withCString { cstr in
                     let err: UnsafeMutablePointer<CChar>?
@@ -127,13 +128,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         let res = startAutoTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
                         if let res { freeString(res) }
                         err = errOut
-                    } else if isNaive || isMieru || isAwg {
+                    } else if isNaive || isMieru || isAwg || isOpenFlux {
                         var errOut: UnsafeMutablePointer<CChar>? = nil
                         let res: UnsafeMutablePointer<CChar>?
                         if isMieru {
                             res = startMieruTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
                         } else if isAwg {
                             res = startAwgTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                        } else if isOpenFlux {
+                            res = startOpenFluxTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
                         } else {
                             res = startNaiveTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
                         }
@@ -223,21 +226,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         fputs("--- restart begin ---\n", stderr)
 
         // Гасим всё одним stopXray(): он в ядре вызывает naiveStop()/mieruStop()/
-        // awgStop() перед остановкой Xray, т.е. корректно останавливает и
-        // адаптеры обёрток, и сам инстанс. Отдельные профильные stop-вызовы
-        // не нужны (и без stopXray Xray оставался бы жив — старт обёртки
-        // падал бы с "xray is already running"). Запуск ниже по-прежнему
+        // awgStop()/openfluxStop() перед остановкой Xray, т.е. корректно
+        // останавливает и адаптеры обёрток, и сам инстанс. Отдельные профильные
+        // stop-вызовы не нужны (и без stopXray Xray оставался бы жив — старт
+        // обёртки падал бы с "xray is already running"). Запуск ниже по-прежнему
         // ветвится по типу конфига.
         stopXray()
 
         // Перезапуск с тем же конфигом; C-API потокобезопасен, Swift-состояние не мутируется
         // Конфиг: payload авто-туннеля (проверяем ПЕРВОЙ — payload содержит и
-        // ключи "naive"/"mieru"/"awg" секций adapters), обёртка профиля
-        // или обычный Xray-конфиг
+        // ключи "naive"/"mieru"/"awg"/"openflux" секций adapters), обёртка
+        // профиля или обычный Xray-конфиг
         let isAutoTunnel = config.contains("\"autoTunnel\"")
         let isNaive = config.contains("\"naive\"")
         let isMieru = config.contains("\"mieru\"")
         let isAwg = config.contains("\"awg\"")
+        let isOpenFlux = config.contains("\"openflux\"")
         let errStr: String? = config.withCString { cstr in
             let err: UnsafeMutablePointer<CChar>?
             if isAutoTunnel {
@@ -245,13 +249,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let res = startAutoTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
                 if let res { freeString(res) }
                 err = errOut
-            } else if isNaive || isMieru || isAwg {
+            } else if isNaive || isMieru || isAwg || isOpenFlux {
                 var errOut: UnsafeMutablePointer<CChar>? = nil
                 let res: UnsafeMutablePointer<CChar>?
                 if isMieru {
                     res = startMieruTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
                 } else if isAwg {
                     res = startAwgTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                } else if isOpenFlux {
+                    res = startOpenFluxTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
                 } else {
                     res = startNaiveTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
                 }

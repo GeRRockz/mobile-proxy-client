@@ -94,6 +94,26 @@ func pingConfig2(configJSON *C.char, testURL *C.char, errOut **C.char) (ret C.lo
 	return C.longlong(ms)
 }
 
+// Лимиты памяти Go-runtime (мягкие: не heap-only и не RSS-процесса;
+// native-память расширения в лимит не входит).
+const (
+	// coreMemLimit — рабочий лимит.
+	coreMemLimit = 40 << 20
+	// coreConnectMemLimit — connect-фаза openflux: scrypt-деривации KDF
+	// (32 МиБ транзитного буфера каждая) идут ДО старта Xray; ужатый
+	// лимит удерживает RSS ниже jetsam-порога Network Extension (~50 МБ).
+	coreConnectMemLimit = 24 << 20
+)
+
+// applyCoreMemLimits — рабочий лимит + агрессивный GC. Вызывается в
+// начале КАЖДОГО start*-пути (не только startXray): адаптерные пути
+// стартуют Xray через startXrayInternal, а их build/хендшейк
+// (scrypt-деривации — самые памятьёмкие) идут ДО него.
+func applyCoreMemLimits() {
+	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(coreMemLimit)
+}
+
 func shortError(s string) string {
 	r := []rune(s)
 	if len(r) > 300 {
@@ -188,21 +208,24 @@ func pingOne(configJSON, testURL string) (int64, error) {
 	return time.Since(start).Milliseconds(), nil
 }
 
-// pingConfigWrapper — JSON-обёртка профиля naive/mieru/awg для pingOne:
-// {"naive":{...}} / {"mieru":{...}} / {"awg":{...}} (+ remarks). Обёртка —
-// если ровно одна секция непустая и не "null" (больше одной — ошибка,
-// ни одной — это обычный Xray-конфиг, идёт путём выше).
+// pingConfigWrapper — JSON-обёртка профиля naive/mieru/awg/openflux для
+// pingOne: {"naive":{...}} / {"mieru":{...}} / {"awg":{...}} /
+// {"openflux":{...}} (+ remarks). Обёртка — если ровно одна секция непустая
+// и не "null" (больше одной — ошибка, ни одной — это обычный Xray-конфиг,
+// идёт путём выше).
 type pingConfigWrapper struct {
-	Naive   json.RawMessage `json:"naive"`
-	Mieru   json.RawMessage `json:"mieru"`
-	AWG     json.RawMessage `json:"awg"`
-	Remarks string          `json:"remarks"`
+	Naive    json.RawMessage `json:"naive"`
+	Mieru    json.RawMessage `json:"mieru"`
+	AWG      json.RawMessage `json:"awg"`
+	OpenFlux json.RawMessage `json:"openflux"`
+	Remarks  string          `json:"remarks"`
 }
 
-// parsePingWrapper разбирает configJSON как обёртку профиля naive/mieru/awg.
-// Возвращает (обёртка, nil), если ровно одна секция задана; (nil, nil) —
-// секций нет (путь Xray); ошибку — если задано больше одной. Битый JSON —
-// тоже (nil, nil): путь Xray выдаст свою ошибку парсинга.
+// parsePingWrapper разбирает configJSON как обёртку профиля
+// naive/mieru/awg/openflux. Возвращает (обёртка, nil), если ровно одна
+// секция задана; (nil, nil) — секций нет (путь Xray); ошибку — если задано
+// больше одной. Битый JSON — тоже (nil, nil): путь Xray выдаст свою ошибку
+// парсинга.
 func parsePingWrapper(configJSON string) (*pingConfigWrapper, error) {
 	var w pingConfigWrapper
 	if err := json.Unmarshal([]byte(configJSON), &w); err != nil {
@@ -210,7 +233,7 @@ func parsePingWrapper(configJSON string) (*pingConfigWrapper, error) {
 	}
 	set := func(raw json.RawMessage) bool { return len(raw) > 0 && string(raw) != "null" }
 	sections := 0
-	for _, raw := range []json.RawMessage{w.Naive, w.Mieru, w.AWG} {
+	for _, raw := range []json.RawMessage{w.Naive, w.Mieru, w.AWG, w.OpenFlux} {
 		if set(raw) {
 			sections++
 		}
@@ -221,7 +244,7 @@ func parsePingWrapper(configJSON string) (*pingConfigWrapper, error) {
 	case 1:
 		return &w, nil
 	default:
-		return nil, errors.New("wrapper must have exactly one of naive, mieru, awg sections")
+		return nil, errors.New("wrapper must have exactly one of naive, mieru, awg, openflux sections")
 	}
 }
 
@@ -267,11 +290,12 @@ func pingWrapper(w *pingConfigWrapper, testURL string) (int64, error) {
 }
 
 // pingWrapperDial строит диал-функцию + cleanup для обёртки. Глобальное
-// состояние адаптеров (naivePool, mieruClient, awgInst и пр.) НЕ трогаем:
-// пинг идёт параллельно с работающим туннелем и с пингами других серверов.
-// naive — собственный naiveH2Pool (naiveDialWithPool); mieru — собственный
-// client.NewClient (после Stop не переиспользуется); awg — собственный
-// инстанс туннеля (awgUp/Close).
+// состояние адаптеров (naivePool, mieruClient, awgInst, openfluxInst и пр.)
+// НЕ трогаем: пинг идёт параллельно с работающим туннелем и с пингами
+// других серверов. naive — собственный naiveH2Pool (naiveDialWithPool);
+// mieru — собственный client.NewClient (после Stop не переиспользуется);
+// awg — собственный инстанс туннеля (awgUp/Close); openflux — собственные
+// Session+tunnel (openfluxUp/inst.close), глобалы не трогаются.
 func pingWrapperDial(w *pingConfigWrapper) (dial func(ctx context.Context, host string, port int) (net.Conn, error), cleanup func(), proto string, err error) {
 	if len(w.Naive) > 0 && string(w.Naive) != "null" {
 		var cfg NaiveConfig
@@ -318,6 +342,30 @@ func pingWrapperDial(w *pingConfigWrapper) (dial func(ctx context.Context, host 
 			}
 			return c.DialContext(ctx, addr)
 		}, func() { _ = c.Stop() }, "mieru", nil
+	}
+
+	if len(w.OpenFlux) > 0 && string(w.OpenFlux) != "null" {
+		// openflux: собственные Session/tunnel (openfluxUp), глобальный
+		// адаптер не трогаем
+		var oc OpenFluxConfig
+		if err := json.Unmarshal(w.OpenFlux, &oc); err != nil {
+			return nil, nil, "openflux", err
+		}
+		if err := oc.Validate(); err != nil {
+			return nil, nil, "openflux", fmt.Errorf("validation: %w", err)
+		}
+		link, _, err := openfluxLinkConfig(oc.URL)
+		if err != nil {
+			return nil, nil, "openflux", err
+		}
+		inst, err := openfluxUp(link)
+		if err != nil {
+			return nil, nil, "openflux", err
+		}
+		return func(ctx context.Context, host string, port int) (net.Conn, error) {
+			// домен резолвит сам gVisor-стек туннеля (системный резолвер)
+			return openfluxBackend{tun: inst.tun}.DialContext(ctx, host, port)
+		}, inst.close, "openflux", nil
 	}
 
 	// awg: собственный инстанс туннеля (awgUp), глобальный адаптер не трогаем
@@ -409,10 +457,8 @@ func startXray(configJSON *C.char) (ret *C.char) {
 			ret = C.CString(panicErr(r))
 		}
 	}()
-	// Мягкий лимит памяти Go-runtime (не heap-only и не RSS-процесса):
-	// 40 МБ + агрессивный GC. Native-память расширения в лимит не входит.
-	debug.SetGCPercent(50)
-	debug.SetMemoryLimit(40 << 20)
+	// Мягкий лимит памяти (см. applyCoreMemLimits)
+	applyCoreMemLimits()
 
 	if err := startXrayInternal(normalizeXHTTP(C.GoString(configJSON))); err != nil {
 		return C.CString(err.Error())
@@ -454,6 +500,7 @@ func stopXray() {
 	naiveStop()
 	mieruStop()
 	awgStop()
+	openfluxStop()
 	mu.Lock()
 	defer mu.Unlock()
 	if instance != nil {

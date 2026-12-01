@@ -114,11 +114,12 @@ struct ServerItem: Identifiable {
     let configJSON: String
     let desc: String?
 
-    /// Протокол для бейджа: "naive"/"mieru"/"awg" для обёрток, иначе первый outbound != freedom/blackhole.
+    /// Протокол для бейджа: "naive"/"mieru"/"awg"/"openflux" для обёрток, иначе первый outbound != freedom/blackhole.
     var protocolName: String {
         if configJSON.contains("\"naive\"") { return "naive" }
         if configJSON.contains("\"mieru\"") { return "mieru" }
         if configJSON.contains("\"awg\"") { return "awg" }
+        if configJSON.contains("\"openflux\"") { return "openflux" }
         guard let data = configJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let outbounds = root["outbounds"] as? [[String: Any]] else { return "xray" }
@@ -469,7 +470,7 @@ struct FetchError: Error {
     }
 
     /// Одиночная share-ссылка (vless://, trojan://, ss://, vmess://, hysteria2://, hy2://,
-    /// naive+https://, naive://, mieru://, mierus://, vpn://) -> сервер в подписке
+    /// naive+https://, naive://, mieru://, mierus://, vpn://, openflux://) -> сервер в подписке
     /// «Вручную». false + errorText — ссылка не распознана.
     func addServerFromLink(_ link: String) -> Bool {
         guard let server = Self.makeSavedServerFromShareLink(link) else {
@@ -822,7 +823,7 @@ struct FetchError: Error {
     }
 
     /// Парсинг тела подписки: XRAY_JSON-массив конфигов ИЛИ «классические»
-    /// share-ссылки (vless/trojan/ss/vmess/hysteria2/naive/mieru/awg) в base64/тексте.
+    /// share-ссылки (vless/trojan/ss/vmess/hysteria2/naive/mieru/awg/openflux) в base64/тексте.
     /// Возвращает [] если формат не распознан.
     static func parseSubscriptionData(_ data: Data) -> [SavedServer] {
         // 1) XRAY_JSON: массив конфигов
@@ -867,12 +868,16 @@ struct FetchError: Error {
     /// Xray-конфиг с proxy/direct/block + routing + tun-inbound;
     /// naive+https:// / naive:// -> JSON-обёртка {"naive":{...}};
     /// mieru:// / mierus:// -> JSON-обёртка {"mieru":{...}};
-    /// vpn:// -> JSON-обёртка {"awg":{...}} (Xray-конфиг из них строит ядро,
-    /// startNaiveTunnel / startMieruTunnel / startAwgTunnel).
-    /// nil — ссылка не распознана.
+    /// vpn:// -> JSON-обёртка {"awg":{...}};
+    /// openflux:// -> JSON-обёртка {"openflux":{...}} (Xray-конфиг из них
+    /// строит ядро, startNaiveTunnel / startMieruTunnel / startAwgTunnel /
+    /// startOpenFluxTunnel). nil — ссылка не распознана.
     private static func makeSavedServerFromShareLink(_ link: String) -> SavedServer? {
-        // naive- и mieru-профили: конфиг остаётся обёрткой, tun-inbound не инъектируем
-        let wrapperJSON = ShareLinkParser.parseNaiveLink(link) ?? ShareLinkParser.parseMieruLink(link)
+        // naive-, mieru- и openflux-профили: конфиг остаётся обёрткой,
+        // tun-inbound не инъектируем
+        let wrapperJSON = ShareLinkParser.parseNaiveLink(link)
+            ?? ShareLinkParser.parseMieruLink(link)
+            ?? ShareLinkParser.parseOpenFluxLink(link)
         if let wrapperJSON {
             var name = "Naive"
             if let data = wrapperJSON.data(using: .utf8),
@@ -952,7 +957,7 @@ struct FetchError: Error {
 
     /// Из каждого конфига берёт первый outbound с protocol != "freedom"/"blackhole"
     /// и перезаписывает tag на "BALANCE-<порядковый номер>".
-    /// Outbound'ы адаптеров (naive/mieru/awg) сюда не попадают — их дописывает
+    /// Outbound'ы адаптеров (naive/mieru/awg/openflux) сюда не попадают — их дописывает
     /// ядро в startAutoTunnel (BALANCE-A*).
     private static func collectBalancerOutbounds(from configs: [[String: Any]]) -> [[String: Any]] {
         var result: [[String: Any]] = []
@@ -969,12 +974,13 @@ struct FetchError: Error {
         return result
     }
 
-    /// Тип-обёртка конфига сервера: "naive"/"mieru"/"awg" по первому
+    /// Тип-обёртка конфига сервера: "naive"/"mieru"/"awg"/"openflux" по первому
     /// совпадению ключа, nil — обычный Xray-конфиг.
     private static func wrapperType(of configJSON: String) -> String? {
         if configJSON.contains("\"naive\"") { return "naive" }
         if configJSON.contains("\"mieru\"") { return "mieru" }
         if configJSON.contains("\"awg\"") { return "awg" }
+        if configJSON.contains("\"openflux\"") { return "openflux" }
         return nil
     }
 
@@ -984,7 +990,7 @@ struct FetchError: Error {
     /// outbounds — BALANCE-* всех Xray-серверов + direct/block из базы,
     /// routing с балансиром "balance" (leastPing). Селектор/subjectSelector
     /// "BALANCE" — префикс, он покрывает и адаптерные outbound'ы BALANCE-A*,
-    /// которые допишет ядро (startAutoTunnel). Обёртки naive/mieru/awg —
+    /// которые допишет ядро (startAutoTunnel). Обёртки naive/mieru/awg/openflux —
     /// по одному серверу каждого типа (адаптеры синглтоны в ядре) —
     /// возвращаются списком adapters.
     /// Любая ошибка парсинга/сборки -> nil; nil и при пустом наборе серверов.
@@ -1348,6 +1354,8 @@ struct FetchError: Error {
     /// Обёртки naive/mieru пингуются ядром (pingOne строит профильный диал
     /// локально, без адаптера туннеля); в tcp-режиме TCPing для них доступен
     /// через tcpTarget (mieru:// без порта и диапазоны — fallback в ядро).
+    /// Обёртки awg/openflux всегда уходят в ядерный пинг (udpOnly у awg,
+    /// зашифрованный payload у openflux).
     nonisolated private static func measure(
         configJSON: String,
         testURL: String,
@@ -1373,7 +1381,9 @@ struct FetchError: Error {
     /// для mieru:// (base64) и диапазонов портов TCPing недоступен — замер
     /// уходит в ядерный пинг (pingOne). awg-обёртка — host/port из
     /// awgLinkInfo, но udpOnly=true (AWG UDP-only): замер уходит в ядерный
-    /// пинг. Либо первый не-freedom/blackhole outbound из конфига Xray.
+    /// пинг. openflux-обёртка — host внутри зашифрованного payload,
+    /// TCPing недоступен (nil — замер уходит в ядерный пинг). Либо первый
+    /// не-freedom/blackhole outbound из конфига Xray.
     /// udpOnly = true (hysteria) — TCPing неприменим, только ядро.
     nonisolated private static func tcpTarget(from configJSON: String) -> (address: String, port: Int, udpOnly: Bool)? {
         if let data = configJSON.data(using: .utf8),
@@ -1399,6 +1409,16 @@ struct FetchError: Error {
                   let port = Int(portStr), port > 0, port <= 65535
             else { return nil }
             return (host, port, false)
+        }
+        // Обёртка openflux: host внутри зашифрованного payload (base64+
+        // deflate) — извлечь нельзя, TCPing недоступен, замер уходит
+        // в ядерный пинг
+        if let data = configJSON.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+           let openflux = root["openflux"] as? [String: Any],
+           let urlStr = openflux["url"] as? String, !urlStr.isEmpty
+        {
+            return nil
         }
         // Обёртка awg: host/port через awgLinkInfo; AWG — UDP-only, TCPing
         // неприменим (udpOnly=true) — замер уйдёт в ядерный пинг
@@ -1582,7 +1602,7 @@ struct FetchError: Error {
         let name: String
         // payload авто-туннеля с адаптерами: его Xray-часть подготовлена
         // prepareConfig ДО упаковки — внешний guard ниже такой payload
-        // не трогает (в adapters есть ключи "naive"/"mieru"/"awg")
+        // не трогает (в adapters есть ключи "naive"/"mieru"/"awg"/"openflux")
         var isAutoPayload = false
         if isAutoSelected {
             guard let auto = buildAutoConfig() else {
@@ -1636,12 +1656,14 @@ struct FetchError: Error {
             return
         }
         // Маршрутизация/DNS: трансформируем конфиг ядром (prepareXrayConfig).
-        // Профили-обёртки ({"naive":{...}} / {"mieru":{...}} / {"awg":{...}})
-        // не трогаем: ядро само построит Xray-конфиг из обёртки
-        // (startNaiveTunnel / startMieruTunnel / startAwgTunnel внутри туннеля).
+        // Профили-обёртки ({"naive":{...}} / {"mieru":{...}} / {"awg":{...}} /
+        // {"openflux":{...}}) не трогаем: ядро само построит Xray-конфиг из
+        // обёртки (startNaiveTunnel / startMieruTunnel / startAwgTunnel /
+        // startOpenFluxTunnel внутри туннеля).
         // Payload авто-туннеля тоже не трогаем: его Xray-часть уже
         // подготовлена до упаковки (см. выше).
-        if !isAutoPayload && !config.contains("\"naive\"") && !config.contains("\"mieru\"") && !config.contains("\"awg\"") {
+        if !isAutoPayload && !config.contains("\"naive\"") && !config.contains("\"mieru\"")
+            && !config.contains("\"awg\"") && !config.contains("\"openflux\"") {
             let prepared = Self.prepareConfig(config, routingDNS: routingDNS, isAuto: isAutoSelected)
             if let err = prepared.error {
                 errorText = err
@@ -1816,6 +1838,7 @@ struct ProtocolBadge: View {
         case "naive": return .orange
         case "mieru": return .teal
         case "awg": return .indigo
+        case "openflux": return .mint
         case "vless": return .blue
         case "vmess": return .cyan
         case "trojan": return .green
@@ -1956,6 +1979,7 @@ struct HomeView: View {
 struct ServerPickerView: View {
     @EnvironmentObject private var vm: VM
     @Environment(\.dismiss) private var dismiss
+    @State private var openFluxDetail: ServerItem?
 
     private var activeSub: Subscription? {
         vm.subs.first { $0.id == vm.activeSubID }
@@ -2032,6 +2056,14 @@ struct ServerPickerView: View {
                             }
                         }
                         .swipeActions(edge: .trailing) {
+                            if server.protocolName == "openflux" {
+                                Button {
+                                    openFluxDetail = server
+                                } label: {
+                                    Label("Подробно", systemImage: "info.circle")
+                                }
+                                .tint(.mint)
+                            }
                             Button {
                                 vm.pingServer(server)
                             } label: {
@@ -2044,6 +2076,13 @@ struct ServerPickerView: View {
                                 vm.pingServer(server)
                             } label: {
                                 Label("Проверить пинг", systemImage: "antenna.radiowaves.left.and.right")
+                            }
+                            if server.protocolName == "openflux" {
+                                Button {
+                                    openFluxDetail = server
+                                } label: {
+                                    Label("Подробно", systemImage: "info.circle")
+                                }
                             }
                             if server.subID == VM.manualSubID {
                                 Button(role: .destructive) {
@@ -2064,6 +2103,10 @@ struct ServerPickerView: View {
             }
             .navigationTitle("Выбор сервера")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(item: $openFluxDetail) { server in
+                OpenFluxDetailView(server: server)
+                    .environmentObject(vm)
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Готово") { dismiss() }
@@ -2092,6 +2135,7 @@ struct ServersView: View {
     @State private var newSubURL = ""
     @State private var showJSONImport = false
     @State private var showQRScan = false
+    @State private var openFluxDetail: ServerItem?
 
     var body: some View {
         NavigationStack {
@@ -2248,6 +2292,14 @@ struct ServersView: View {
                                         }
                                     }
                                     .swipeActions(edge: .trailing) {
+                                        if item.protocolName == "openflux" {
+                                            Button {
+                                                openFluxDetail = item
+                                            } label: {
+                                                Label("Подробно", systemImage: "info.circle")
+                                            }
+                                            .tint(.mint)
+                                        }
                                         Button {
                                             vm.pingServer(item)
                                         } label: {
@@ -2260,6 +2312,13 @@ struct ServersView: View {
                                             vm.pingServer(item)
                                         } label: {
                                             Label("Проверить пинг", systemImage: "antenna.radiowaves.left.and.right")
+                                        }
+                                        if item.protocolName == "openflux" {
+                                            Button {
+                                                openFluxDetail = item
+                                            } label: {
+                                                Label("Подробно", systemImage: "info.circle")
+                                            }
                                         }
                                         if item.subID == VM.manualSubID {
                                             Button(role: .destructive) {
@@ -2369,12 +2428,16 @@ struct ServersView: View {
                     showQRScan = false
                 }
             }
+            .sheet(item: $openFluxDetail) { server in
+                OpenFluxDetailView(server: server)
+                    .environmentObject(vm)
+            }
         }
     }
 
     /// Схемы share-ссылок для поля ввода и вставки из буфера (единый список,
     /// чтобы диспетчеризация и paste не расходились).
-    private static let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://", "naive://", "naive+https://", "mieru://", "mierus://", "vpn://"]
+    private static let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://", "naive://", "naive+https://", "mieru://", "mierus://", "vpn://", "openflux://"]
 
     /// Диспетчеризация поля ввода: share-ссылка -> «Вручную», http(s) -> подписка
     private func addSubscriptionFromField() {
@@ -2390,7 +2453,7 @@ struct ServersView: View {
                 newSubURL = ""
             }
         } else {
-            vm.errorText = "Введите URL подписки или ссылку сервера (vless://, naive+https://, mierus://, vpn://…)"
+            vm.errorText = "Введите URL подписки или ссылку сервера (vless://, naive+https://, mierus://, vpn://, openflux://…)"
         }
     }
 

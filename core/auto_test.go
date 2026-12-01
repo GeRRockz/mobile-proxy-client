@@ -195,8 +195,8 @@ func TestAutoAdaptersRestartCycle(t *testing.T) {
 		}
 		mieruMu.Unlock()
 		awgMu.Lock()
-		if awgListener != nil {
-			addrs = append(addrs, awgListener.Addr().String())
+		if awgSrv != nil {
+			addrs = append(addrs, awgSrv.addr())
 		}
 		awgMu.Unlock()
 		if len(addrs) != len(adapters) {
@@ -220,7 +220,7 @@ func TestAutoAdaptersRestartCycle(t *testing.T) {
 		mieruAlive := mieruListener != nil
 		mieruMu.Unlock()
 		awgMu.Lock()
-		awgAlive := awgListener != nil
+		awgAlive := awgSrv != nil
 		awgMu.Unlock()
 		if naiveAlive || mieruAlive || awgAlive {
 			t.Fatalf("cycle %d: адаптеры не погашены после stopXray", cycle)

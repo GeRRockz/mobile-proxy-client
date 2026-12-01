@@ -17,6 +17,9 @@ import Foundation
 ///   {"mieru":{"url":...}} вместо outbound)
 /// - vpn:// (Amnezia, base64url(qCompress(JSON))) — профиль AmneziaWG
 ///   (parseAwgLink, обёртка {"awg":{"url":...}} вместо outbound)
+/// - openflux://v1/<payload> (base64url(raw-deflate(JSON))) — профиль
+///   OpenFlux (parseOpenFluxLink, обёртка {"openflux":{"url":...}} вместо
+///   outbound; payload не декодируется)
 ///
 /// Имя сервера: из #fragment (URL-decoded), иначе host.
 enum ShareLinkParser {
@@ -580,6 +583,41 @@ enum ShareLinkParser {
         let wrapper: [String: Any] = [
             "awg": ["url": trimmed],
             "remarks": "AmneziaWG",
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
+              let json = String(data: data, encoding: .utf8)
+        else { return nil }
+        return json
+    }
+
+    // MARK: - openflux://
+
+    /// openflux://v1/<payload> (base64url(raw-deflate(JSON))) ->
+    /// JSON-обёртка профиля openflux: {"openflux":{"url":...},"remarks":name}.
+    /// Payload НЕ декодируем на Swift (base64+deflate+валидация — ядро,
+    /// openfluxLinkConfig), имя из payload не извлечь: дефолт "OpenFlux",
+    /// заданный #fragment (percent-decoded) переопределяет. Fragment
+    /// срезается ДО сохранения — как у mieru://, "#..." в payload сломал
+    /// бы декод в ядре. nil — не openflux-ссылка.
+    static func parseOpenFluxLink(_ link: String) -> String? {
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("openflux://") else { return nil }
+
+        var urlPart = trimmed
+        var name = "OpenFlux"
+        if let hash = urlPart.range(of: "#") {
+            let fragment = String(urlPart[hash.upperBound...])
+            urlPart = String(urlPart[..<hash.lowerBound])
+            if let decoded = fragment.removingPercentEncoding, !decoded.isEmpty {
+                name = decoded
+            } else if !fragment.isEmpty {
+                name = fragment
+            }
+        }
+
+        let wrapper: [String: Any] = [
+            "openflux": ["url": urlPart],
+            "remarks": name,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
               let json = String(data: data, encoding: .utf8)

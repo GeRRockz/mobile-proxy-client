@@ -71,7 +71,8 @@ func naiveStart(cfgJSON string) (string, error) {
 	}
 
 	naiveConfig = &cfg
-	stopSignalChan = make(chan struct{})
+	stopSignal := make(chan struct{})
+	stopSignalChan = stopSignal
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -79,12 +80,14 @@ func naiveStart(cfgJSON string) (string, error) {
 	}
 	naiveListener = ln
 
-	go func() {
+	// listener и stop-канал — параметрами гороутине (как в socks5Server.serve
+	// и mieru): она может получить управление уже после naiveStop
+	go func(ln net.Listener, stop <-chan struct{}) {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				select {
-				case <-stopSignalChan:
+				case <-stop:
 					return
 				default:
 					continue
@@ -92,14 +95,9 @@ func naiveStart(cfgJSON string) (string, error) {
 			}
 			go handleSocks5(conn)
 		}
-	}()
+	}(ln, stopSignal)
 
 	return ln.Addr().(*net.TCPAddr).String(), nil
-}
-
-func socksReply(code byte) []byte {
-	// VER=5, REP=code, RSV=0, ATYP=IPv4, BND 0.0.0.0:0
-	return []byte{0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
 }
 
 func handleSocks5(conn net.Conn) {
@@ -402,7 +400,10 @@ func naiveStop() {
 		naivePool = nil
 	}
 	naiveListener = nil
-	stopSignalChan = make(chan struct{})
+	if stopSignalChan != nil {
+		close(stopSignalChan)
+		stopSignalChan = nil
+	}
 }
 
 // naiveTunnelWrapper — JSON-обёртка профиля naive: {"naive":{...},"remarks":name}.
@@ -421,6 +422,8 @@ type naiveTunnelWrapper struct {
 //export startNaiveTunnel
 func startNaiveTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
 	ret = nil
+	ret = nil
+	applyCoreMemLimits() // лимиты памяти — до build/хендшейка (scrypt) и Xray
 	defer func() {
 		if r := recover(); r != nil {
 			logPanic("startNaiveTunnel", r)

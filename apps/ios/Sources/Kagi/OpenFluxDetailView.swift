@@ -1,0 +1,478 @@
+import SwiftUI
+
+@MainActor
+final class OpenFluxDetailModel: ObservableObject {
+    @Published var status: OpenFluxStatus?
+    @Published var entries: [OpenFluxLogEntry] = []
+    @Published var exitIP: OpenFluxExitIP?
+    @Published var exitIPError: String?
+    @Published var exitIPRefreshing = false
+    @Published var unreachable = false
+
+    private var logCursor = 0
+    private var runID: String?
+    private var pollTask: Task<Void, Never>?
+    private var exitIPTask: Task<Void, Never>?
+
+    func start() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.pollOnce()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    func stop() {
+        pollTask?.cancel()
+        pollTask = nil
+        exitIPTask?.cancel()
+        exitIPTask = nil
+    }
+
+    private func pollOnce() async {
+        guard let status = await OpenFluxStatusClient.status() else {
+            unreachable = true
+            return
+        }
+        unreachable = false
+        self.status = status
+        if let ip = status.exitIP {
+            exitIP = ip
+        }
+        // Перезапуск адаптера: журнал начался заново — сбрасываем курсор
+        if let run = status.startedAt, run != runID {
+            runID = run
+            logCursor = 0
+            entries = []
+        }
+        if let response = await OpenFluxStatusClient.log(since: logCursor) {
+            if let list = response.entries, !list.isEmpty {
+                entries.append(contentsOf: list)
+                if entries.count > 200 {
+                    entries.removeFirst(entries.count - 200)
+                }
+            }
+            if let next = response.next {
+                logCursor = max(logCursor, next)
+            }
+        }
+    }
+
+    /// POST /openflux/exit-ip + опрос результата до inProgress=false (таймаут ~15с)
+    func refreshExitIP() {
+        guard !exitIPRefreshing else { return }
+        exitIPRefreshing = true
+        exitIPError = nil
+        exitIPTask = Task { [weak self] in
+            defer { self?.exitIPRefreshing = false }
+            let started = await OpenFluxStatusClient.refreshExitIP()
+            guard started else {
+                self?.exitIPError = "Замер не запущен: VPN не подключён или адаптер не отвечает"
+                return
+            }
+            for _ in 0..<10 {
+                if Task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if Task.isCancelled { return }
+                if let result = await OpenFluxStatusClient.exitIP() {
+                    self?.exitIP = result
+                    if result.inProgress != true { return }
+                }
+            }
+            self?.exitIPError = "Замер не завершился (таймаут)"
+        }
+    }
+}
+
+struct OpenFluxDetailView: View {
+    @EnvironmentObject private var vm: VM
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @StateObject private var model = OpenFluxDetailModel()
+    let server: ServerItem
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if vm.isConnected {
+                    liveContent
+                } else if vm.isTransitioning {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        Text("VPN подключается…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 120)
+                } else {
+                    offContent
+                }
+            }
+            .navigationTitle(server.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+        }
+        .onAppear { syncPolling() }
+        .onDisappear { model.stop() }
+        .onChange(of: vm.vpnStatus) { _, _ in syncPolling() }
+    }
+
+    private func syncPolling() {
+        if vm.isConnected {
+            model.start()
+        } else {
+            model.stop()
+        }
+    }
+
+    private var offContent: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "wifi.slash")
+                .font(.system(size: 40))
+                .foregroundStyle(.secondary)
+            Text("VPN выключен")
+                .font(.headline)
+            Text("Статус носителей, капча и exit IP доступны только при подключённом VPN. Подключитесь к этому серверу на главной вкладке.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+        }
+        .padding(.vertical, 120)
+    }
+
+    private var liveContent: some View {
+        List {
+            stateSection
+            carriersSection
+            if let captcha = model.status?.captcha {
+                captchaSection(captcha)
+            }
+            exitIPSection
+            logSection
+        }
+    }
+
+    private var stateSection: some View {
+        Section("Состояние") {
+            if let status = model.status {
+                HStack {
+                    Circle()
+                        .fill(Self.stateColor(status.state))
+                        .frame(width: 10, height: 10)
+                    Text(Self.stateText(status.state))
+                    Spacer()
+                    if let since = Self.shortTime(status.stateSince) {
+                        Text("с \(since)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let error = status.error, !error.isEmpty {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+                if let session = status.session {
+                    if let transport = session.activeTransport, !transport.isEmpty {
+                        LabeledContent("Транспорт", value: transport)
+                    }
+                    if let mode = session.mode, !mode.isEmpty {
+                        LabeledContent("Режим", value: mode == "session" ? "сессия" : "классический")
+                    }
+                    if let live = session.liveTransports, !live.isEmpty {
+                        LabeledContent("Доступны", value: live.joined(separator: ", "))
+                    }
+                } else if status.state != "stopped" {
+                    LabeledContent("Сессия", value: "нет")
+                }
+                if let handshake = status.handshake {
+                    LabeledContent("Handshake", value: Self.handshakeText(handshake))
+                }
+                if let stats = status.session?.stats {
+                    let sent = Self.bytesText(stats.bytesSent ?? 0)
+                    let received = Self.bytesText(stats.bytesReceived ?? 0)
+                    LabeledContent("Трафик", value: "↑ \(sent) · ↓ \(received)")
+                    if let reconnects = stats.reconnects, reconnects > 0 {
+                        LabeledContent("Реконнекты", value: "\(reconnects)")
+                    }
+                }
+                if let socks = status.socksAddr, !socks.isEmpty {
+                    LabeledContent("SOCKS", value: socks)
+                        .font(.system(.footnote, design: .monospaced))
+                }
+            } else if model.unreachable {
+                Text("Расширение не отвечает (диагностический сервер 127.0.0.1:19777)")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Загрузка статуса…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var carriersSection: some View {
+        Section("Носители") {
+            if let carriers = model.status?.carriers, !carriers.isEmpty {
+                ForEach(carriers) { carrier in
+                    CarrierRow(carrier: carrier)
+                }
+            } else if model.status != nil {
+                Text("Нет данных о носителях")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("…")
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private func captchaSection(_ captcha: OpenFluxCaptcha) -> some View {
+        Section {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .foregroundStyle(.orange)
+                Text(captcha.reason == "login"
+                     ? "Носитель \(captcha.carrier ?? "—") требует вход в аккаунт"
+                     : "Носитель \(captcha.carrier ?? "—") требует капчу")
+                    .font(.subheadline.weight(.medium))
+            }
+            if let url = captcha.url, let parsed = URL(string: url) {
+                Text(url)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                HStack(spacing: 12) {
+                    Button {
+                        openURL(parsed)
+                    } label: {
+                        Label("Открыть", systemImage: "safari")
+                    }
+                    Button {
+                        UIPasteboard.general.string = url
+                    } label: {
+                        Label("Копировать", systemImage: "doc.on.doc")
+                    }
+                    Spacer()
+                }
+                .buttonStyle(.bordered)
+                Text("Автоматическая передача cookies появится в следующих версиях: пока пройдите проверку в Safari вручную")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Требуется проверка")
+        }
+    }
+
+    private var exitIPValue: String {
+        guard let ip = model.exitIP?.ip, !ip.isEmpty else { return "—" }
+        return ip
+    }
+
+    private var exitIPSection: some View {
+        Section("Exit IP") {
+            LabeledContent("IP", value: exitIPValue)
+                .font(.system(.footnote, design: .monospaced))
+            if let ip = model.exitIP, exitIPValue != "—", let time = Self.shortTime(ip.time) {
+                LabeledContent("Замер", value: time)
+            }
+            if let error = model.exitIP?.error, !error.isEmpty {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+            Button {
+                model.refreshExitIP()
+            } label: {
+                if model.exitIPRefreshing {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Измерение…")
+                    }
+                } else {
+                    Label("Обновить", systemImage: "arrow.clockwise")
+                }
+            }
+            .disabled(model.exitIPRefreshing)
+            if let error = model.exitIPError {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+            Text("Запрос идёт через туннель OpenFlux и может занять несколько секунд")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var logSection: some View {
+        Section("События") {
+            if model.entries.isEmpty {
+                Text(model.status == nil ? "…" : "Пока нет записей")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(model.entries) { entry in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            if let time = Self.shortTime(entry.time) {
+                                Text(time)
+                            }
+                            Text(entry.event ?? "")
+                            if let carrier = entry.carrier, !carrier.isEmpty {
+                                Text("· \(carrier)")
+                            }
+                            Spacer()
+                        }
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        Text(entry.message ?? "")
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 1)
+                }
+            }
+        }
+    }
+
+    static func handshakeText(_ handshake: OpenFluxHandshake) -> String {
+        guard handshake.ok == true else { return "не завершён" }
+        var text = handshake.ms.map { "\($0) мс" } ?? "ок"
+        if let at = shortTime(handshake.at) {
+            text += " · \(at)"
+        }
+        return text
+    }
+
+    static func stateText(_ state: String?) -> String {
+        switch state {
+        case "connected": return "Подключено"
+        case "connecting": return "Подключение…"
+        case "degraded": return "Туннель работает, носители не отвечают"
+        case "failed": return "Ошибка: VPN остановлен"
+        case "stopped": return "Остановлен"
+        default: return state ?? "—"
+        }
+    }
+
+    static func stateColor(_ state: String?) -> Color {
+        switch state {
+        case "connected": return Theme.connected
+        case "connecting": return Theme.transitioning
+        case "degraded": return .orange
+        case "failed": return .red
+        default: return Theme.disconnected
+        }
+    }
+
+    static func carrierStateColor(_ state: String?) -> Color {
+        switch state {
+        case "up": return Theme.connected
+        case "connecting": return Theme.transitioning
+        case "failed": return .red
+        case "captcha-required": return .purple
+        default: return Theme.disconnected
+        }
+    }
+
+    static func carrierStateText(_ state: String?) -> String {
+        switch state {
+        case "up": return "работает"
+        case "connecting": return "подключение…"
+        case "failed": return "ошибка"
+        case "captcha-required": return "требует капчу"
+        default: return state ?? "—"
+        }
+    }
+
+    static func docStatusText(_ doc: String?) -> String? {
+        switch doc {
+        case nil: return nil
+        case "ok": return "документ: ok"
+        case "captcha": return "документ: captcha"
+        case "unavailable": return "документ: недоступен"
+        case "login": return "документ: требует входа"
+        default: return "документ: \(doc!)"
+        }
+    }
+
+    static func bytesText(_ value: Int) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .memory
+        return formatter.string(fromByteCount: Int64(value))
+    }
+
+    private static let iso = ISO8601DateFormatter()
+    private static let isoFractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter
+    }()
+
+    static func shortTime(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let date = iso.date(from: raw) ?? isoFractional.date(from: raw)
+        guard let date else { return nil }
+        return timeFormatter.string(from: date)
+    }
+}
+
+private struct CarrierRow: View {
+    let carrier: OpenFluxCarrier
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(OpenFluxDetailView.carrierStateColor(carrier.state))
+                    .frame(width: 8, height: 8)
+                Text(carrier.name ?? carrier.type ?? "—")
+                    .font(.subheadline.weight(.medium))
+                Text("p\(carrier.priority ?? 0)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(OpenFluxDetailView.carrierStateText(carrier.state))
+                    .font(.caption)
+                    .foregroundStyle(OpenFluxDetailView.carrierStateColor(carrier.state))
+                if let updated = OpenFluxDetailView.shortTime(carrier.updated) {
+                    Text(updated)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            if let error = carrier.error, !error.isEmpty {
+                Text("\(error)\(carrier.errorType.map { " (\($0))" } ?? "")")
+                    .font(.caption)
+                    .foregroundStyle(.red.opacity(0.8))
+                    .lineLimit(2)
+            }
+            if let doc = OpenFluxDetailView.docStatusText(carrier.docStatus) {
+                Text(doc)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}

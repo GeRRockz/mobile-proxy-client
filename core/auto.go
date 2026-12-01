@@ -14,9 +14,10 @@ import (
 )
 
 // autoAdapterSpec — элемент "adapters" payload авто-туннеля: тип адаптера
-// и его конфиг (секция, которую принимают naiveStart/mieruStart/awgStart).
+// и его конфиг (секция, которую принимают naiveStart/mieruStart/awgStart/
+// openfluxStart).
 type autoAdapterSpec struct {
-	Type   string          `json:"type"`   // "naive" | "mieru" | "awg"
+	Type   string          `json:"type"`   // "naive" | "mieru" | "awg" | "openflux"
 	Config json.RawMessage `json:"config"` // JSON секции адаптера
 }
 
@@ -28,9 +29,9 @@ type autoTunnelPayload struct {
 	Xray       json.RawMessage   `json:"xray"`
 }
 
-// assembleAutoConfig стартует адаптеры payload (naive/mieru/awg, по одному
-// инстансу каждого типа — адаптеры синглтоны в ядре) и дописывает их локальные
-// SOCKS5 в Xray-конфиг как outbound'ы BALANCE-A<i> (i с 1, по порядку
+// assembleAutoConfig стартует адаптеры payload (naive/mieru/awg/openflux, по
+// одному инстансу каждого типа — адаптеры синглтоны в ядре) и дописывает их
+// локальные SOCKS5 в Xray-конфиг как outbound'ы BALANCE-A<i> (i с 1, по порядку
 // adapters). Xray НЕ запускает — возвращает объединённый конфиг для
 // startXrayInternal. При ошибке после старта адаптеров гасит всё через
 // stopXray (он гасит и адаптеры, и Xray-инстанс).
@@ -50,7 +51,7 @@ func assembleAutoConfig(payloadJSON string) (string, error) {
 	seen := make(map[string]bool)
 	for _, a := range payload.Adapters {
 		switch a.Type {
-		case "naive", "mieru", "awg":
+		case "naive", "mieru", "awg", "openflux":
 			if seen[a.Type] {
 				return "", fmt.Errorf("duplicate adapter type %q", a.Type)
 			}
@@ -76,6 +77,17 @@ func assembleAutoConfig(payloadJSON string) (string, error) {
 			addr, err = mieruStart(string(a.Config))
 		case "awg":
 			addr, err = awgStart(string(a.Config))
+		case "openflux":
+			// Фоновая ошибка Session: единственный адаптер — гасим весь
+			// туннель (onFail=stopXray, мёртвый outbound не оставляем);
+			// при других адаптерах в балансире Xray живёт (leastPing сам
+			// обходит мёртвый outbound), состояние — в /openflux/status.
+			// Отложенный старт Xray не нужен: его поднимает startAutoTunnel.
+			if len(payload.Adapters) == 1 {
+				addr, err = openfluxStartEx(string(a.Config), stopXray, nil)
+			} else {
+				addr, err = openfluxStartEx(string(a.Config), nil, nil)
+			}
 		}
 		if err != nil {
 			stopXray()
@@ -120,6 +132,8 @@ func assembleAutoConfig(payloadJSON string) (string, error) {
 //export startAutoTunnel
 func startAutoTunnel(payloadJSON *C.char, errOut **C.char) (ret *C.char) {
 	ret = nil
+	ret = nil
+	applyCoreMemLimits() // лимиты памяти — до build/хендшейка (scrypt) и Xray
 	defer func() {
 		if r := recover(); r != nil {
 			logPanic("startAutoTunnel", r)

@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -36,11 +35,8 @@ import (
 
 // Параметры AWG-адаптера.
 const (
-	awgDefaultMTU     = 1420
-	awgDialTimeout    = 15 * time.Second
-	awgUDPMaxStreams  = 64
-	awgUDPReapPeriod  = 30 * time.Second
-	awgUDPIdleTimeout = 3 * time.Minute
+	awgDefaultMTU  = 1420
+	awgDialTimeout = 15 * time.Second
 )
 
 // AWGLinkConfig — секция "awg" обёртки: {"url":"vpn://..."}.
@@ -490,15 +486,13 @@ func (a *awgInstance) DialUDP(ctx context.Context, host string, port int) (net.C
 	return a.tnet.DialUDP(nil, raddr)
 }
 
-// ---- глобальный адаптер (SOCKS5-фронтенд, зеркало mieru.go) ----
+// ---- глобальный адаптер (SOCKS5-фронтенд — обобщённый socks5Server из
+// socks5.go, backend — сам awgInstance: DialContext/DialUDP) ----
 
 var (
-	awgMu         sync.Mutex
-	awgListener   net.Listener
-	awgConns      = make(map[net.Conn]struct{})
-	awgUDPAssocs  = make(map[*awgUDPAssoc]struct{})
-	awgStopSignal chan struct{}
-	awgInst       *awgInstance
+	awgMu   sync.Mutex
+	awgInst *awgInstance
+	awgSrv  *socks5Server
 )
 
 func awgStart(cfgJSON string) (string, error) {
@@ -518,7 +512,7 @@ func awgStart(cfgJSON string) (string, error) {
 	awgMu.Lock()
 	defer awgMu.Unlock()
 
-	if awgListener != nil {
+	if awgSrv != nil {
 		return "", errors.New("awg already running")
 	}
 
@@ -527,367 +521,28 @@ func awgStart(cfgJSON string) (string, error) {
 		return "", err
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	srv, err := startSocks5Server(inst, awgDialTimeout)
 	if err != nil {
 		inst.Close()
 		return "", fmt.Errorf("listen: %w", err)
 	}
 
-	awgInst = inst
-	awgListener = ln
-	awgStopSignal = make(chan struct{})
-
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				select {
-				case <-awgStopSignal:
-					return
-				default:
-					continue
-				}
-			}
-			go handleAwgSocks5(conn)
-		}
-	}()
-
-	return ln.Addr().(*net.TCPAddr).String(), nil
-}
-
-// handleAwgSocks5 — SOCKS5-фронтенд awg-адаптера: greeting no-auth,
-// CONNECT (TCP через netstack) и UDP ASSOCIATE (awgUDPAssociate).
-func handleAwgSocks5(conn net.Conn) {
-	defer conn.Close()
-
-	// Greeting: VER, NMETHODS, methods...
-	head := make([]byte, 2)
-	if _, err := io.ReadFull(conn, head); err != nil || head[0] != 0x05 {
-		return
-	}
-	methods := make([]byte, int(head[1]))
-	if _, err := io.ReadFull(conn, methods); err != nil {
-		return
-	}
-	noAuth := false
-	for _, m := range methods {
-		if m == 0x00 {
-			noAuth = true
-		}
-	}
-	if !noAuth {
-		conn.Write([]byte{0x05, 0xff})
-		return
-	}
-	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
-		return
-	}
-
-	// Request: VER, CMD, RSV, ATYP, addr..., port...
-	hdr := make([]byte, 4)
-	if _, err := io.ReadFull(conn, hdr); err != nil || hdr[0] != 0x05 {
-		return
-	}
-	host, port, err := readSocksRequestAddr(conn, hdr[3])
-	if err != nil {
-		conn.Write(socksReply(0x08))
-		return
-	}
-
-	awgMu.Lock()
-	inst := awgInst
-	awgMu.Unlock()
-	if inst == nil {
-		conn.Write(socksReply(0x01))
-		return
-	}
-
-	switch hdr[1] {
-	case 0x01: // CONNECT — путь ниже
-	case 0x03: // UDP ASSOCIATE: адрес из запроса игнорируем, dest — в заголовках датаграмм
-		awgUDPAssociate(conn, inst)
-		return
-	default:
-		conn.Write(socksReply(0x07))
-		return
-	}
-
-	dialCtx, cancel := context.WithTimeout(context.Background(), awgDialTimeout)
-	defer cancel()
-	upstream, err := inst.DialContext(dialCtx, host, port)
-	if err != nil {
-		conn.Write(socksReply(0x01))
-		return
-	}
-	defer upstream.Close()
-
-	awgMu.Lock()
-	awgConns[upstream] = struct{}{}
-	awgMu.Unlock()
-	defer func() {
-		awgMu.Lock()
-		delete(awgConns, upstream)
-		awgMu.Unlock()
-	}()
-
-	if _, err := conn.Write(socksReply(0x00)); err != nil {
-		return
-	}
-	errChan := make(chan error, 2)
-	go func() {
-		_, err := io.Copy(upstream, conn)
-		errChan <- err
-	}()
-	go func() {
-		_, err := io.Copy(conn, upstream)
-		errChan <- err
-	}()
-	<-errChan
-}
-
-// ---- UDP ASSOCIATE (демультиплексирование как в mieru, но стрим —
-// нативный датаграммный сокет AWG: голый payload в обе стороны) ----
-
-// awgUDPStream — один датаграммный сокет на один dest UDP-датаграмм
-// (DialUDP по dest из заголовка). lastActivity — unix-время последней
-// датаграммы, его смотрит idle-репер.
-type awgUDPStream struct {
-	conn         net.Conn // *gonet.UDPConn: Read/Write — датаграммы
-	lastActivity atomic.Int64
-}
-
-// awgUDPAssoc — состояние одного SOCKS5 UDP ASSOCIATE (зеркало mieruUDPAssoc).
-type awgUDPAssoc struct {
-	inst       *awgInstance
-	pc         *net.UDPConn
-	mu         sync.Mutex
-	clientAddr net.Addr
-	streams    map[string]*awgUDPStream
-}
-
-// awgUDPAssociate обслуживает SOCKS5 UDP ASSOCIATE (зеркально udpAssociate
-// из mieru.go): локальный UDP-сокет, BND-ответ, демультиплексирование
-// датаграмм по dest на датаграммные сокеты AWG. Control-соединение держим
-// открытым: его закрытие гасит associate со всеми стримами; awgStop гасит
-// через реестр awgUDPAssocs.
-func awgUDPAssociate(conn net.Conn, inst *awgInstance) {
-	defer conn.Close()
-
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{127, 0, 0, 1}})
-	if err != nil {
-		conn.Write(socksReply(0x01))
-		return
-	}
-
-	assoc := &awgUDPAssoc{inst: inst, pc: pc, streams: make(map[string]*awgUDPStream)}
-	awgMu.Lock()
-	awgUDPAssocs[assoc] = struct{}{}
-	awgMu.Unlock()
-	defer func() {
-		awgMu.Lock()
-		delete(awgUDPAssocs, assoc)
-		awgMu.Unlock()
-		assoc.close()
-	}()
-
-	// REP=0, BND = адрес UDP-сокета (реальные IP/порт)
-	local := pc.LocalAddr().(*net.UDPAddr)
-	if _, err := conn.Write(socksUDPReply(0x00, local.IP, local.Port)); err != nil {
-		return
-	}
-
-	// Закрытие control-соединения (клиент погасил туннель) — конец associate.
-	ctrlDone := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(io.Discard, conn)
-		close(ctrlDone)
-	}()
-
-	// Idle-репер: закрывает стримы, молчащие дольше awgUDPIdleTimeout.
-	reapStop := make(chan struct{})
-	go assoc.reaper(reapStop)
-	defer close(reapStop)
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		assoc.serve()
-	}()
-	select {
-	case <-ctrlDone:
-	case <-done:
-	}
-}
-
-// serve — цикл чтения датаграмм из локального сокета (зеркало serve из
-// mieru.go): клиента фиксируем по первой датаграмме, чужие игнорируем;
-// payload (без SOCKS5-заголовка) пишем в сокет стрима этого dest.
-func (a *awgUDPAssoc) serve() {
-	buf := make([]byte, 65536)
-	for {
-		n, raddr, err := a.pc.ReadFrom(buf)
-		if err != nil {
-			return // сокет закрыт (close / awgStop)
-		}
-		a.mu.Lock()
-		if a.clientAddr == nil {
-			a.clientAddr = raddr
-		}
-		clientAddr := a.clientAddr
-		mine := clientAddr.String() == raddr.String()
-		a.mu.Unlock()
-		if !mine {
-			continue
-		}
-
-		host, port, payload, ok := parseSocksUDPDatagram(buf[:n])
-		if !ok {
-			continue // RSV!=0, фрагмент или битый заголовок — молча дроп
-		}
-
-		key := net.JoinHostPort(host, strconv.Itoa(port))
-		a.mu.Lock()
-		stream := a.streams[key]
-		a.mu.Unlock()
-		if stream == nil {
-			if a.streamCount() >= awgUDPMaxStreams {
-				continue // лимит стримов — дроп датаграммы, не ошибка
-			}
-			stream = a.newStream(key, host, port, clientAddr)
-			if stream == nil {
-				continue // сокет не поднялся — дроп
-			}
-		}
-		stream.touch()
-		if _, err := stream.conn.Write(payload); err != nil {
-			a.dropStream(key, stream)
-		}
-	}
-}
-
-func (s *awgUDPStream) touch() {
-	s.lastActivity.Store(time.Now().Unix())
-}
-
-// streamCount — текущее число живых стримов (под мьютексом).
-func (a *awgUDPAssoc) streamCount() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return len(a.streams)
-}
-
-// newStream поднимает датаграммный сокет AWG на dest и гороутину чтения
-// ответов: датаграмма → SOCKS5 UDP-заголовок (dest) → клиенту.
-func (a *awgUDPAssoc) newStream(key, host string, port int, clientAddr net.Addr) *awgUDPStream {
-	ctx, cancel := context.WithTimeout(context.Background(), awgDialTimeout)
-	defer cancel()
-	conn, err := a.inst.DialUDP(ctx, host, port)
-	if err != nil {
-		return nil
-	}
-	stream := &awgUDPStream{conn: conn}
-	stream.touch()
-
-	a.mu.Lock()
-	a.streams[key] = stream
-	a.mu.Unlock()
-
-	go func() {
-		buf := make([]byte, 65536)
-		for {
-			n, err := conn.Read(buf)
-			if err != nil {
-				a.dropStream(key, stream)
-				return
-			}
-			stream.touch()
-			// в AWG UDP нативный: стрим — голые датаграммы, заголовок
-			// SOCKS5 добавляем сами (как ждёт Xray socks-outbound)
-			datagram := append(socksUDPHeader(host, port), buf[:n]...)
-			if _, err := a.pc.WriteTo(datagram, clientAddr); err != nil {
-				a.dropStream(key, stream)
-				return
-			}
-		}
-	}()
-	return stream
-}
-
-// dropStream закрывает и удаляет стрим из карты, если в карте ещё лежит
-// именно он.
-func (a *awgUDPAssoc) dropStream(key string, s *awgUDPStream) {
-	a.mu.Lock()
-	cur, ok := a.streams[key]
-	if ok && cur == s {
-		delete(a.streams, key)
-	}
-	a.mu.Unlock()
-	if ok && cur == s {
-		_ = s.conn.Close()
-	}
-}
-
-// reaper раз в awgUDPReapPeriod закрывает стримы без активности дольше
-// awgUDPIdleTimeout.
-func (a *awgUDPAssoc) reaper(stop <-chan struct{}) {
-	t := time.NewTicker(awgUDPReapPeriod)
-	defer t.Stop()
-	idleSec := int64(awgUDPIdleTimeout / time.Second)
-	for {
-		select {
-		case <-stop:
-			return
-		case now := <-t.C:
-			nowUnix := now.Unix()
-			a.mu.Lock()
-			var stale []*awgUDPStream
-			for key, s := range a.streams {
-				if nowUnix-s.lastActivity.Load() > idleSec {
-					delete(a.streams, key)
-					stale = append(stale, s)
-				}
-			}
-			a.mu.Unlock()
-			for _, s := range stale {
-				_ = s.conn.Close()
-			}
-		}
-	}
-}
-
-// close гасит associate: UDP-сокет (будит serve) и все стримы.
-func (a *awgUDPAssoc) close() {
-	_ = a.pc.Close()
-	a.mu.Lock()
-	streams := a.streams
-	a.streams = make(map[string]*awgUDPStream)
-	a.mu.Unlock()
-	for _, s := range streams {
-		_ = s.conn.Close()
-	}
+	awgInst, awgSrv = inst, srv
+	return srv.addr(), nil
 }
 
 func awgStop() {
 	awgMu.Lock()
 	defer awgMu.Unlock()
 
-	if awgListener != nil {
-		_ = awgListener.Close()
+	if awgSrv != nil {
+		awgSrv.stop()
+		awgSrv = nil
 	}
-	for conn := range awgConns {
-		conn.Close()
-	}
-	awgConns = make(map[net.Conn]struct{})
-	for assoc := range awgUDPAssocs {
-		assoc.close()
-	}
-	awgUDPAssocs = make(map[*awgUDPAssoc]struct{})
 	if awgInst != nil {
 		awgInst.Close()
 		awgInst = nil
 	}
-	awgListener = nil
-	awgStopSignal = make(chan struct{})
 }
 
 // awgTunnelWrapper — JSON-обёртка профиля awg: {"awg":{...},"remarks":name}.
@@ -906,6 +561,8 @@ type awgTunnelWrapper struct {
 //export startAwgTunnel
 func startAwgTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
 	ret = nil
+	ret = nil
+	applyCoreMemLimits() // лимиты памяти — до build/хендшейка (scrypt) и Xray
 	defer func() {
 		if r := recover(); r != nil {
 			logPanic("startAwgTunnel", r)

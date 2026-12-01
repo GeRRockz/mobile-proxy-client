@@ -33,9 +33,24 @@ var (
 // diagServeHTTP — единственный хендлер диагностического сервера:
 // GET /log — хвост журнала, GET /log.old — хвост журнала предыдущего
 // запуска (путь с суффиксом ".log", заменённым на ".old.log" — базовый
-// путь передаётся один, старый файл выводится производным). token
-// обязателен в query и должен совпасть. Прочее — 404.
+// путь передаётся один, старый файл выводится производным).
+// Endpoints OpenFlux-адаптера (тот же token):
+// GET  /openflux/status   — JSON состояния адаптера (состояние, carriers,
+//
+//	captcha, handshake, счётчики);
+//
+// GET  /openflux/log?since=N — redacted-журнал адаптера после курсора N;
+// POST /openflux/exit-ip  — запустить асинхронный запрос exit-IP через
+//
+//	адаптер (SOCKS/gVisor путь);
+//
+// GET  /openflux/exit-ip  — кэшированный результат {ip,time,error}.
+// Прочее — 404.
 func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/openflux/exit-ip" && r.Method == http.MethodPost {
+		diagOpenFluxExitIPPost(w, r)
+		return
+	}
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -46,6 +61,11 @@ func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if r.URL.Query().Get("token") != token || token == "" {
 		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+
+	if strings.HasPrefix(r.URL.Path, "/openflux/") {
+		diagOpenFluxGet(w, r)
 		return
 	}
 
@@ -70,6 +90,38 @@ func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
 		data = data[len(data)-diagTailLimit:]
 	}
 	_, _ = w.Write(data)
+}
+
+// diagOpenFluxExitIPPost — POST /openflux/exit-ip (токен обязателен):
+// запускает асинхронный refresh, ответ 202 {"started":true}.
+func diagOpenFluxExitIPPost(w http.ResponseWriter, r *http.Request) {
+	diagMu.Lock()
+	token := diagToken
+	diagMu.Unlock()
+	if r.URL.Query().Get("token") != token || token == "" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	openfluxExitIPRefresh()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_, _ = w.Write([]byte(`{"started":true}`))
+}
+
+// diagOpenFluxGet — GET /openflux/* (токен уже проверен вызывающим).
+func diagOpenFluxGet(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.URL.Path {
+	case "/openflux/status":
+		_, _ = w.Write(openfluxStatusJSON())
+	case "/openflux/log":
+		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+		_, _ = w.Write(openfluxLogJSON(since))
+	case "/openflux/exit-ip":
+		_, _ = w.Write(openfluxExitIPJSON())
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
 }
 
 // startDiagServerImpl — логика диагностического сервера без cgo (тестируемая

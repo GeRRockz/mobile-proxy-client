@@ -7,7 +7,6 @@ import "C"
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -101,43 +100,6 @@ type mieruUDPTargetAddr struct {
 func (a mieruUDPTargetAddr) Network() string { return "udp" }
 func (a mieruUDPTargetAddr) String() string  { return net.JoinHostPort(a.host, strconv.Itoa(a.port)) }
 
-// readSocksRequestAddr дочитывает после ATYP поле адреса из запроса SOCKS5
-// (CONNECT / UDP ASSOCIATE): host (IP-строка или домен) и порт.
-func readSocksRequestAddr(r io.Reader, atyp byte) (string, int, error) {
-	var host string
-	switch atyp {
-	case 0x01: // IPv4
-		b := make([]byte, 4)
-		if _, err := io.ReadFull(r, b); err != nil {
-			return "", 0, err
-		}
-		host = net.IP(b).String()
-	case 0x03: // Domain
-		lb := make([]byte, 1)
-		if _, err := io.ReadFull(r, lb); err != nil {
-			return "", 0, err
-		}
-		b := make([]byte, int(lb[0]))
-		if _, err := io.ReadFull(r, b); err != nil {
-			return "", 0, err
-		}
-		host = string(b)
-	case 0x04: // IPv6
-		b := make([]byte, 16)
-		if _, err := io.ReadFull(r, b); err != nil {
-			return "", 0, err
-		}
-		host = net.IP(b).String()
-	default:
-		return "", 0, errors.New("invalid socks address type")
-	}
-	pb := make([]byte, 2)
-	if _, err := io.ReadFull(r, pb); err != nil {
-		return "", 0, err
-	}
-	return host, int(binary.BigEndian.Uint16(pb)), nil
-}
-
 func mieruStart(cfgJSON string) (string, error) {
 	var cfg MieruConfig
 	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
@@ -175,14 +137,18 @@ func mieruStart(cfgJSON string) (string, error) {
 
 	mieruClient = c
 	mieruListener = ln
-	mieruStopSignal = make(chan struct{})
+	stopSignal := make(chan struct{})
+	mieruStopSignal = stopSignal
 
-	go func() {
+	// listener и stop-канал — параметрами гороутине: она может получить
+	// управление уже после mieruStop, и чтение полей пакета тогда гоняло
+	// бы nil (как и в socks5Server.serve)
+	go func(ln net.Listener, stop <-chan struct{}) {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				select {
-				case <-mieruStopSignal:
+				case <-stop:
 					return
 				default:
 					continue
@@ -190,7 +156,7 @@ func mieruStart(cfgJSON string) (string, error) {
 			}
 			go handleMieruSocks5(conn)
 		}
-	}()
+	}(ln, stopSignal)
 
 	return ln.Addr().(*net.TCPAddr).String(), nil
 }
@@ -320,82 +286,6 @@ type mieruUDPAssoc struct {
 	mu         sync.Mutex
 	clientAddr net.Addr
 	streams    map[string]*mieruUDPStream
-}
-
-// socksUDPReply — SOCKS5-ответ с реальным BND-адресом (IPv4): VER, REP, RSV,
-// ATYP=IPv4, IP, порт.
-func socksUDPReply(code byte, ip net.IP, port int) []byte {
-	b := make([]byte, 10)
-	b[0], b[1], b[2], b[3] = 0x05, code, 0x00, 0x01
-	copy(b[4:8], ip.To4())
-	binary.BigEndian.PutUint16(b[8:10], uint16(port))
-	return b
-}
-
-// socksUDPHeader строит SOCKS5 UDP-заголовок датаграммы (RSV=0, FRAG=0, ATYP
-// по виду host: IPv4/IPv6/домен, порт) для указанного dest. В рантайме эти
-// заголовки в адаптер приносит Xray (тут они не собираются); используется в
-// тестах для крафта клиентских датаграмм.
-func socksUDPHeader(host string, port int) []byte {
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			b := make([]byte, 10)
-			b[3] = 0x01
-			copy(b[4:8], ip4)
-			binary.BigEndian.PutUint16(b[8:10], uint16(port))
-			return b
-		}
-		b := make([]byte, 22)
-		b[3] = 0x04
-		copy(b[4:20], ip.To16())
-		binary.BigEndian.PutUint16(b[20:22], uint16(port))
-		return b
-	}
-	b := make([]byte, 7+len(host))
-	b[3] = 0x03
-	b[4] = byte(len(host))
-	copy(b[5:], host)
-	binary.BigEndian.PutUint16(b[5+len(host):], uint16(port))
-	return b
-}
-
-// parseSocksUDPDatagram разбирает датаграмму SOCKS5-клиента: RSV(2)=0,
-// FRAG=0 (фрагментированные не поддерживаем — Xray не фрагментирует),
-// ATYP + addr + port, затем payload. Битые и фрагментированные — ok=false
-// (молчаливый дроп в вызывающем коде).
-func parseSocksUDPDatagram(b []byte) (host string, port int, payload []byte, ok bool) {
-	if len(b) < 4 || b[0] != 0 || b[1] != 0 || b[2] != 0 {
-		return "", 0, nil, false
-	}
-	switch b[3] {
-	case 0x01: // IPv4
-		if len(b) < 10 {
-			return "", 0, nil, false
-		}
-		host = net.IP(b[4:8]).String()
-		port = int(binary.BigEndian.Uint16(b[8:10]))
-		return host, port, b[10:], true
-	case 0x03: // Domain
-		if len(b) < 5 {
-			return "", 0, nil, false
-		}
-		l := int(b[4])
-		if len(b) < 7+l {
-			return "", 0, nil, false
-		}
-		host = string(b[5 : 5+l])
-		port = int(binary.BigEndian.Uint16(b[5+l : 7+l]))
-		return host, port, b[7+l:], true
-	case 0x04: // IPv6
-		if len(b) < 22 {
-			return "", 0, nil, false
-		}
-		host = net.IP(b[4:20]).String()
-		port = int(binary.BigEndian.Uint16(b[20:22]))
-		return host, port, b[22:], true
-	default:
-		return "", 0, nil, false
-	}
 }
 
 // udpAssociate обслуживает SOCKS5 UDP ASSOCIATE: поднимает локальный UDP-сокет,
@@ -626,7 +516,10 @@ func mieruStop() {
 		mieruClient = nil
 	}
 	mieruListener = nil
-	mieruStopSignal = make(chan struct{})
+	if mieruStopSignal != nil {
+		close(mieruStopSignal)
+		mieruStopSignal = nil
+	}
 }
 
 // mieruTunnelWrapper — JSON-обёртка профиля mieru: {"mieru":{...},"remarks":name}.
@@ -645,6 +538,8 @@ type mieruTunnelWrapper struct {
 //export startMieruTunnel
 func startMieruTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
 	ret = nil
+	ret = nil
+	applyCoreMemLimits() // лимиты памяти — до build/хендшейка (scrypt) и Xray
 	defer func() {
 		if r := recover(); r != nil {
 			logPanic("startMieruTunnel", r)
