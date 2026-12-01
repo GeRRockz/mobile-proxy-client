@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -1647,6 +1648,7 @@ func TestOpenFluxSubmitCookies(t *testing.T) {
 	if _, err := openfluxStart(string(cfgJSON)); err != nil {
 		t.Fatalf("openfluxStart: %v", err)
 	}
+	defer openfluxStop() // страховка: любые падения ниже не текут адаптером
 	openfluxWaitState(t, ofStateConnected, 15*time.Second)
 
 	// неизвестный носитель → ошибка
@@ -1689,14 +1691,25 @@ func TestOpenFluxSubmitCookies(t *testing.T) {
 	// redaction: значения не в статусе и не в логе
 	statusBlob := string(openfluxStatusJSON())
 	logBlob := string(openfluxLogJSON(0))
+
+	// формат времени — RFC3339 с зоной (Swift-сторона должна парсить,
+	// не показывать строку как есть)
+	if m := regexp.MustCompile(`"cookiesAt":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})"`).FindString(statusBlob); m == "" {
+		t.Fatalf("cookiesAt is not RFC3339 with zone: %s", statusBlob)
+	}
 	for _, blob := range []string{statusBlob, logBlob} {
 		if strings.Contains(blob, cookieVal) {
 			t.Fatal("cookie value leaked into adapter output")
 		}
 	}
 	// факт приёма — в логе
-	if !strings.Contains(logBlob, "cookies applied (2 cookies)") {
+	if !strings.Contains(logBlob, "cookies applied locally (2 cookies)") {
 		t.Fatalf("log has no cookies-applied event: %s", logBlob)
+	}
+	// exit-предложение зафиксировано (успех или не-фатальная ошибка —
+	// зависит от состояния control-канала)
+	if !strings.Contains(logBlob, "exit") {
+		t.Fatalf("log has no exit-offer fact: %s", logBlob)
 	}
 
 	// store-файл пережил рестарт адаптера: hasCookies у нового инстанса
@@ -2057,15 +2070,14 @@ func TestOpenFluxCarrierNotConnectedTimeout(t *testing.T) {
 		t.Fatal("stuckConnecting must be false while swap is scheduled")
 	}
 
-	// лимит циклов: парковка
-	for i := 0; i < openfluxMaxSwapFails; i++ {
-		w.mu.Lock()
-		w.lastStartOK = time.Now().Add(-time.Hour) // снова «не подключился»
-		w.needsSwap = false
-		w.mu.Unlock()
-		if w.markNotConnected() && i == openfluxMaxSwapFails-1 {
-			t.Fatal("cycle limit not enforced")
-		}
+	// лимит циклов: ОДНА автопопытка перезапуска (maxSwapFails=1), вторая
+	// «не подключилась» — парковка до ручного retry
+	w.mu.Lock()
+	w.lastStartOK = time.Now().Add(-time.Hour) // снова «не подключился»
+	w.needsSwap = false
+	w.mu.Unlock()
+	if w.markNotConnected() {
+		t.Fatal("cycle limit not enforced after one auto-restart")
 	}
 	parked, reason, _, _ := w.parkState()
 	if !parked || !strings.Contains(reason, "manual retry") {
@@ -2159,5 +2171,63 @@ func openfluxWaitStateless(t *testing.T, sess *transport.Session, want bool) {
 			t.Fatalf("session IsConnected = %v, want %v", !want, want)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestOpenFluxCaptchaScope: captcha-блок размечает источник — exit
+// (AuthRequired от ноды, приоритет) или local; вычисленный из носителей —
+// local.
+func TestOpenFluxCaptchaScope(t *testing.T) {
+	openfluxMu.Lock()
+	a := &openfluxAdapter{
+		carrierOrder: []string{"vyandex"},
+		carriers: map[string]*openfluxCarrierStatus{
+			"vyandex": {Name: "vyandex", State: ofCarrierParked, ErrorType: "captcha",
+				URL: "https://doc.example/doc", Updated: time.Now()},
+		},
+		secret: openfluxTestSecret,
+	}
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = nil
+		openfluxMu.Unlock()
+	}()
+
+	var st struct {
+		Captcha *struct {
+			Scope   string `json:"scope"`
+			Carrier string `json:"carrier"`
+		} `json:"captcha"`
+	}
+
+	// только вычисленный из носителей — local
+	if err := json.Unmarshal(openfluxStatusJSON(), &st); err != nil {
+		t.Fatalf("status json: %v", err)
+	}
+	if st.Captcha == nil || st.Captcha.Scope != "local" {
+		t.Fatalf("captcha = %+v, want computed local", st.Captcha)
+	}
+
+	// локальный notifier-event — local
+	a.mu.Lock()
+	a.captcha = &openfluxCaptchaStatus{Scope: "local", Carrier: "vyandex", Reason: "smartcaptcha", Time: time.Now()}
+	a.mu.Unlock()
+	st.Captcha = nil
+	_ = json.Unmarshal(openfluxStatusJSON(), &st)
+	if st.Captcha == nil || st.Captcha.Scope != "local" {
+		t.Fatalf("captcha = %+v, want local notifier event", st.Captcha)
+	}
+
+	// AuthRequired от exit — приоритет над локальным
+	a.mu.Lock()
+	a.exitAuth = &openfluxCaptchaStatus{Scope: "exit", Carrier: "vyandex",
+		URL: "https://docs.yandex.ru/edit/d/x", Reason: "login", Time: time.Now()}
+	a.mu.Unlock()
+	st.Captcha = nil
+	_ = json.Unmarshal(openfluxStatusJSON(), &st)
+	if st.Captcha == nil || st.Captcha.Scope != "exit" || st.Captcha.Carrier != "vyandex" {
+		t.Fatalf("captcha = %+v, want exit-scope priority", st.Captcha)
 	}
 }

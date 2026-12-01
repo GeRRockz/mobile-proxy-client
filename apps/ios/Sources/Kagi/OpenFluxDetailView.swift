@@ -8,6 +8,8 @@ final class OpenFluxDetailModel: ObservableObject {
     @Published var exitIPError: String?
     @Published var exitIPRefreshing = false
     @Published var unreachable = false
+    @Published var retryingCarriers: Set<String> = []
+    @Published var retryErrors: [String: String] = [:]
 
     private var logCursor = 0
     private var runID: String?
@@ -60,9 +62,26 @@ final class OpenFluxDetailModel: ObservableObject {
         }
     }
 
+    /// POST /openflux/retry для одного носителя (type) или всех (nil);
+    /// состояние — по ключу type, ошибка 400 показывается под строкой
+    func retry(carrier type: String?) {
+        let key = type ?? ""
+        guard !retryingCarriers.contains(key) else { return }
+        retryingCarriers.insert(key)
+        retryErrors[key] = nil
+        Task { [weak self] in
+            let result = await OpenFluxStatusClient.retry(carrier: type)
+            self?.retryingCarriers.remove(key)
+            if let error = result?.error, !error.isEmpty {
+                self?.retryErrors[key] = error
+            } else if result == nil {
+                self?.retryErrors[key] = "Расширение не отвечает"
+            }
+        }
+    }
+
     /// POST /openflux/exit-ip + опрос результата до inProgress=false (таймаут ~15с)
-    func refreshExitIP() {
-        guard !exitIPRefreshing else { return }
+    func refreshExitIP() {        guard !exitIPRefreshing else { return }
         exitIPRefreshing = true
         exitIPError = nil
         exitIPTask = Task { [weak self] in
@@ -182,11 +201,11 @@ struct OpenFluxDetailView: View {
     }
 
     private func retryCarrier(_ carrier: OpenFluxCarrier) {
-        Task { _ = await OpenFluxStatusClient.retry(carrier: carrier.type) }
+        model.retry(carrier: carrier.type)
     }
 
     private func retryAll() {
-        Task { _ = await OpenFluxStatusClient.retry(carrier: nil) }
+        model.retry(carrier: nil)
     }
 
     private var liveContent: some View {
@@ -300,7 +319,7 @@ struct OpenFluxDetailView: View {
         Section("Носители") {
             if let carriers = model.status?.carriers, !carriers.isEmpty {
                 ForEach(carriers) { carrier in
-                    CarrierRow(carrier: carrier)
+                    CarrierRow(model: model, carrier: carrier)
                         .swipeActions(edge: .trailing) {
                             Button {
                                 retryCarrier(carrier)
@@ -344,6 +363,14 @@ struct OpenFluxDetailView: View {
                     .foregroundStyle(.orange)
                 Text(verificationTitle)
                     .font(.subheadline.weight(.medium))
+            }
+            if model.status?.captcha?.scope == "exit" {
+                Text("Проверка нужна серверу (exit)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("После входа cookies будут переданы ноде, через которую работает туннель")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             if let url = model.status?.captcha?.url, !url.isEmpty {
                 Text(url)
@@ -525,6 +552,7 @@ struct OpenFluxDetailView: View {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
         return formatter
     }()
 
@@ -537,7 +565,10 @@ struct OpenFluxDetailView: View {
 }
 
 private struct CarrierRow: View {
+    @ObservedObject var model: OpenFluxDetailModel
     let carrier: OpenFluxCarrier
+
+    private var retryKey: String { carrier.type ?? "" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -554,17 +585,21 @@ private struct CarrierRow: View {
                 Text(OpenFluxDetailView.carrierStateText(carrier.state))
                     .font(.caption)
                     .foregroundStyle(OpenFluxDetailView.carrierStateColor(carrier.state))
-                if let updated = OpenFluxDetailView.shortTime(carrier.updated) {
-                    Text(updated)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
+                Text(OpenFluxDetailView.shortTime(carrier.updated) ?? "")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                retryButton
             }
             if let error = carrier.error, !error.isEmpty {
                 Text("\(error)\(carrier.errorType.map { " (\($0))" } ?? "")")
                     .font(.caption)
                     .foregroundStyle(.red.opacity(0.8))
                     .lineLimit(2)
+            }
+            if let retryError = model.retryErrors[retryKey] {
+                Text(retryError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
             if carrier.state == "parked",
                let next = OpenFluxDetailView.shortTime(carrier.nextRetryAt)
@@ -587,5 +622,23 @@ private struct CarrierRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private var retryButton: some View {
+        Button {
+            model.retry(carrier: carrier.type)
+        } label: {
+            if model.retryingCarriers.contains(retryKey) {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption)
+                    .foregroundStyle(Theme.accent)
+            }
+        }
+        .buttonStyle(.borderless)
+        .disabled(model.retryingCarriers.contains(retryKey))
+        .accessibilityLabel("Перезапустить носитель")
     }
 }

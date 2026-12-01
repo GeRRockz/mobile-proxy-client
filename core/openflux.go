@@ -92,7 +92,11 @@ var openfluxAttemptTimeout = 60 * time.Second
 // тестов.
 var openfluxNotConnectedTimeout = 2 * time.Minute
 
-const openfluxMaxSwapFails = 3
+// openfluxMaxSwapFails — число АВТОМАТИЧЕСКИХ перезапусков «стартованного,
+// но не подключившегося» носителя: каждый = новый link = новый scrypt
+// 32 МиБ (на устройстве циклы рестартов рвали бюджет памяти). 1 = одна
+// автопопытка, дальше парковка до ручного retry.
+const openfluxMaxSwapFails = 1
 
 // openfluxNextBackoff — расписание сетевого backoff: 0 → 5s → 10 → 20 →
 // 40 → 80 → 160 → 300s → 300s.
@@ -237,7 +241,8 @@ func openfluxClassifyError(text string) (errType, docStatus string) {
 // пинга/тестов: без записи в глобальное состояние).
 type openfluxBuildHooks struct {
 	onCarrierStart func(name string, err error)
-	onCaptcha      func(name, url, reason string)
+	onCaptcha      func(name, url, reason string) // локальная капча
+	onRemoteAuth   func(name, url, reason string) // AuthRequired от exit-ноды
 	// cookieStore/cookieKey: персистентные cookies носителей — jar
 	// применяется ДО старта (UseCookieStore), чтобы рестарт туннеля
 	// подхватил сохранённые cookies яндекса без нового визита в WKWebView.
@@ -447,7 +452,7 @@ func (w *openfluxCarrierWrap) markNotConnected() bool {
 	w.needsSwap = true
 	w.backoff = openfluxNextBackoff(w.backoff)
 	w.nextAt = time.Now().Add(w.backoff)
-	if w.swapFails >= openfluxMaxSwapFails {
+	if w.swapFails > openfluxMaxSwapFails {
 		w.parked = true
 		w.parkReason = "carrier stuck connecting after transport restarts; manual retry needed"
 		w.parkUntil = time.Now().Add(openfluxParkInterval)
@@ -615,11 +620,11 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance
 			hooks.onCaptcha(name, url, reason)
 		}
 	})
-	// AuthRequired от ноды (проверку надо проходить с адреса ноды) —
-	// тем же колбэком
+	// AuthRequired от ноды: проверку надо проходить С АДРЕСА НОДЫ, cookies
+	// нужны exit'у — отдельно от локальных событий (scope "exit")
 	mgr.SetRemoteAuthNotifier(func(name, url, html, reason string) {
-		if hooks != nil && hooks.onCaptcha != nil {
-			hooks.onCaptcha(name, url, reason)
+		if hooks != nil && hooks.onRemoteAuth != nil {
+			hooks.onRemoteAuth(name, url, reason)
 		}
 	})
 
@@ -859,14 +864,24 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 	if err := store.Save(key, jar); err != nil {
 		return 0, false, fmt.Errorf("cookie store: %w", err)
 	}
+	offered, offerErr := false, ""
 
 	if inst != nil {
-		// живая сессия: применяем и снимаем парковку носителя
+		// живая сессия: применяем ЛОКАЛЬНО и снимаем парковку носителя
 		_ = inst.mgr.ApplyCookiesFor(carrier, jar) // обёртка no-op для не-cookie носителей
 		for _, w := range inst.carriers {
 			if w.name == carrier {
 				w.unpark()
 			}
+		}
+		// И ПЕРЕДАЁМ EXIT-НОДЕ (OfferCookies): приватный документ может
+		// открывать нода — её носителю нужны те же cookies. Ошибка
+		// (нет control-канала/пира) не фатальна: локальное применение уже
+		// состоялось, exit повторит AuthRequired.
+		if err := inst.mgr.OfferCookies(carrier, jar); err != nil {
+			offerErr = err.Error()
+		} else {
+			offered = true
 		}
 	}
 
@@ -877,7 +892,16 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 		cs.State = ofCarrierConnecting
 		cs.Error, cs.ErrorType = "", ""
 	}
-	a.openfluxLogLocked("cookies", carrier, fmt.Sprintf("cookies applied (%d cookies)", len(jar)))
+	if a.exitAuth != nil && a.exitAuth.Carrier == carrier {
+		a.exitAuth = nil // cookies переданы ноде
+	}
+	a.openfluxLogLocked("cookies", carrier, fmt.Sprintf("cookies applied locally (%d cookies)", len(jar)))
+	switch {
+	case offered:
+		a.openfluxLogLocked("cookies", carrier, "cookies offered to exit")
+	case offerErr != "":
+		a.openfluxLogLocked("cookies", carrier, "exit offer failed: "+openfluxSanitize(offerErr, a.secret))
+	}
 	a.mu.Unlock()
 
 	if parkedAdapter {
@@ -999,6 +1023,9 @@ const openfluxLogLimit = 200
 // Период опроса состояния (Session.IsConnected + носители).
 const openfluxWatchPeriod = 250 * time.Millisecond
 
+// openfluxMemLogPeriod — период записи памяти в events-лог.
+const openfluxMemLogPeriod = 60 * time.Second
+
 // openfluxLogEntry — запись redacted-журнала адаптера.
 type openfluxLogEntry struct {
 	Cursor  int64     `json:"cursor"`
@@ -1027,7 +1054,11 @@ type openfluxCarrierStatus struct {
 }
 
 // openfluxCaptchaStatus — незакрытая капча/логин-требование.
+// Scope: "local" — наш носитель просит проверку; "exit" — проверку просит
+// носитель ВЫХОДНОЙ ноды (AuthRequired от пира: документ открывает exit,
+// cookies нужны ему, передаём через OfferCookies).
 type openfluxCaptchaStatus struct {
+	Scope   string    `json:"scope"`
 	Carrier string    `json:"carrier"`
 	URL     string    `json:"url"`
 	Reason  string    `json:"reason"`
@@ -1064,8 +1095,9 @@ type openfluxAdapter struct {
 	handshakeDur time.Duration
 
 	carriers     map[string]*openfluxCarrierStatus
-	carrierOrder []string // по приоритету, как в спеках
-	captcha      *openfluxCaptchaStatus
+	carrierOrder []string               // по приоритету, как в спеках
+	captcha      *openfluxCaptchaStatus // локальная капча (notifier)
+	exitAuth     *openfluxCaptchaStatus // AuthRequired от exit-ноды
 
 	inst          *openfluxInstance
 	srv           *socks5Server
@@ -1191,8 +1223,9 @@ func (a *openfluxAdapter) recordCarrierStart(name string, err error) {
 	a.openfluxLogLocked("carrier", name, "start failed: "+c.Error)
 }
 
-// recordCaptcha — из Manager.SetCaptchaNotifier / SetRemoteAuthNotifier.
-// Капча носителя = парковка (гейт обёртки прекратит попытки).
+// recordCaptcha — локальная капча (Manager.SetCaptchaNotifier): наш
+// носитель просит проверку. Капча носителя = парковка (гейт обёртки
+// прекратит попытки).
 func (a *openfluxAdapter) recordCaptcha(name, url, reason string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1208,12 +1241,29 @@ func (a *openfluxAdapter) recordCaptcha(name, url, reason string) {
 	}
 	c.Updated = time.Now()
 	a.captcha = &openfluxCaptchaStatus{
+		Scope:   "local",
 		Carrier: name,
 		URL:     openfluxSanitize(url, a.secret),
 		Reason:  reason,
 		Time:    time.Now(),
 	}
-	a.openfluxLogLocked("captcha", name, "captcha/login required: "+reason)
+	a.openfluxLogLocked("captcha", name, "captcha/login required (local): "+reason)
+}
+
+// recordExitAuth — AuthRequired ОТ ВЫХОДНОЙ НОДЫ (SetRemoteAuthNotifier):
+// документ открывает exit, cookies нужны ЕМУ (передадим через
+// OfferCookies при submit). Локальный носитель не паркуем.
+func (a *openfluxAdapter) recordExitAuth(name, url, reason string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.exitAuth = &openfluxCaptchaStatus{
+		Scope:   "exit",
+		Carrier: name,
+		URL:     openfluxSanitize(url, a.secret),
+		Reason:  reason,
+		Time:    time.Now(),
+	}
+	a.openfluxLogLocked("captcha", name, "exit's carrier needs a check (login/captcha): "+reason)
 }
 
 // revivableParkedLocked — есть ли носитель, запаркованный по captcha/login
@@ -1320,11 +1370,21 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 
 	t := time.NewTicker(openfluxWatchPeriod)
 	defer t.Stop()
+	memEvery := time.NewTicker(openfluxMemLogPeriod)
+	defer memEvery.Stop()
 	for {
 		select {
 		case <-a.stopCh:
 			return
 		case <-t.C:
+		case <-memEvery.C:
+			// память в events-лог: на устройстве по «Событиям» видно,
+			// приближаемся ли к jetsam-порогу (ReadMemStats — вне a.mu)
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			a.logf("memory", "", "heapAlloc=%d MiB heapSys=%d MiB",
+				ms.HeapAlloc/1024/1024, ms.HeapSys/1024/1024)
+			continue
 		}
 		// данные сессии — ВНЕ a.mu (порядок блокировок: sess → adapter)
 		connected := inst.sess.IsConnected()
@@ -1422,6 +1482,7 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 				a.setStateLocked(ofStateConnected, "(recovered, mode "+mode+")")
 			}
 			a.captcha = nil
+			a.exitAuth = nil
 		} else if a.state == ofStateConnected {
 			a.setStateLocked(ofStateDegraded, "(no live carrier)")
 		}
@@ -1515,6 +1576,7 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	hooks := &openfluxBuildHooks{
 		onCarrierStart: a.recordCarrierStart,
 		onCaptcha:      a.recordCaptcha,
+		onRemoteAuth:   a.recordExitAuth,
 		cookieStore:    cookieStore,
 		cookieKey:      openfluxCarrierKey,
 	}
@@ -1629,6 +1691,11 @@ func openfluxStopIfCurrent(a *openfluxAdapter) bool {
 // Очищается, когда носитель ожил (watchLoop чистит errorType) или cookies
 // применены (submit чистит).
 func (a *openfluxAdapter) captchaStatusLocked() *openfluxCaptchaStatus {
+	// приоритет: запрос ОТ EXIT (cookies нужны ноде, юзер должен их
+	// передать) > локальный notifier-event > вычисленный из носителей
+	if a.exitAuth != nil {
+		return a.exitAuth
+	}
 	if a.captcha != nil {
 		return a.captcha
 	}
@@ -1639,6 +1706,7 @@ func (a *openfluxAdapter) captchaStatusLocked() *openfluxCaptchaStatus {
 		}
 		if c.ErrorType == "captcha" || c.ErrorType == "login" {
 			return &openfluxCaptchaStatus{
+				Scope:   "local",
 				Carrier: name,
 				URL:     openfluxSanitize(c.URL, a.secret),
 				Reason:  c.ErrorType,

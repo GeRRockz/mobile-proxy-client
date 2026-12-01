@@ -146,6 +146,7 @@ struct OpenFluxCaptcha: Codable {
     var url: String?
     var reason: String?
     var time: String?
+    var scope: String?
 }
 
 struct OpenFluxExitIP: Codable {
