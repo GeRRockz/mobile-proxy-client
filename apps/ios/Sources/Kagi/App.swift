@@ -1653,7 +1653,10 @@ struct FetchError: Error {
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = "ru.gerrockz.kagi.PacketTunnel"
         proto.serverAddress = name
-        proto.providerConfiguration = ["config": config]
+        // diagToken — токен диагностического HTTP-сервера расширения
+        // (TunnelLogStore): приложение кладёт, расширение использует для
+        // авторизации GET /log
+        proto.providerConfiguration = ["config": config, "diagToken": TunnelLogStore.diagToken]
         mgr.protocolConfiguration = proto
         mgr.localizedDescription = "Kagi"
         mgr.isEnabled = true
@@ -2692,30 +2695,33 @@ struct SettingsView: View {
 
     /// Секция «Диагностика»: журналы stderr туннеля (текущий и предыдущий
     /// запуск) — там видны Go-паники со стеком и маркеры запуска/перезапуска.
-    /// Читаются из App Group; при недоступной App Group — подсказка.
+    /// Чтение — из App Group либо по HTTP от диагностического сервера
+    /// расширения (обход без App Group; VPN должен быть активен).
     private var diagnosticsSection: some View {
         Section("Диагностика") {
-            if TunnelLogStore.appGroupContainer == nil {
-                Text("Журнал недоступен: App Group не работает с текущей подписью")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Button("Журнал туннеля") {
-                    showTunnelLog(title: "Журнал туннеля", url: TunnelLogStore.currentURL)
-                }
-                Button("Журнал туннеля (предыдущий запуск)") {
-                    showTunnelLog(title: "Журнал (предыдущий запуск)", url: TunnelLogStore.previousURL)
-                }
-                Text("Stderr процесса расширения: паники ядра со стеком и маркеры запуска/перезапуска")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            Button("Журнал туннеля") {
+                showTunnelLog(title: "Журнал туннеля", kind: .current)
             }
+            Button("Журнал туннеля (предыдущий запуск)") {
+                showTunnelLog(title: "Журнал (предыдущий запуск)", kind: .previous)
+            }
+            Text("Stderr процесса расширения: паники ядра со стеком и маркеры запуска/перезапуска. Доступен при включённом VPN или из App Group")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
-    /// Открыть журнал в sheet: файл отсутствует/пуст — «Журнал пуст».
-    private func showTunnelLog(title: String, url: URL?) {
-        tunnelLog = TunnelLogPayload(title: title, text: TunnelLogStore.read(url) ?? "Журнал пуст")
+    /// Открыть журнал в sheet: сначала прогресс, затем текст журнала или
+    /// «Журнал недоступен» (и файл, и HTTP не дали данных — VPN не запущен).
+    private func showTunnelLog(title: String, kind: TunnelLogStore.LogKind) {
+        tunnelLog = TunnelLogPayload(title: title, text: "", loading: true)
+        Task {
+            let text = await TunnelLogStore.readLog(kind)
+            tunnelLog = TunnelLogPayload(
+                title: title,
+                text: text ?? "Журнал недоступен: VPN не запущен"
+            )
+        }
     }
 
     var body: some View {
@@ -2836,14 +2842,16 @@ struct SettingsView: View {
 }
 
 /// Payload журнала туннеля для sheet (Identifiable для sheet(item:)).
+/// loading = true — журнал ещё читается (файл/HTTP), sheet показывает прогресс.
 private struct TunnelLogPayload: Identifiable {
     let title: String
-    let text: String
+    var text: String
+    var loading = false
     var id: String { title }
 }
 
-/// Sheet журнала туннеля: текст моноширинно (прокрутка, выделение копированием)
-/// и «Поделиться» (шарит текст целиком).
+/// Sheet журнала туннеля: прогресс при чтении, затем текст моноширинно
+/// (прокрутка, выделение копированием) и «Поделиться» (шарит текст целиком).
 private struct TunnelLogSheet: View {
     let payload: TunnelLogPayload
     @Environment(\.dismiss) private var dismiss
@@ -2851,12 +2859,17 @@ private struct TunnelLogSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(payload.text)
-                    .font(.system(.caption2, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                    .padding(.horizontal)
-                    .padding(.vertical, 8)
+                if payload.loading {
+                    ProgressView("Чтение журнала…")
+                        .padding(.vertical, 120)
+                } else {
+                    Text(payload.text)
+                        .font(.system(.caption2, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(.horizontal)
+                        .padding(.vertical, 8)
+                }
             }
             .navigationTitle(payload.title)
             .navigationBarTitleDisplayMode(.inline)

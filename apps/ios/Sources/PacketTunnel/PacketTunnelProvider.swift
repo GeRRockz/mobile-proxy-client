@@ -33,6 +33,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let iso = ISO8601DateFormatter().string(from: Date())
         fputs("=== tunnel start \(iso) ===\n", stderr)
 
+        // Диагностический HTTP-сервер журнала: приложение забирает журнал с
+        // 127.0.0.1, пока VPN активен (App Group при GBox-подписи недоступна,
+        // sendProviderMessage тоже не работает). Порт 19777 — константа,
+        // общая с приложением. Сервер читает ЛОКАЛЬНЫЙ файл, поэтому работает
+        // и с fallback-путём контейнера расширения. Идемпотентен.
+        startDiagServerCompat()
+
         guard let config = (protocolConfiguration as? NETunnelProviderProtocol)?
             .providerConfiguration?["config"] as? String,
             !config.isEmpty
@@ -292,6 +299,41 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             var len = socklen_t(buf.count)
             let ok = getsockopt(fd, 2, 2, &buf, &len) == 0
             return ok && buf.starts(with: Array(utunPrefix))
+        }
+    }
+
+    /// Порт диагностического HTTP-сервера журнала — общий с приложением
+    /// (TunnelLogStore.diagPort). 19777 выбран как редко занятый.
+    private static let diagServerPort: CInt = 19777
+
+    /// Поднимает диагностический HTTP-сервер ядра (startDiagServer): токен —
+    /// из providerConfiguration["diagToken"] (кладёт приложение), при
+    /// отсутствии генерируем сами и пишем в журнал маркером (приложение его
+    /// не узнает, но след в журнале есть). Ошибку старта — в stderr, не
+    /// роняя startTunnel.
+    private func startDiagServerCompat() {
+        var token = (protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration?["diagToken"] as? String
+        if token == nil {
+            token = UUID().uuidString
+            fputs("diag token (generated, app не передал): \(token!)\n", stderr)
+        }
+        guard let token, let logPath = Self.tunnelStderrURL()?.path else { return }
+        token.withCString { tokenCStr in
+            logPath.withCString { pathCStr in
+                var errOut: UnsafeMutablePointer<CChar>? = nil
+                let res = startDiagServer(
+                    Self.diagServerPort,
+                    UnsafeMutablePointer(mutating: tokenCStr),
+                    UnsafeMutablePointer(mutating: pathCStr),
+                    &errOut
+                )
+                if let res { freeString(res) } // выбранный порт — фиксированный
+                if let errOut {
+                    fputs("diag server error: \(String(cString: errOut))\n", stderr)
+                    freeString(errOut)
+                }
+            }
         }
     }
 
