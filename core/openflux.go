@@ -131,7 +131,7 @@ var openfluxActivateTimeout = 30 * time.Second
 // (⟳ retry из резерва / POST /openflux/activate): экономный цикл НЕ
 // резервирует его, пока он поднимается (комнаты/документ грузятся
 // 10-40 с, раньше эконом-тик возвращал его в резерв). Последний ручной
-// выбор побеждает (единственное manualActive). Var — для тестов.
+// выбор побеждает (единственный слот: switch или warm). Var — для тестов.
 var openfluxManualGrace = 90 * time.Second
 
 // openfluxNextBackoff — расписание сетевого backoff: 0 → 5s → 10 → 20 →
@@ -1178,7 +1178,7 @@ func openfluxRetry(carrier string) error {
 	// grace: экономный цикл не зарезервирует их, пока поднимаются
 	for _, w := range wake {
 		a.mu.Lock()
-		a.setManualActiveLocked(w.name)
+		a.setManualWarmLocked(w.name) // «в тепло»: разбудить, НЕ переключая активного
 		a.mu.Unlock()
 		go func(w *openfluxCarrierWrap) {
 			if err := openfluxAddIfAbsent(inst, w); err != nil {
@@ -1233,7 +1233,7 @@ func openfluxActivate(carrier string) error {
 		}
 	}
 	a.mu.Lock()
-	a.setManualActiveLocked(carrier)
+	a.setManualSwitchLocked(carrier)
 	a.mu.Unlock()
 
 	a.logf("carrier", carrier, "manual activate: %s", carrier)
@@ -1251,7 +1251,7 @@ func openfluxActivate(carrier string) error {
 		for {
 			a.mu.Lock()
 			active := a.activeCarrier
-			manual := a.manualActive
+			manual := a.manualSwitch
 			a.mu.Unlock()
 			if active == carrier {
 				return // switched: прежний активный зарезервирует сам цикл
@@ -1259,8 +1259,8 @@ func openfluxActivate(carrier string) error {
 			if manual != carrier || time.Now().After(deadline) {
 				// цель снята (запарковалась) или таймаут — остаёмся
 				a.mu.Lock()
-				if a.manualActive == carrier {
-					a.manualActive = ""
+				if a.manualSwitch == carrier {
+					a.manualSwitch = ""
 				}
 				a.mu.Unlock()
 				a.logf("carrier", carrier, "manual activate failed: not live within %s", openfluxActivateTimeout)
@@ -1414,9 +1414,17 @@ type openfluxAdapter struct {
 	carrierKeys map[string]string // имя носителя → ключ jar'а в store
 
 	// экономный режим: один живой носитель
-	activeCarrier    string
-	activeDeadSince  time.Time
-	manualActive     string    // ручное пробуждение/переключение: цель (⟳ / activate)
+	activeCarrier   string
+	activeDeadSince time.Time
+	// Ручные выборы носителя. manualSwitch («Переключиться»,
+	// /openflux/activate) — ЯВНАЯ смена активного: при live цели экономный
+	// цикл переключает активность. manualWarm (⟳ retry из резерва) —
+	// «разбудить в тепло»: только grace-защита от повторного
+	// резервирования, БЕЗ претензии на активность (активный остаётся,
+	// пока жив; мёртв — обычный failover может выбрать цель).
+	// Единственный слот: последний ручной выбор побеждает.
+	manualSwitch     string    // /activate: цель явного переключения
+	manualWarm       string    // ⟳ retry: цель «тёплого» пробуждения
 	manualGraceUntil time.Time // grace: до этого времени цель не резервируется
 
 	log        []openfluxLogEntry
@@ -1944,23 +1952,30 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 				}
 				return best
 			}
-			// grace ручного выбора истёк и цель не стала активной —
-			// обычная логика (резерв/фолбэк) дальше действует сама
-			if a.manualActive != "" && a.manualActive != a.activeCarrier &&
-				time.Now().After(a.manualGraceUntil) {
-				a.openfluxLogLocked("carrier", a.manualActive, "manual grace expired")
-				a.manualActive = ""
+			// grace ручного выбора истёк — обычная логика (резерв/
+			// фолбэк) дальше действует сама; manualWarm НЕ переключает
+			// активность — при истёкшем grace без live цель просто
+			// резервируется обратно
+			for _, m := range []string{a.manualSwitch, a.manualWarm} {
+				if m != "" && m != a.activeCarrier && time.Now().After(a.manualGraceUntil) {
+					a.openfluxLogLocked("carrier", m, "manual grace expired")
+					if m == a.manualSwitch {
+						a.manualSwitch = ""
+					} else {
+						a.manualWarm = ""
+					}
+				}
 			}
 			switch {
-			case a.manualActive != "" && a.manualActive != cur:
-				// ручное пробуждение (⟳ из резерва / activate): линк уже
-				// добавлен хендлером; grace защищает от резерва, ждём live
-				// и переключаемся
+			case a.manualSwitch != "" && a.manualSwitch != cur:
+				// ЯВНОЕ переключение (/activate): линк уже добавлен
+				// хендлером; grace защищает от резерва, ждём live и
+				// переключаемся
 				for _, c := range cl {
-					if c.name == a.manualActive {
+					if c.name == a.manualSwitch {
 						if c.parked {
 							// цель запарковалась ошибкой — откат к авто
-							a.manualActive = ""
+							a.manualSwitch = ""
 							a.logf("carrier", c.name, "manual activate aborted: carrier parked")
 						} else if c.up {
 							wakeName = c.name
@@ -1974,8 +1989,11 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 					wakeName, wakeReason = best, "economy: active carrier "+best
 				}
 			case curParked:
-				if cur == a.manualActive {
-					a.manualActive = ""
+				if cur == a.manualSwitch {
+					a.manualSwitch = ""
+				}
+				if cur == a.manualWarm {
+					a.manualWarm = ""
 				}
 				// активный запаркован ошибкой (captcha/login/стрик):
 				// сначала live-кандидат, иначе будим лучший резерв —
@@ -1990,8 +2008,11 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 					a.activeDeadSince = time.Now()
 				}
 				if time.Since(a.activeDeadSince) >= openfluxFailoverTimeout {
-					if cur == a.manualActive {
-						a.manualActive = "" // ручной выбор умер — авто-экономика дальше
+					if cur == a.manualSwitch {
+						a.manualSwitch = "" // ручной выбор умер — авто-экономика дальше
+					}
+					if cur == a.manualWarm {
+						a.manualWarm = ""
 					}
 					// сначала live-кандидат, иначе лучший резерв
 					if best := bestAny(cur, true); best != "" {
@@ -2018,7 +2039,8 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 			// в резерв — все не-активные не-запаркованные (live и
 			// недоподнятые: ретраи зря не жгутся)
 			for _, c := range cl {
-				if c.name != a.activeCarrier && c.name != a.manualActive && !c.parked && !c.reserved {
+				if c.name != a.activeCarrier && c.name != a.manualSwitch &&
+					c.name != a.manualWarm && !c.parked && !c.reserved {
 					reserveNames = append(reserveNames, c.name)
 				}
 			}
@@ -2341,11 +2363,19 @@ func (a *openfluxAdapter) clearExitAuthLocked(name string) {
 	}
 }
 
-// setManualActiveLocked — ручной выбор носителя (⟳ из резерва /
-// activate): цель получает grace (не резервируется, пока поднимается),
-// последний выбор побеждает. Вызывающий держит a.mu.
-func (a *openfluxAdapter) setManualActiveLocked(name string) {
-	a.manualActive = name
+// setManualSwitchLocked — явное переключение (/activate): grace + цель
+// становится активной при live. Вызывающий держит a.mu.
+func (a *openfluxAdapter) setManualSwitchLocked(name string) {
+	a.manualSwitch = name
+	a.manualWarm = ""
+	a.manualGraceUntil = time.Now().Add(openfluxManualGrace)
+}
+
+// setManualWarmLocked — «разбудить в тепло» (⟳ retry из резерва): grace
+// БЕЗ переключения активности. Вызывающий держит a.mu.
+func (a *openfluxAdapter) setManualWarmLocked(name string) {
+	a.manualWarm = name
+	a.manualSwitch = ""
 	a.manualGraceUntil = time.Now().Add(openfluxManualGrace)
 }
 

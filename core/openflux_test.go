@@ -3561,7 +3561,7 @@ func TestOpenFluxActivateEndpoint(t *testing.T) {
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		a.mu.Lock()
-		active, manual := a.activeCarrier, a.manualActive
+		active, manual := a.activeCarrier, a.manualSwitch
 		a.mu.Unlock()
 		if active == "direct-2" && manual == "direct-2" {
 			break
@@ -3630,7 +3630,7 @@ func TestOpenFluxActivateTimeout(t *testing.T) {
 	if err := openfluxActivate("direct-2"); err != nil {
 		t.Fatalf("openfluxActivate: %v", err)
 	}
-	// цель мёртвая: таймаут → manualActive снят, активный не сменился
+	// цель мёртвая: таймаут → manualSwitch снят, активный не сменился
 	var a *openfluxAdapter
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -3638,7 +3638,7 @@ func TestOpenFluxActivateTimeout(t *testing.T) {
 		a = openfluxA
 		openfluxMu.Unlock()
 		a.mu.Lock()
-		manual := a.manualActive
+		manual := a.manualSwitch
 		a.mu.Unlock()
 		if manual == "" {
 			break
@@ -3944,13 +3944,13 @@ func TestOpenFluxRetryGrace(t *testing.T) {
 	// grace: direct-2 (мёртвый, не live) НЕ резервируется 3 с
 	time.Sleep(1500 * time.Millisecond) // середина grace
 	a.mu.Lock()
-	res, manual, graceLeft := a.carriers["direct-2"].State, a.manualActive, a.manualGraceUntil
+	res, manual, graceLeft := a.carriers["direct-2"].State, a.manualWarm, a.manualGraceUntil
 	a.mu.Unlock()
 	if res == ofCarrierReserve {
 		t.Fatal("carrier re-reserved DURING grace")
 	}
 	if manual != "direct-2" || graceLeft.IsZero() {
-		t.Fatalf("manualActive = %q graceUntil zero=%v", manual, graceLeft.IsZero())
+		t.Fatalf("manualWarm = %q graceUntil zero=%v", manual, graceLeft.IsZero())
 	}
 
 	// grace истёк, носитель не live — обычная логика резервит
@@ -3992,21 +3992,38 @@ func TestOpenFluxManualChoiceOverride(t *testing.T) {
 		openfluxMu.Unlock()
 	}()
 
+	// warm, потом switch: switch побеждает, warm снят
 	a.mu.Lock()
-	a.setManualActiveLocked("boards")
+	a.setManualWarmLocked("boards")
 	first := a.manualGraceUntil
 	a.mu.Unlock()
 	time.Sleep(20 * time.Millisecond)
 
 	a.mu.Lock()
-	a.setManualActiveLocked("avito")
-	manual, second := a.manualActive, a.manualGraceUntil
+	a.setManualSwitchLocked("avito")
+	warm, switchTo, second := a.manualWarm, a.manualSwitch, a.manualGraceUntil
 	a.mu.Unlock()
-	if manual != "avito" {
-		t.Fatalf("manualActive = %q, want avito (last choice wins)", manual)
+	if warm != "" {
+		t.Fatalf("manualWarm = %q, want cleared (last choice wins)", warm)
+	}
+	if switchTo != "avito" {
+		t.Fatalf("manualSwitch = %q, want avito", switchTo)
 	}
 	if !second.After(first) {
 		t.Fatalf("grace deadline not refreshed: %v <= %v", second, first)
+	}
+
+	// switch, потом warm: warm побеждает, switch снят
+	time.Sleep(20 * time.Millisecond)
+	a.mu.Lock()
+	a.setManualWarmLocked("boards")
+	warm, switchTo = a.manualWarm, a.manualSwitch
+	a.mu.Unlock()
+	if switchTo != "" {
+		t.Fatalf("manualSwitch = %q, want cleared (last choice wins)", switchTo)
+	}
+	if warm != "boards" {
+		t.Fatalf("manualWarm = %q, want boards", warm)
 	}
 }
 
@@ -4187,5 +4204,165 @@ func TestOpenFluxReserveNoEmptyParens(t *testing.T) {
 			t.Fatalf("no reserve carrier in status: %s", blob)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestOpenFluxRetryWarmNoSwitch: ⟳ retry из резерва = «разбудить в тепло»:
+// носитель поднялся (raw подключён — тот самый сигнал c.up, на котором
+// работает переключение), но активный остался прежним: warm НЕ
+// переключает (переключает только /activate через manualSwitch); в grace
+// цель не резервируется; по истечении grace — обычная экономика (резерв).
+// Нюанс exit-дизайна: второй direct-коннект одного клиента exit держит в
+// adopt-ожидании (takeover только после 25с тишины первого) — raw
+// подключён, но сессией не «слышится»; для семантики warm это неважно
+// (переключение смотрит на c.up, не на heard).
+func TestOpenFluxRetryWarmNoSwitch(t *testing.T) {
+	prev := openfluxManualGrace
+	defer func() { openfluxManualGrace = prev }()
+	openfluxManualGrace = 8 * time.Second
+
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	// ОБА direct на живой exit: разбуженный direct-2 реально подключается
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: dial, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	var a *openfluxAdapter
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a = openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		res := a.carriers["direct-2"].State
+		a.mu.Unlock()
+		if res == ofCarrierReserve {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct-2 not reserved: %q", res)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// ⟳ retry по резервному — «в тепло»
+	if err := openfluxRetry("direct-2"); err != nil {
+		t.Fatalf("openfluxRetry: %v", err)
+	}
+
+	// носитель поднялся (raw подключён, c.up=true — ровно то условие, на
+	// котором manualSwitch переключает) — но активный прежний: warm не
+	// претендует на активность
+	deadline = time.Now().Add(10 * time.Second)
+	var rawUpSeen bool
+	for {
+		inst := a.instSnapshot()
+		if inst == nil {
+			t.Fatal("adapter instance gone")
+		}
+		w2 := inst.findCarrier("direct-2")
+		rawUp := w2 != nil && w2.raw().IsConnected()
+		a.mu.Lock()
+		active, warm, switchTo := a.activeCarrier, a.manualWarm, a.manualSwitch
+		a.mu.Unlock()
+		if rawUp {
+			rawUpSeen = true
+			if active != "direct" {
+				t.Fatalf("warm retry switched active: %q (want direct — no traffic shift)", active)
+			}
+			if switchTo != "" {
+				t.Fatalf("manualSwitch set by warm retry: %q", switchTo)
+			}
+			if warm != "direct-2" {
+				t.Fatalf("manualWarm = %q, want direct-2", warm)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("woken carrier raw not up: active=%q\nlog: %s", active, openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !rawUpSeen {
+		t.Fatal("woken carrier never connected")
+	}
+	// события переключения нет; c.up=true держится несколько тиков
+	// экономики — переключение так и не произошло
+	time.Sleep(1500 * time.Millisecond)
+	a.mu.Lock()
+	active := a.activeCarrier
+	a.mu.Unlock()
+	if active != "direct" {
+		t.Fatalf("economy switched on warm carrier: %q", active)
+	}
+	if strings.Contains(string(openfluxLogJSON(0)), "switched active") {
+		t.Fatalf("warm retry produced a switch event: %s", openfluxLogJSON(0))
+	}
+
+	// в grace носитель НЕ резервируется
+	a.mu.Lock()
+	st := a.carriers["direct-2"].State
+	a.mu.Unlock()
+	if st == ofCarrierReserve {
+		t.Fatal("woken carrier re-reserved DURING grace")
+	}
+
+	// grace истёк (8с) — обычная экономика: не-активный → резерв
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		a.mu.Lock()
+		st = a.carriers["direct-2"].State
+		a.mu.Unlock()
+		if st == ofCarrierReserve {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("carrier not re-reserved after grace: %q", st)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(string(openfluxLogJSON(0)), "manual grace expired") {
+		t.Fatalf("log has no grace-expired event: %s", openfluxLogJSON(0))
+	}
+
+	// activate — по-прежнему ЯВНОЕ переключение (c.up уже true после
+	// будильника; повторный wake идемпотентен)
+	if err := openfluxActivate("direct-2"); err != nil {
+		t.Fatalf("openfluxActivate: %v", err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		a.mu.Lock()
+		active = a.activeCarrier
+		a.mu.Unlock()
+		if active == "direct-2" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("activate did not switch: %q\nlog: %s", active, openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(string(openfluxLogJSON(0)), "switched active") {
+		t.Fatalf("log has no switch event after activate: %s", openfluxLogJSON(0))
 	}
 }

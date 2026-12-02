@@ -336,9 +336,16 @@ struct OpenFluxDetailView: View {
                         .font(.system(.footnote, design: .monospaced))
                 }
             } else if model.unreachable {
-                Text("Расширение не отвечает (диагностический сервер 127.0.0.1:19777)")
-                    .font(.footnote)
-                    .foregroundStyle(.red)
+                if vm.vpnStatus == .connected || vm.vpnStatus == .connecting {
+                    // Система считает VPN включённым, а сервер молчит — аномалия
+                    Text("Расширение не отвечает (диагностический сервер 127.0.0.1:19777)")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                } else {
+                    Text("VPN выключен — подключитесь, чтобы видеть живой статус")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

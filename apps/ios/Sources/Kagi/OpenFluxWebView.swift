@@ -23,6 +23,10 @@ struct OpenFluxAuthSheet: View {
     @State private var savedForLater = false
     /// Подтверждение отправки при пустых cookies («Отправить всё равно»/«Отмена»)
     @State private var confirmEmptySubmit = false
+    /// Навигация WebView: загрузка идёт / последняя ошибка загрузки
+    @State private var loading = false
+    @State private var loadError: String?
+    @State private var reloadToken = 0
 
     var body: some View {
         NavigationStack {
@@ -84,11 +88,54 @@ struct OpenFluxAuthSheet: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
             }
-            YandexWebView(url: startURL, ua: ua) { cookies, hasSession in
-                self.cookieString = cookies
-                self.hasSession = hasSession
+            ZStack {
+                YandexWebView(
+                    url: startURL,
+                    ua: ua,
+                    reloadToken: reloadToken,
+                    onUpdate: { cookies, hasSession in
+                        self.cookieString = cookies
+                        self.hasSession = hasSession
+                    },
+                    onState: { loading, error in
+                        self.loading = loading
+                        self.loadError = error
+                    }
+                )
+                if loading, loadError == nil {
+                    ProgressView()
+                        .padding(12)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .padding(.top, 8)
+                }
+                if let loadError {
+                    loadErrorOverlay(loadError)
+                }
             }
         }
+    }
+
+    private func loadErrorOverlay(_ message: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 32))
+                .foregroundStyle(.secondary)
+            Text("Не удалось загрузить страницу: \(message)")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button {
+                loadError = nil
+                reloadToken += 1
+            } label: {
+                Label("Повторить", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.regularMaterial)
     }
 
     private func resultView(_ result: OpenFluxSubmitResult) -> some View {
@@ -169,10 +216,13 @@ struct OpenFluxAuthSheet: View {
 private struct YandexWebView: UIViewRepresentable {
     let url: URL
     let ua: String?
+    /// Бампается для reload тем же URL (после ошибки загрузки)
+    let reloadToken: Int
     let onUpdate: (String, Bool) -> Void
+    let onState: (Bool, String?) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onUpdate: onUpdate)
+        Coordinator(onUpdate: onUpdate, onState: onState)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -186,15 +236,63 @@ private struct YandexWebView: UIViewRepresentable {
         return web
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        let coordinator = context.coordinator
+        if coordinator.appliedReloadToken != reloadToken {
+            coordinator.appliedReloadToken = reloadToken
+            uiView.load(URLRequest(url: url))
+        }
+    }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKHTTPCookieStoreObserver {
         let onUpdate: (String, Bool) -> Void
+        let onState: (Bool, String?) -> Void
         private var cookieStore: WKHTTPCookieStore?
+        var appliedReloadToken = 0
 
-        init(onUpdate: @escaping (String, Bool) -> Void) {
+        init(
+            onUpdate: @escaping (String, Bool) -> Void,
+            onState: @escaping (Bool, String?) -> Void
+        ) {
             self.onUpdate = onUpdate
+            self.onState = onState
         }
+
+        // MARK: Навигация: индикатор загрузки + ошибка страницы
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            emitState(loading: true, error: nil)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            emitState(loading: false, error: nil)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            handleFailure(error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            handleFailure(error)
+        }
+
+        /// URLError.cancelled (новая навигация перебила старую) — не ошибка
+        private func handleFailure(_ error: Error) {
+            if (error as NSError).code == NSURLErrorCancelled {
+                emitState(loading: false, error: nil)
+            } else {
+                emitState(loading: false, error: error.localizedDescription)
+            }
+        }
+
+        private func emitState(loading: Bool, error: String?) {
+            let onState = self.onState
+            Task { @MainActor in
+                onState(loading, error)
+            }
+        }
+
+        // MARK: Cookies
 
         func observe(store: WKHTTPCookieStore) {
             cookieStore = store
