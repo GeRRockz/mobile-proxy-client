@@ -1738,26 +1738,34 @@ func TestOpenFluxSubmitCookies(t *testing.T) {
 
 	// redaction: значения не в статусе и не в логе
 	statusBlob := string(openfluxStatusJSON())
-	logBlob := string(openfluxLogJSON(0))
 
 	// формат времени — RFC3339 с зоной (Swift-сторона должна парсить,
 	// не показывать строку как есть)
 	if m := regexp.MustCompile(`"cookiesAt":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})"`).FindString(statusBlob); m == "" {
 		t.Fatalf("cookiesAt is not RFC3339 with zone: %s", statusBlob)
 	}
+	// применение — в фоне: ждём фактов в логе (accepted → offered/applied)
+	deadline := time.Now().Add(5 * time.Second)
+	logBlob := string(openfluxLogJSON(0))
+	for {
+		if strings.Contains(logBlob, "cookies applied locally") &&
+			(strings.Contains(logBlob, "cookies offered to exit") || strings.Contains(logBlob, "exit offer failed")) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log has no cookies-applied/exit-offer facts: %s", logBlob)
+		}
+		time.Sleep(50 * time.Millisecond)
+		logBlob = string(openfluxLogJSON(0))
+	}
+	if !strings.Contains(logBlob, "cookies accepted (2 cookies)") {
+		t.Fatalf("log has no cookies-accepted event: %s", logBlob)
+	}
+	// redaction: значения не в статусе и не в логе
 	for _, blob := range []string{statusBlob, logBlob} {
 		if strings.Contains(blob, cookieVal) {
 			t.Fatal("cookie value leaked into adapter output")
 		}
-	}
-	// факт приёма — в логе
-	if !strings.Contains(logBlob, "cookies applied locally (2 cookies)") {
-		t.Fatalf("log has no cookies-applied event: %s", logBlob)
-	}
-	// exit-предложение зафиксировано (успех или не-фатальная ошибка —
-	// зависит от состояния control-канала)
-	if !strings.Contains(logBlob, "exit") {
-		t.Fatalf("log has no exit-offer fact: %s", logBlob)
 	}
 
 	// store-файл пережил рестарт адаптера: hasCookies у нового инстанса
@@ -2431,10 +2439,11 @@ func TestOpenFluxExitAuthSurvivesLocalUp(t *testing.T) {
 	a.exitAuth = &openfluxCaptchaStatus{Scope: "exit", Carrier: "direct", Reason: "login", Time: time.Now()}
 	a.mu.Unlock()
 
+	var stLocal, stExit *openfluxCaptchaStatus
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		a.mu.Lock()
-		stLocal, stExit := a.captcha, a.exitAuth
+		stLocal, stExit = a.captcha, a.exitAuth
 		a.mu.Unlock()
 		if stLocal == nil {
 			if stExit == nil {
@@ -2448,15 +2457,23 @@ func TestOpenFluxExitAuthSurvivesLocalUp(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	// submit с УСПЕШНЫМ offer (loopback-сессия жива): exitAuth снят
+	// submit с УСПЕШНЫМ offer (loopback-сессия жива): exitAuth снят —
+	// применение в фоне, ждём
 	if _, _, err := openfluxSubmitCookies("direct", "Session_id=ok"); err != nil {
 		t.Fatalf("submit: %v", err)
 	}
-	a.mu.Lock()
-	stExit := a.exitAuth
-	a.mu.Unlock()
-	if stExit != nil {
-		t.Fatal("exitAuth not cleared by submit with successful offer")
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		a.mu.Lock()
+		stExit = a.exitAuth
+		a.mu.Unlock()
+		if stExit == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("exitAuth not cleared by submit with successful offer")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -2520,8 +2537,17 @@ func TestOpenFluxSubmitOfferFailKeepsExitAuth(t *testing.T) {
 	if stExit == nil {
 		t.Fatal("exitAuth cleared despite failed offer")
 	}
-	if !strings.Contains(string(openfluxLogJSON(0)), "exit offer failed") {
-		t.Fatalf("log has no offer-failure fact: %s", openfluxLogJSON(0))
+	_ = stExit
+	// offer — в фоне: ждём факт ошибки в логе
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "exit offer failed") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log has no offer-failure fact: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -3981,5 +4007,185 @@ func TestOpenFluxManualChoiceOverride(t *testing.T) {
 	}
 	if !second.After(first) {
 		t.Fatalf("grace deadline not refreshed: %v <= %v", second, first)
+	}
+}
+
+// TestOpenFluxRetryHandlerFastUnderHeavyBuild: POST-хендлеры не блокируются
+// рестартом — build (тяжёлая фабрика, scrypt+GC ~секунды) больше не держит
+// openfluxMu, retry отвечает мгновенно.
+func TestOpenFluxRetryHandlerFastUnderHeavyBuild(t *testing.T) {
+	prevGrace := openfluxManualGrace
+	defer func() { openfluxManualGrace = prevGrace }()
+	openfluxManualGrace = 10 * time.Second
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+
+	// тяжёлая фабрика: каждый raw строится 300 мс (как scrypt+GC)
+	prev := openfluxRegistryNewFn
+	defer func() { openfluxRegistryNewFn = prev }()
+	openfluxRegistryNewFn = func(typ, url string, params map[string]any, opts registry.Options) (transport.Transport, error) {
+		if typ == "direct" {
+			time.Sleep(300 * time.Millisecond)
+			return registry.New(typ, url, params, opts)
+		}
+		time.Sleep(300 * time.Millisecond)
+		return newStubCarrier(nil), nil
+	}
+
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: "127.0.0.1:1", Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	// первый старт
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// рестарт в фоне (build ~секунда с тяжёлой фабрикой): во время него
+	// retry обязан ответить быстро (< 500 мс; раньше openfluxMu держался
+	// весь build — хендлер ждал секунды)
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	a.state = ofStateParked
+	a.mu.Unlock()
+	go a.restartAdapter()
+
+	time.Sleep(50 * time.Millisecond) // рестарт вошёл в build
+	start := time.Now()
+	err = openfluxRetry("")
+	elapsed := time.Since(start)
+	if err != nil && !strings.Contains(err.Error(), "not running") {
+		// допустимо: рестарт уже снёс адаптер — но БЫСТРО, без блокировки
+		t.Fatalf("openfluxRetry error: %v", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("openfluxRetry blocked for %v (want < 500ms) during heavy build", elapsed)
+	}
+	// ждём завершения рестарта, чистим
+	openfluxWaitState(t, ofStateConnected, 25*time.Second)
+	openfluxStop()
+}
+
+// TestOpenFluxBackgroundActivationCompletes: хендлер вернулся мгновенно,
+// фоновая активация реально происходит (тяжёлая фабрика — событие
+// activated приходит позже).
+func TestOpenFluxBackgroundActivationCompletes(t *testing.T) {
+	prevGrace := openfluxManualGrace
+	defer func() { openfluxManualGrace = prevGrace }()
+	openfluxManualGrace = 10 * time.Second
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+
+	prev := openfluxRegistryNewFn
+	defer func() { openfluxRegistryNewFn = prev }()
+	var mu sync.Mutex
+	var boardsCalls int
+	openfluxRegistryNewFn = func(typ, url string, params map[string]any, opts registry.Options) (transport.Transport, error) {
+		if typ == "direct" {
+			return registry.New(typ, url, params, opts)
+		}
+		time.Sleep(200 * time.Millisecond) // тяжёлая деривация raw
+		mu.Lock()
+		boardsCalls++
+		mu.Unlock()
+		return newStubCarrier(nil), nil
+	}
+
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "boards", URL: "https://boards.example/d", Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// retry: хендлер мгновенно, активация — в фоне
+	start := time.Now()
+	if err := openfluxRetry("boards"); err != nil {
+		t.Fatalf("openfluxRetry: %v", err)
+	}
+	if el := time.Since(start); el > 100*time.Millisecond {
+		t.Fatalf("retry handler took %v (want < 100ms)", el)
+	}
+	// фоновая активация завершилась: событие + второй вызов фабрики
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "activated (manual retry)") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background activation did not complete: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	mu.Lock()
+	calls := boardsCalls
+	mu.Unlock()
+	if calls < 2 {
+		t.Fatalf("factory calls = %d, want >=2 (build + activation)", calls)
+	}
+}
+
+// TestOpenFluxReserveNoEmptyParens: у резервного носителя errorType не
+// эмитится пустым — Swift не рисует «резерв: активен direct ()».
+func TestOpenFluxReserveNoEmptyParens(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxEconomyLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		blob := string(openfluxStatusJSON())
+		if strings.Contains(blob, `"state":"reserve"`) {
+			// ключа errorType у резервного (пустого) быть не должно —
+			// Swift декодирует отсутствующее поле как nil и не рисует «()»
+			if strings.Contains(blob, `"errorType":""`) {
+				t.Fatalf("status emits empty errorType (Swift renders «()»): %s", blob)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no reserve carrier in status: %s", blob)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

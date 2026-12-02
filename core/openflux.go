@@ -1052,40 +1052,50 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 	if err := store.Save(key, jar); err != nil {
 		return 0, false, fmt.Errorf("cookie store: %w", err)
 	}
-	offered, offerErr := false, ""
-
-	var wakeCookie *openfluxCarrierWrap
+	// применение — в ФОНЕ (хендлер не должен блокироваться: ApplyCookies
+	// носителей может ходить в сеть, OfferCookies — в control-канал;
+	// поколение проверяем — за время применения адаптер может смениться)
 	if inst != nil {
-		// живая сессия: применяем ЛОКАЛЬНО и снимаем парковку носителя
-		_ = inst.mgr.ApplyCookiesFor(carrier, jar) // обёртка no-op для не-cookie носителей
-		for _, w := range inst.carriers {
-			if w.name == carrier {
-				wasReserved, _ := w.reserveState()
-				w.unpark()
-				if wasReserved {
-					w.unreserve()
-					wakeCookie = w // был в резерве: линк снят — вернуть
+		go func(a *openfluxAdapter, inst *openfluxInstance) {
+			if !openfluxAdapterIs(a) {
+				return // поколение сменилось — применение неактуально
+			}
+			// применяем ЛОКАЛЬНО и снимаем парковку носителя
+			_ = inst.mgr.ApplyCookiesFor(carrier, jar) // обёртка no-op для не-cookie носителей
+			var wakeCookie *openfluxCarrierWrap
+			for _, w := range inst.carriers {
+				if w.name == carrier {
+					wasReserved, _ := w.reserveState()
+					w.unpark()
+					if wasReserved {
+						w.unreserve()
+						wakeCookie = w // был в резерве: линк снят — вернуть
+					}
 				}
 			}
-		}
-		if wakeCookie != nil {
-			go func(w *openfluxCarrierWrap) {
-				if err := openfluxAddIfAbsent(inst, w); err != nil {
-					a.logf("carrier", w.name, "activate failed (cookies): %s", openfluxSanitize(err.Error(), a.secret))
+			if wakeCookie != nil {
+				if err := openfluxAddIfAbsent(inst, wakeCookie); err != nil {
+					a.logf("carrier", wakeCookie.name, "activate failed (cookies): %s", openfluxSanitize(err.Error(), a.secret))
 				}
-			}(wakeCookie)
-		}
-		// И ПЕРЕДАЁМ EXIT-НОДЕ (OfferCookies): приватный документ может
-		// открывать нода — её носителю нужны те же cookies. Ошибка
-		// (нет control-канала/пира) не фатальна: локальное применение уже
-		// состоялось, exit повторит AuthRequired.
-		if err := inst.mgr.OfferCookies(carrier, jar); err != nil {
-			offerErr = err.Error()
-		} else {
-			offered = true
-		}
+			}
+			// И ПЕРЕДАЁМ EXIT-НОДЕ (OfferCookies): приватный документ может
+			// открывать нода — её носителю нужны те же cookies. Ошибка
+			// (нет control-канала/пира) не фатальна: exit повторит
+			// AuthRequired; успешный offer гасит exitAuth.
+			if err := inst.mgr.OfferCookies(carrier, jar); err != nil {
+				a.logf("cookies", carrier, "exit offer failed: %s", openfluxSanitize(err.Error(), a.secret))
+			} else {
+				a.logf("cookies", carrier, "cookies offered to exit")
+				a.mu.Lock()
+				a.clearExitAuthLocked(carrier)
+				a.mu.Unlock()
+			}
+			a.logf("cookies", carrier, "cookies applied locally")
+		}(a, inst)
 	}
 
+	// синхронно — только быстрая бухгалтерия (хендлер отвечает сразу);
+	// факты применения/offer приходят в лог из гороутины выше
 	a.mu.Lock()
 	cs.HasCookies = true
 	cs.CookiesAt = time.Now()
@@ -1094,18 +1104,7 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 		cs.Error, cs.ErrorType = "", ""
 	}
 	a.clearLocalCaptchaLocked(carrier) // локально применены — локальная captcha снята
-	if offered {
-		// exit получил cookies (offer прошёл): его запрос снят. При ошибке
-		// offer событие остаётся — пользователь повторит submit
-		a.clearExitAuthLocked(carrier)
-	}
-	a.openfluxLogLocked("cookies", carrier, fmt.Sprintf("cookies applied locally (%d cookies)", len(jar)))
-	switch {
-	case offered:
-		a.openfluxLogLocked("cookies", carrier, "cookies offered to exit")
-	case offerErr != "":
-		a.openfluxLogLocked("cookies", carrier, "exit offer failed: "+openfluxSanitize(offerErr, a.secret))
-	}
+	a.openfluxLogLocked("cookies", carrier, fmt.Sprintf("cookies accepted (%d cookies)", len(jar)))
 	a.mu.Unlock()
 
 	if parkedAdapter {
@@ -2137,11 +2136,17 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	}
 
 	openfluxMu.Lock()
-	defer openfluxMu.Unlock()
-
 	if openfluxA != nil && openfluxA.inst != nil {
+		openfluxMu.Unlock()
 		return "", errors.New("openflux already running")
 	}
+	openfluxMu.Unlock()
+	// build — ДОЛГО (scrypt + GC-очистки, секунды) и БЕЗ openfluxMu:
+	// POST-хендлеры (retry/activate/cookies/status) берут его на входе —
+	// удержание на время build'а блокировало их до клиентского таймаута
+	// («Расширение не отвечает»). Старты practically сериализованы
+	// (startTunnel — Swift, restart — openfluxRestartMu); double-check
+	// ниже закрывает остаточную гонку.
 
 	a := &openfluxAdapter{
 		state:         ofStateStarting,
@@ -2230,11 +2235,21 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	if onConnected != nil {
 		a.onConnected = func() { onConnected(a, a.socksAddr) }
 	}
+	// короткая секция установки: двойная проверка + глобальная точка
+	openfluxMu.Lock()
+	if openfluxA != nil && openfluxA.inst != nil {
+		openfluxMu.Unlock()
+		srv.stop()
+		inst.close()
+		return "", errors.New("openflux already running")
+	}
+	openfluxA = a
+	openfluxMu.Unlock()
+
 	go a.connectLoop(inst)
 	go a.watchLoop(inst)
 	go a.bringupLoop(inst)
 
-	openfluxA = a
 	return a.socksAddr, nil
 }
 
@@ -2435,13 +2450,20 @@ func openfluxStatusJSON() []byte {
 		if c == nil {
 			continue
 		}
-		carriers = append(carriers, map[string]any{
+		entry := map[string]any{
 			"type": c.Type, "name": c.Name, "priority": c.Priority,
-			"state": c.State, "error": c.Error, "errorType": c.ErrorType,
+			"state": c.State, "error": c.Error,
 			"docStatus": c.DocStatus, "attempts": c.Attempts,
 			"nextRetryAt": c.NextRetryAt, "hasCookies": c.HasCookies,
 			"cookiesAt": c.CookiesAt, "updated": c.Updated,
-		})
+		}
+		// errorType эмитим ТОЛЬКО непустым: Swift рендерит
+		// «error (errorType)» — пустое значение давало висящие «()»
+		// («резерв: активен direct ()»)
+		if c.ErrorType != "" {
+			entry["errorType"] = c.ErrorType
+		}
+		carriers = append(carriers, entry)
 		// worst-статус документа: captcha > login > unavailable > unknown > ok
 		if c.DocStatus != ofDocOK && (docWorst == ofDocOK || docRank(c.DocStatus) > docRank(docWorst)) {
 			docWorst, docReason, docCarrier = c.DocStatus, c.Error, c.Name
