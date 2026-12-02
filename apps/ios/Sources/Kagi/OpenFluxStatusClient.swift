@@ -66,6 +66,11 @@ enum OpenFluxStatusClient {
         return await post("/openflux/retry", body: body)
     }
 
+    /// POST /openflux/activate — переключиться на носитель (асинхронно, ~30с)
+    static func activate(carrier: String) async -> OpenFluxSubmitResult? {
+        await post("/openflux/activate", body: ["carrier": carrier])
+    }
+
     private static func post(_ path: String, body: [String: String]) async -> OpenFluxSubmitResult? {
         guard var request = makeRequest(path: path, method: "POST") else { return nil }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -147,6 +152,7 @@ struct OpenFluxCaptcha: Codable {
     var reason: String?
     var time: String?
     var scope: String?
+    var ua: String?
 }
 
 struct OpenFluxExitIP: Codable {
@@ -191,6 +197,7 @@ struct OpenFluxSubmitResult: Codable {
     var cookies: Int?
     var restart: Bool?
     var ok: Bool?
+    var activating: Bool?
     var error: String?
 }
 

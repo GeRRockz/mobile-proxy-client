@@ -10,6 +10,8 @@ final class OpenFluxDetailModel: ObservableObject {
     @Published var unreachable = false
     @Published var retryingCarriers: Set<String> = []
     @Published var retryErrors: [String: String] = [:]
+    @Published var activatingCarriers: Set<String> = []
+    @Published var activateErrors: [String: String] = [:]
 
     private var logCursor = 0
     private var runID: String?
@@ -80,6 +82,23 @@ final class OpenFluxDetailModel: ObservableObject {
         }
     }
 
+    /// POST /openflux/activate — асинхронное переключение на носитель;
+    /// успех виден по статусу, ошибка 400 — под строкой носителя
+    func activate(carrier type: String) {
+        guard !activatingCarriers.contains(type), !retryingCarriers.contains(type) else { return }
+        activatingCarriers.insert(type)
+        activateErrors[type] = nil
+        Task { [weak self] in
+            let result = await OpenFluxStatusClient.activate(carrier: type)
+            self?.activatingCarriers.remove(type)
+            if let error = result?.error, !error.isEmpty {
+                self?.activateErrors[type] = error
+            } else if result == nil {
+                self?.activateErrors[type] = "Расширение не отвечает"
+            }
+        }
+    }
+
     /// POST /openflux/exit-ip + опрос результата до inProgress=false (таймаут ~15с)
     func refreshExitIP() {        guard !exitIPRefreshing else { return }
         exitIPRefreshing = true
@@ -144,7 +163,11 @@ struct OpenFluxDetailView: View {
         .onDisappear { model.stop() }
         .onChange(of: vm.vpnStatus) { _, _ in syncPolling() }
         .sheet(isPresented: $showAuth) {
-            OpenFluxAuthSheet(carrier: authCarrier, startURL: authStartURL)
+            OpenFluxAuthSheet(
+                carrier: authCarrier,
+                startURL: authStartURL,
+                ua: model.status?.captcha?.ua
+            )
         }
     }
 
@@ -206,6 +229,17 @@ struct OpenFluxDetailView: View {
 
     private func retryAll() {
         model.retry(carrier: nil)
+    }
+
+    /// Переключение доступно на не-активном носителе без ошибки парковки
+    /// (reserve/up/connecting); parked/failed/captcha — сначала retry/cookies
+    private func canActivate(_ carrier: OpenFluxCarrier) -> Bool {
+        carrier.state == "reserve" || carrier.state == "up" || carrier.state == "connecting"
+    }
+
+    private func activateCarrier(_ carrier: OpenFluxCarrier) {
+        guard let type = carrier.type, !type.isEmpty else { return }
+        model.activate(carrier: type)
     }
 
     private var liveContent: some View {
@@ -321,12 +355,34 @@ struct OpenFluxDetailView: View {
                 ForEach(carriers) { carrier in
                     CarrierRow(model: model, carrier: carrier)
                         .swipeActions(edge: .trailing) {
+                            if canActivate(carrier) {
+                                Button {
+                                    activateCarrier(carrier)
+                                } label: {
+                                    Label("Переключиться", systemImage: "arrow.left.arrow.right")
+                                }
+                                .tint(.mint)
+                            }
                             Button {
                                 retryCarrier(carrier)
                             } label: {
                                 Label("Повторить", systemImage: "arrow.clockwise")
                             }
                             .tint(.blue)
+                        }
+                        .contextMenu {
+                            if canActivate(carrier) {
+                                Button {
+                                    activateCarrier(carrier)
+                                } label: {
+                                    Label("Переключиться", systemImage: "arrow.left.arrow.right")
+                                }
+                            }
+                            Button {
+                                retryCarrier(carrier)
+                            } label: {
+                                Label("Повторить", systemImage: "arrow.clockwise")
+                            }
                         }
                 }
             } else if model.status != nil {
@@ -590,6 +646,10 @@ private struct CarrierRow: View {
                 Text(OpenFluxDetailView.shortTime(carrier.updated) ?? "")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                if model.activatingCarriers.contains(retryKey) {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
                 retryButton
             }
             if let error = carrier.error, !error.isEmpty {
@@ -600,6 +660,11 @@ private struct CarrierRow: View {
             }
             if let retryError = model.retryErrors[retryKey] {
                 Text(retryError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            if let activateError = model.activateErrors[retryKey] {
+                Text(activateError)
                     .font(.caption)
                     .foregroundStyle(.red)
             }

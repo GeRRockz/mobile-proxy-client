@@ -8,6 +8,9 @@ import WebKit
 struct OpenFluxAuthSheet: View {
     let carrier: String
     let startURL: URL
+    /// User-Agent из status.captcha: SmartCaptcha-кука привязана к UA ядра —
+    /// WebView должен ходить с тем же (nil — системный дефолт)
+    let ua: String?
 
     @Environment(\.dismiss) private var dismiss
     @State private var cookieString = ""
@@ -65,7 +68,7 @@ struct OpenFluxAuthSheet: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
             }
-            YandexWebView(url: startURL) { cookies, hasSession in
+            YandexWebView(url: startURL, ua: ua) { cookies, hasSession in
                 self.cookieString = cookies
                 self.hasSession = hasSession
             }
@@ -118,6 +121,7 @@ struct OpenFluxAuthSheet: View {
 /// склеенную строку yandex-доменов и признак входа (Session_id).
 private struct YandexWebView: UIViewRepresentable {
     let url: URL
+    let ua: String?
     let onUpdate: (String, Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -126,6 +130,9 @@ private struct YandexWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let web = WKWebView()
+        if let ua, !ua.isEmpty {
+            web.customUserAgent = ua
+        }
         web.navigationDelegate = context.coordinator
         context.coordinator.observe(store: web.configuration.websiteDataStore.httpCookieStore)
         web.load(URLRequest(url: url))

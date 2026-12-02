@@ -179,6 +179,37 @@ func diagOpenFluxCookies(w http.ResponseWriter, r *http.Request) {
 	}))
 }
 
+// diagOpenFluxActivate — POST /openflux/activate:
+// {"carrier":"boards"} → 202 {"activating":true} (асинхронно: будильник +
+// ожидание live до 30с, затем переключение активного) / 400
+// {"error":"…"} (адаптер не запущен, носитель не найден/запаркован).
+func diagOpenFluxActivate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Carrier string `json:"carrier"`
+	}
+	body, ok := diagReadBody(w, r, diagBodyLimit)
+	if !ok {
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(mustJSON(map[string]string{"error": "json: " + err.Error()}))
+		return
+	}
+	if req.Carrier == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(mustJSON(map[string]string{"error": "carrier is required"}))
+		return
+	}
+	if err := openfluxActivate(req.Carrier); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(mustJSON(map[string]string{"error": err.Error()}))
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+	_, _ = w.Write(mustJSON(map[string]bool{"activating": true}))
+}
+
 // diagOpenFluxRetry — POST /openflux/retry: {"carrier":"avito"} или {} →
 // 200 {"ok":true} / 400 {"error":"..."}.
 func diagOpenFluxRetry(w http.ResponseWriter, r *http.Request) {
