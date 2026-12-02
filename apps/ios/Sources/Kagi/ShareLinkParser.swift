@@ -32,12 +32,17 @@ enum ShareLinkParser {
     }
 
     /// Результат: имя сервера + готовая outbound-секция (settings/streamSettings).
+    /// Информационные заглушки панелей (sni=fake_ip_for_sub_link, битый host)
+    /// и неподдерживаемые схемы отфильтровываются — nil.
     static func parse(_ link: String) -> (name: String, proxyOutbound: [String: Any])? {
         let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.contains("://") else { return nil }
         // Схема сравниваем в нижнем регистре, но саму ссылку передаём как есть
         // (uuid/пароли/ключи case-sensitive)
         let lower = trimmed.lowercased()
+        if queryParams(link)["sni"]?.lowercased() == "fake_ip_for_sub_link" {
+            return nil
+        }
         if lower.hasPrefix("vless://") {
             return parseVless(trimmed)
         } else if lower.hasPrefix("trojan://") {
@@ -123,14 +128,36 @@ enum ShareLinkParser {
             .filter { !$0.isEmpty }
     }
 
+    /// Поверхностная валидация host: без пробелов/пустых меток, метки без
+    /// ведущих/хвостовых и двойных дефисов (заглушки панелей вида
+    /// «14.19--2026.12.02.time»), IPv6-литерал [..] проходит как есть.
+    static func isValidHost(_ host: String) -> Bool {
+        guard !host.isEmpty, !host.contains(where: { $0.isWhitespace }) else { return false }
+        if host.hasPrefix("[") {
+            return host.hasSuffix("]") && host.count > 2
+        }
+        if host.contains(":") { return false }
+        for label in host.split(separator: ".", omittingEmptySubsequences: false) {
+            guard let first = label.first, let last = label.last,
+                  first.isLetter || first.isNumber,
+                  last.isLetter || last.isNumber,
+                  !label.contains("--")
+            else { return false }
+        }
+        return true
+    }
+
     /// ws/grpc/tcp настройки streamSettings по общим параметрам.
+    /// xhttpExtra — downloadSettings из vless-параметра extra (раскодированный
+    /// JSON), пробрасывается в xhttpSettings.extra как есть.
     private static func wsGrpcTcpSettings(
         network: String,
         path: String,
         host: String,
         serviceName: String,
         mode: String,
-        authority: String
+        authority: String,
+        xhttpExtra: [String: Any]? = nil
     ) -> [String: Any]? {
         switch network {
         case "ws":
@@ -140,13 +167,19 @@ enum ShareLinkParser {
             return ws
         case "grpc":
             guard !serviceName.isEmpty else { return nil }
-            return ["serviceName": serviceName]
+            var grpc: [String: Any] = ["serviceName": serviceName]
+            if ["multigun", "multi", "gun"].contains(mode.lowercased()) {
+                grpc["multiMode"] = true
+            }
+            if !authority.isEmpty { grpc["authority"] = authority }
+            return grpc
         case "xhttp":
             var x: [String: Any] = [:]
             if !path.isEmpty { x["path"] = path }
             if !host.isEmpty { x["host"] = host }
             if !mode.isEmpty { x["mode"] = mode }
             if !authority.isEmpty { x["authority"] = authority }
+            if let xhttpExtra { x["extra"] = xhttpExtra }
             return x
         default:
             return nil
@@ -167,7 +200,8 @@ enum ShareLinkParser {
         host: String,
         serviceName: String,
         mode: String,
-        authority: String
+        authority: String,
+        xhttpExtra: [String: Any]? = nil
     ) -> [String: Any]? {
         var stream: [String: Any] = ["network": network]
         switch security {
@@ -189,7 +223,8 @@ enum ShareLinkParser {
         }
         if let extra = wsGrpcTcpSettings(
             network: network, path: path, host: host,
-            serviceName: serviceName, mode: mode, authority: authority
+            serviceName: serviceName, mode: mode, authority: authority,
+            xhttpExtra: xhttpExtra
         ) {
             let key = network + "Settings"
             stream[key] = extra
@@ -208,7 +243,8 @@ enum ShareLinkParser {
             hostPortPart = String(hostPortPart[..<q.lowerBound])
         }
         guard let url = URL(string: "//" + hostPortPart),
-              let host = url.host, !host.isEmpty
+              let host = url.host, !host.isEmpty,
+              isValidHost(host)
         else { return nil }
         let port = url.port ?? 443
         let params = queryParams(link)
@@ -228,6 +264,18 @@ enum ShareLinkParser {
         let authority = param(params, "authority")
         let alpn = alpnList(param(params, "alpn"))
         let encryption = param(params, "encryption").lowercased()
+        // vless xhttp: extra={URL-encoded JSON} — раздельные настройки
+        // download/upload XHTTP; пробрасываем в xhttpSettings.extra как есть
+        var xhttpExtra: [String: Any]?
+        if network == "xhttp" {
+            let extraRaw = param(params, "extra")
+            if !extraRaw.isEmpty,
+               let data = extraRaw.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            {
+                xhttpExtra = obj
+            }
+        }
 
         var user: [String: Any] = [
             "id": uuid,
@@ -235,25 +283,26 @@ enum ShareLinkParser {
         ]
         if !flow.isEmpty { user["flow"] = flow }
 
-        var settings: [String: Any] = [
+        let settings: [String: Any] = [
             "vnext": [[
                 "address": host,
                 "port": port,
                 "users": [user],
             ]]
         ]
+        // streamSettings — на уровне outbound (Xray игнорирует его внутри settings)
+        var outbound: [String: Any] = ["protocol": "vless", "settings": settings]
         if let stream = streamSettings(
             network: network.isEmpty ? "tcp" : network,
             security: security,
             sni: sni, alpn: alpn, fingerprint: fingerprint,
             pbk: pbk, sid: sid, spx: spx,
             path: path, host: wsHost, serviceName: serviceName,
-            mode: mode, authority: authority
+            mode: mode, authority: authority,
+            xhttpExtra: xhttpExtra
         ) {
-            settings["streamSettings"] = stream
+            outbound["streamSettings"] = stream
         }
-
-        let outbound: [String: Any] = ["protocol": "vless", "settings": settings]
         return (nameFromLink(link, host: host), outbound)
     }
 
@@ -268,7 +317,8 @@ enum ShareLinkParser {
             hostPortPart = String(hostPortPart[..<q.lowerBound])
         }
         guard let url = URL(string: "//" + hostPortPart),
-              let host = url.host, !host.isEmpty
+              let host = url.host, !host.isEmpty,
+              isValidHost(host)
         else { return nil }
         let port = url.port ?? 443
         let params = queryParams(link)
@@ -282,13 +332,15 @@ enum ShareLinkParser {
         let serviceName = param(params, "serviceName")
         let alpn = alpnList(param(params, "alpn"))
 
-        var settings: [String: Any] = [
+        let settings: [String: Any] = [
             "servers": [[
                 "address": host,
                 "port": port,
                 "password": password,
             ]]
         ]
+        // streamSettings — на уровне outbound (Xray игнорирует его внутри settings)
+        var outbound: [String: Any] = ["protocol": "trojan", "settings": settings]
         if let stream = streamSettings(
             network: network.isEmpty ? "tcp" : network,
             security: security,
@@ -297,10 +349,8 @@ enum ShareLinkParser {
             path: path, host: wsHost, serviceName: serviceName,
             mode: "", authority: ""
         ) {
-            settings["streamSettings"] = stream
+            outbound["streamSettings"] = stream
         }
-
-        let outbound: [String: Any] = ["protocol": "trojan", "settings": settings]
         return (nameFromLink(link, host: host), outbound)
     }
 
@@ -332,7 +382,8 @@ enum ShareLinkParser {
             hostPortPart = String(hostPortPart[..<q.lowerBound])
         }
         guard let url = URL(string: "//" + hostPortPart),
-              let host = url.host, !host.isEmpty
+              let host = url.host, !host.isEmpty,
+              isValidHost(host)
         else { return nil }
         let port = url.port ?? 8388
 
@@ -383,7 +434,7 @@ enum ShareLinkParser {
             "alterId": aid,
             "security": scy.isEmpty ? "auto" : scy,
         ]
-        var settings: [String: Any] = [
+        let settings: [String: Any] = [
             "vnext": [[
                 "address": add,
                 "port": port,
@@ -403,9 +454,12 @@ enum ShareLinkParser {
         ) {
             stream[net + "Settings"] = extra
         }
-        settings["streamSettings"] = stream
-
-        let outbound: [String: Any] = ["protocol": "vmess", "settings": settings]
+        // streamSettings — на уровне outbound (Xray игнорирует его внутри settings)
+        let outbound: [String: Any] = [
+            "protocol": "vmess",
+            "settings": settings,
+            "streamSettings": stream,
+        ]
         return (name, outbound)
     }
 
@@ -427,7 +481,8 @@ enum ShareLinkParser {
             hostPortPart = String(hostPortPart[..<q.lowerBound])
         }
         guard let url = URL(string: "//" + hostPortPart),
-              let host = url.host, !host.isEmpty
+              let host = url.host, !host.isEmpty,
+              isValidHost(host)
         else { return nil }
         let port = url.port ?? 443
         let params = queryParams(link)
@@ -449,7 +504,9 @@ enum ShareLinkParser {
             "allowInsecure": insecure,
         ]
         let alpn = alpnRaw.isEmpty ? ["h3"] : alpnList(alpnRaw)
-        tls["alpn"] = alpn
+        if !alpn.isEmpty {
+            tls["alpn"] = alpn
+        }
         stream["tlsSettings"] = tls
 
         if obfs == "salamander" {
@@ -512,9 +569,15 @@ enum ShareLinkParser {
         guard !username.isEmpty, !password.isEmpty else { return nil }
 
         guard let url = URL(string: "//" + hostPortPart),
-              let host = url.host, !host.isEmpty
+              let host = url.host, !host.isEmpty,
+              isValidHost(host)
         else { return nil }
         let port = url.port ?? 443
+        // Имя: #fragment (percent-decoded), иначе host.
+        // padding/extra-headers/sni из query не пробрасываются: NaiveConfig
+        // ядра принимает только server/port/username/password/insecureSkipVerify
+        let frag = fragment(link)
+        let name = frag.isEmpty ? host : frag
 
         let wrapper: [String: Any] = [
             "naive": [
@@ -523,7 +586,7 @@ enum ShareLinkParser {
                 "username": username,
                 "password": password,
             ],
-            "remarks": host,
+            "remarks": name,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
               let json = String(data: data, encoding: .utf8)
