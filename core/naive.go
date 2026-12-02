@@ -16,7 +16,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,6 +34,15 @@ var (
 	naivePool      *naiveH2Pool
 )
 
+// NaiveHeader — дополнительный HTTP-заголовок CONNECT-запроса
+// (extra-headers в naive+https-ссылках панелей Bedolaga/hiddify:
+// URL-encoded «Key:Value»). Значение может быть API-ключом — в ошибки
+// и логи не попадает никогда (только имя заголовка/индекс).
+type NaiveHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
 type NaiveConfig struct {
 	Server   string `json:"server"`
 	Port     int    `json:"port"`
@@ -39,6 +50,17 @@ type NaiveConfig struct {
 	Password string `json:"password"`
 	// InsecureSkipVerify — отключить проверку сертификата (тестовые серверы).
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
+	// SNI — serverName для TLS-хендшейка, если отличается от Server
+	// (?sni=... в naive+https-ссылке: домен за CDN, а коннект по IP).
+	SNI string `json:"sni,omitempty"`
+	// Headers — дополнительные заголовки HTTP/2 CONNECT-запроса к серверу.
+	// Порядок сохраняется; повторяющиеся имена допустимы.
+	Headers []NaiveHeader `json:"headers,omitempty"`
+	// Padding — признак из ссылок панелей (padding=true у naiveproxy):
+	// принимается в конфиг, но транспортом НЕ используется — padding в
+	// naive управляется сервером (Caddy forwardproxy pad), клиентской
+	// стороны у протокола нет.
+	Padding bool `json:"padding,omitempty"`
 }
 
 func (c *NaiveConfig) Validate() error {
@@ -50,6 +72,20 @@ func (c *NaiveConfig) Validate() error {
 	}
 	if c.Username == "" || c.Password == "" {
 		return errors.New("username and password are required")
+	}
+	for i, h := range c.Headers {
+		if h.Name == "" {
+			return fmt.Errorf("headers[%d]: empty name", i)
+		}
+		// защита от header-splitting: имя без ':'/CR/LF, значение без CR/LF.
+		// Текст ошибки — только индекс: ни имя, ни значение (API-ключ) не
+		// утекают в логи.
+		if strings.ContainsAny(h.Name, ":\r\n") {
+			return fmt.Errorf("headers[%d]: invalid characters in name", i)
+		}
+		if strings.ContainsAny(h.Value, "\r\n") {
+			return fmt.Errorf("headers[%d]: invalid characters in value", i)
+		}
 	}
 	return nil
 }
@@ -229,10 +265,17 @@ func (p *naiveH2Pool) getCC() (*http2.ClientConn, error) {
 	}
 	p.closeLocked()
 
+	// serverName для SNI/проверки сертификата: явный SNI (ссылки панелей),
+	// иначе адрес сервера
+	serverName := p.cfg.Server
+	if p.cfg.SNI != "" {
+		serverName = p.cfg.SNI
+	}
+
 	d := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 10 * time.Second},
 		Config: &tls.Config{
-			ServerName:         p.cfg.Server,
+			ServerName:         serverName,
 			NextProtos:         []string{"h2"},
 			InsecureSkipVerify: p.cfg.InsecureSkipVerify,
 		},
@@ -319,6 +362,16 @@ func naiveDialWithPool(pool *naiveH2Pool, targetHost string, targetPort int) (ne
 	}
 	req.Header.Set("Proxy-Authorization", "Basic "+auth)
 	req.Header.Set("Host", net.JoinHostPort(targetHost, strconv.Itoa(targetPort)))
+	// доп. заголовки конфига (extra-headers панелей). Защищённые имена
+	// молча пропускаем: Host/Proxy-Authorization формируются самим диалом,
+	// framing-заголовки транспорта менять не должен.
+	for _, h := range cfg.Headers {
+		switch strings.ToLower(h.Name) {
+		case "host", "proxy-authorization", "content-length", "connection", "transfer-encoding":
+			continue
+		}
+		req.Header.Set(h.Name, h.Value)
+	}
 
 	// RoundTrip стримом на общем ClientConn. Если конн умер (GOAWAY/обрыв),
 	// закрываем пул и повторяем один раз на свежем конне: тело-пайп ещё
@@ -553,4 +606,121 @@ func startNaive(configJSON *C.char, errOut **C.char) (ret *C.char) {
 func stopNaive() {
 	defer recoverVoidLog("stopNaive")
 	naiveStop()
+}
+
+// parseNaiveLink — разбор naive-ссылки (формат панелей Bedolaga/hiddify):
+//
+//	naive+https://user:pass@host[:port]/?padding=true&extra-headers=X-API-Key%3Avalue&sni=name
+//
+// Параметры query:
+//   - sni — serverName TLS (кладётся в NaiveConfig.SNI);
+//   - padding — true/1/yes/on → NaiveConfig.Padding (принимается, транспортом
+//     не используется — padding в naive управляется сервером);
+//   - insecure/allow-insecure — пропуск проверки сертификата (self-signed);
+//   - extra-headers — URL-encoded «Key:Value»; несколько заголовков через
+//     запятую в одном параметре или повторением параметра. Битые записи
+//     (без ':'/пустое имя) пропускаются толерантно.
+//
+// Имя профиля — #fragment (percent-decoded), иначе host. Порт по умолчанию
+// 443. Возвращает JSON-обёртку {"naive":{...},"remarks":name} — тот же
+// формат, что принимает startNaiveTunnel/pingOne. Ссылки без пароля или
+// без userinfo — ошибка. Reference-реализация для парсера приложения
+// (Swift-сторона строит ту же обёртку).
+func parseNaiveLink(link string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(link))
+	if err != nil {
+		return "", fmt.Errorf("parse link: %w", err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "naive+https", "naive":
+	default:
+		return "", fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
+	if u.User == nil {
+		return "", errors.New("userinfo (user:pass@) required")
+	}
+	username := u.User.Username()
+	password, hasPassword := u.User.Password()
+	if username == "" || !hasPassword || password == "" {
+		return "", errors.New("username and password required")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", errors.New("host required")
+	}
+	port := 443
+	if p := u.Port(); p != "" {
+		v, err := strconv.Atoi(p)
+		if err != nil || v < 1 || v > 65535 {
+			return "", errors.New("invalid port")
+		}
+		port = v
+	}
+
+	cfg := NaiveConfig{Server: host, Port: port, Username: username, Password: password}
+	for key, vals := range u.Query() {
+		switch strings.ToLower(key) {
+		case "sni":
+			for _, v := range vals {
+				if v != "" {
+					cfg.SNI = v
+				}
+			}
+		case "padding":
+			cfg.Padding = len(vals) > 0 && naiveParseBool(vals[len(vals)-1])
+		case "insecure", "insecure-skip-verify", "allow-insecure", "allowinsecure":
+			cfg.InsecureSkipVerify = len(vals) > 0 && naiveParseBool(vals[len(vals)-1])
+		case "extra-headers", "extraheaders", "extra_headers":
+			for _, v := range vals {
+				cfg.Headers = append(cfg.Headers, naiveParseExtraHeaders(v)...)
+			}
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		return "", fmt.Errorf("validation: %w", err)
+	}
+
+	name := u.Fragment
+	if name == "" {
+		name = host
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	out, err := json.Marshal(naiveTunnelWrapper{Naive: raw, Remarks: name})
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// naiveParseExtraHeaders — заголовки одного значения extra-headers:
+// запятая разделяет записи (панели кодируют каждую как Key%3AValue),
+// каждая запись URL-декодируется и режется по первому ':'. Записи без ':'
+// или с пустым именем пропускаются.
+func naiveParseExtraHeaders(raw string) []NaiveHeader {
+	var out []NaiveHeader
+	for _, part := range strings.Split(raw, ",") {
+		if dec, err := url.QueryUnescape(strings.TrimSpace(part)); err == nil {
+			part = dec
+		}
+		name, val, ok := strings.Cut(part, ":")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" {
+			continue
+		}
+		out = append(out, NaiveHeader{Name: name, Value: val})
+	}
+	return out
+}
+
+// naiveParseBool — толерантный парсинг padding: true/1/yes/on (без учёта
+// регистра); всё прочее — false.
+func naiveParseBool(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "1", "yes", "on":
+		return true
+	}
+	return false
 }

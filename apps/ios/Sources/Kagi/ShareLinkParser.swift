@@ -91,9 +91,60 @@ enum ShareLinkParser {
         return Data(base64Encoded: s)
     }
 
+    /// Запросы вида "?a=b&c=d" -> сырые пары (без декода, порядок сохранён;
+    /// повторы ключей допустимы). Для параметров с повторениями (extra-headers).
+    private static func rawQueryPairs(_ link: String) -> [(key: String, value: String)] {
+        guard let q = link.range(of: "?") else { return [] }
+        var query = String(link[q.upperBound...])
+        if let hash = query.range(of: "#") {
+            query = String(query[..<hash.lowerBound])
+        }
+        var pairs: [(String, String)] = []
+        for pair in query.split(separator: "&") {
+            if let eq = pair.range(of: "=") {
+                pairs.append((String(pair[..<eq.lowerBound]), String(pair[eq.upperBound...])))
+            } else if !pair.isEmpty {
+                pairs.append((String(pair), ""))
+            }
+        }
+        return pairs
+    }
+
+    /// Толерантный bool из query: true/1/yes/on (без учёта регистра)
+    private static func naiveQueryBool(_ value: String) -> Bool {
+        ["true", "1", "yes", "on"].contains(
+            value.trimmingCharacters(in: .whitespaces).lowercased()
+        )
+    }
+
+    /// Заголовки из extra-headers (псевдонимы extraheaders/extra_headers,
+    /// параметр может повторяться, записи через запятую): каждая запись
+    /// percent-декодируется и режется по первому ':'. Пропускаются записи
+    /// без ':', с пустым именем, с ':'/CR/LF в имени или CR/LF в значении.
+    /// Значения (API-ключи) дальше этих структур не уходят.
+    private static func naiveExtraHeaders(_ pairs: [(key: String, value: String)]) -> [[String: String]] {
+        var headers: [[String: String]] = []
+        let keys = ["extra-headers", "extraheaders", "extra_headers"]
+        for pair in pairs where keys.contains(pair.key.lowercased()) {
+            for record in pair.value.split(separator: ",") {
+                let raw = record.trimmingCharacters(in: .whitespaces)
+                let decoded = raw.removingPercentEncoding ?? raw
+                guard let colon = decoded.range(of: ":") else { continue }
+                let name = String(decoded[..<colon.lowerBound])
+                    .trimmingCharacters(in: .whitespaces)
+                let value = String(decoded[colon.upperBound...])
+                guard !name.isEmpty,
+                      !name.contains(":") && !name.contains("\r") && !name.contains("\n"),
+                      !value.contains("\r") && !value.contains("\n")
+                else { continue }
+                headers.append(["name": name, "value": value])
+            }
+        }
+        return headers
+    }
+
     /// Запросы вида "?a=b&c=d" -> словарь (последнее значение побеждает).
-    private static func queryParams(_ link: String) -> [String: String] {
-        guard let q = link.range(of: "?") else { return [:] }
+    private static func queryParams(_ link: String) -> [String: String] {        guard let q = link.range(of: "?") else { return [:] }
         var query = String(link[q.upperBound...])
         // Фрагмент не часть query
         if let hash = query.range(of: "#") {
@@ -534,9 +585,20 @@ enum ShareLinkParser {
 
     // MARK: - naive+https:// / naive://
 
-    /// naive+https://user:pass@host[:port] / naive://user:pass@host[:port]
-    /// -> JSON-обёртка профиля naive: {"naive":{server,port,username,password},
-    /// "remarks":host}. Порт опционален (дефолт 443). Имя сервера — host.
+    /// naive+https://user:pass@host[:port]/?padding=true&extra-headers=…&sni=…
+    /// / naive://… -> JSON-обёртка профиля naive. Порт опционален (дефолт 443).
+    /// Имя сервера — #fragment (percent-decoded), иначе host.
+    /// Query-параметры (правила — как в core/naive.go parseNaiveLink):
+    /// - sni -> "sni";
+    /// - padding=true/1/yes/on -> "padding": true (принимается, транспортом
+    ///   не используется);
+    /// - insecure / allow-insecure / insecure-skip-verify / allowinsecure
+    ///   =true/1/yes/on -> "insecureSkipVerify": true;
+    /// - extra-headers (псевдонимы extraheaders/extra_headers, может
+    ///   повторяться, записи через запятую): URL-encoded «Key:Value» ->
+    ///   "headers":[{"name","value"}]; записи без ':', с пустым именем или
+    ///   с ':'/CR/LF в имени и CR/LF в значении пропускаются. Значения
+    ///   заголовков (API-ключи) в ошибки и логи не попадают.
     /// В отличие от parse(), возвращает не outbound, а готовую обёртку
     /// (Xray-конфиг из неё строит ядро, startNaiveTunnel). nil — не naive-ссылка.
     static func parseNaiveLink(_ link: String) -> String? {
@@ -573,19 +635,44 @@ enum ShareLinkParser {
               isValidHost(host)
         else { return nil }
         let port = url.port ?? 443
-        // Имя: #fragment (percent-decoded), иначе host.
-        // padding/extra-headers/sni из query не пробрасываются: NaiveConfig
-        // ядра принимает только server/port/username/password/insecureSkipVerify
+        // Имя: #fragment (percent-decoded), иначе host
         let frag = fragment(link)
         let name = frag.isEmpty ? host : frag
 
+        // Query-параметры в обёртку (поля с omitempty-семантикой: пишем
+        // только заданные)
+        let pairs = rawQueryPairs(link)
+        func decode(_ raw: String) -> String {
+            raw.removingPercentEncoding ?? raw
+        }
+        func last(_ keys: [String]) -> String? {
+            pairs.last { keys.contains($0.key.lowercased()) }.map { decode($0.value) }
+        }
+
+        var naive: [String: Any] = [
+            "server": host,
+            "port": port,
+            "username": username,
+            "password": password,
+        ]
+        if let sni = last(["sni"]), !sni.isEmpty {
+            naive["sni"] = sni
+        }
+        if last(["padding"]).map(naiveQueryBool) == true {
+            naive["padding"] = true
+        }
+        if last(["insecure", "insecure-skip-verify", "allow-insecure", "allowinsecure"])
+            .map(naiveQueryBool) == true
+        {
+            naive["insecureSkipVerify"] = true
+        }
+        let headers = naiveExtraHeaders(pairs)
+        if !headers.isEmpty {
+            naive["headers"] = headers
+        }
+
         let wrapper: [String: Any] = [
-            "naive": [
-                "server": host,
-                "port": port,
-                "username": username,
-                "password": password,
-            ],
+            "naive": naive,
             "remarks": name,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
