@@ -1049,23 +1049,33 @@ struct FetchError: Error {
     /// "BALANCE" — префикс, он покрывает и адаптерные outbound'ы BALANCE-A*,
     /// которые допишет ядро (startAutoTunnel). Обёртки naive/mieru/awg/openflux —
     /// по одному серверу каждого типа (адаптеры синглтоны в ядре) —
-    /// возвращаются списком adapters.
+    /// возвращаются списком adapters. cookieServerIDs — серверы, чьи
+    /// pending-cookies OpenFlux влиты в адаптерную секцию (удаляются после
+    /// успешного старта туннеля).
     /// Любая ошибка парсинга/сборки -> nil; nil и при пустом наборе серверов.
-    func buildAutoConfig() -> (xray: String, adapters: [[String: Any]])? {
+    func buildAutoConfig() -> (xray: String, adapters: [[String: Any]], cookieServerIDs: [UUID])? {
         guard !activeServers.isEmpty else { return nil }
 
         // Обёртки: первый сервер каждого типа (адаптеры синглтоны), секция
-        // config — вложенный объект {"naive":{...}} обёртки сервера
+        // config — вложенный объект {"naive":{...}} обёртки сервера;
+        // openflux — сюда же вливаются pending-cookies этого сервера
         var adapters: [[String: Any]] = []
+        var cookieServerIDs: [UUID] = []
         var seenWrapperTypes: Set<String> = []
         for item in activeServers {
             guard let type = Self.wrapperType(of: item.configJSON),
                   !seenWrapperTypes.contains(type),
                   let data = item.configJSON.data(using: .utf8),
                   let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let section = root[type] as? [String: Any]
+                  var section = root[type] as? [String: Any]
             else { continue }
             seenWrapperTypes.insert(type)
+            if type == "openflux", let pending = OpenFluxPendingCookies.load(serverID: item.id) {
+                var cookies = section["cookies"] as? [String: String] ?? [:]
+                cookies[pending.carrier] = pending.cookie
+                section["cookies"] = cookies
+                cookieServerIDs.append(item.id)
+            }
             adapters.append(["type": type, "config": section])
         }
 
@@ -1224,7 +1234,7 @@ struct FetchError: Error {
         guard let data = try? JSONSerialization.data(withJSONObject: base),
               let json = String(data: data, encoding: .utf8)
         else { return nil }
-        return (json, adapters)
+        return (json, adapters, cookieServerIDs)
     }
 
     /// Сброс результатов пинга: id серверов после обновления подписки могут смениться
@@ -1661,12 +1671,16 @@ struct FetchError: Error {
         // prepareConfig ДО упаковки — внешний guard ниже такой payload
         // не трогает (в adapters есть ключи "naive"/"mieru"/"awg"/"openflux")
         var isAutoPayload = false
+        // Серверы, чьи pending-cookies OpenFlux влиты в конфиг: после
+        // успешного старта сохранённое удаляем (сид уже в расширении)
+        var pendingCookieServerIDs: [UUID] = []
         if isAutoSelected {
             guard let auto = buildAutoConfig() else {
                 errorText = "Не удалось собрать авто-конфиг"
                 return
             }
             name = "Авто"
+            pendingCookieServerIDs = auto.cookieServerIDs
             if auto.adapters.isEmpty {
                 // авто без обёрток — обычная строка Xray-конфига
                 config = auto.xray
@@ -1699,6 +1713,12 @@ struct FetchError: Error {
             }
             config = server.configJSON
             name = server.name
+            // Pending-cookies OpenFlux: обёртка получает поле "cookies"
+            // (собраны в WebView, когда туннель был недоступен)
+            if let pending = OpenFluxPendingCookies.load(serverID: server.id) {
+                config = Self.injectOpenFluxCookies(config, pending: pending)
+                pendingCookieServerIDs = [server.id]
+            }
         }
         // Режимы с гео-правилами (RU-режимы, globalProxy+splitDNS) требуют геобаз в App Group
         if routingDNS.needsGeoData,
@@ -1745,6 +1765,7 @@ struct FetchError: Error {
         starting = true
         // id выбранного сервера на момент сборки конфига — станет activeServerID при успехе
         let serverID = selectedID
+        let cookieServerIDs = pendingCookieServerIDs
         let box = UnsafeBox(value: mgr)
         mgr.saveToPreferences { [weak self] error in
             let errText = error?.localizedDescription
@@ -1771,6 +1792,12 @@ struct FetchError: Error {
                             } else {
                                 UserDefaults.standard.removeObject(forKey: "activeServerID")
                             }
+                            // Cookies засеяны в cookie-store расширения при
+                            // старте адаптера — дубли при повторном старте
+                            // не страшны, сохранённое убираем
+                            for id in cookieServerIDs {
+                                OpenFluxPendingCookies.remove(serverID: id)
+                            }
                             // Баннер, если за время асинхронного окна выбор сменился
                             self.pendingReconnect = self.selectedID != serverID
                             self.manager = box.value
@@ -1783,6 +1810,26 @@ struct FetchError: Error {
                 }
             }
         }
+    }
+
+    /// Влить pending-cookies в обёртку {"openflux":{…}} как поле
+    /// "cookies": {"<carrier>":"<строка>"}; при ошибке — исходный конфиг
+    private static func injectOpenFluxCookies(
+        _ configJSON: String,
+        pending: (carrier: String, cookie: String)
+    ) -> String {
+        guard let data = configJSON.data(using: .utf8),
+              var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              var openflux = root["openflux"] as? [String: Any]
+        else { return configJSON }
+        var cookies = openflux["cookies"] as? [String: String] ?? [:]
+        cookies[pending.carrier] = pending.cookie
+        openflux["cookies"] = cookies
+        root["openflux"] = openflux
+        guard let out = try? JSONSerialization.data(withJSONObject: root),
+              let json = String(data: out, encoding: .utf8)
+        else { return configJSON }
+        return json
     }
 
     /// Маршрутизация/DNS: применяет prepareXrayConfig к собранному конфигу.

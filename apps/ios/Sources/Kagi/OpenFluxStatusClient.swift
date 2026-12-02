@@ -201,6 +201,36 @@ struct OpenFluxSubmitResult: Codable {
     var error: String?
 }
 
+// MARK: - Pending cookies
+
+/// Cookies, собранные в WebView при недоступном туннеле: хранятся в
+/// UserDefaults до следующего старта VPN, затем вливаются в обёртку openflux
+/// (поле "cookies": {"<carrier>":"<строка>"}) и удаляются. Значения —
+/// сессионные куки Яндекса: хранятся как есть (осознанно, как и в
+/// cookie-store расширения) и нигде не логируются.
+enum OpenFluxPendingCookies {
+    private static func key(_ serverID: UUID) -> String {
+        "openfluxPendingCookies.\(serverID.uuidString)"
+    }
+
+    static func save(serverID: UUID, carrier: String, cookie: String) {
+        guard !cookie.isEmpty else { return }
+        UserDefaults.standard.set(["carrier": carrier, "cookie": cookie], forKey: key(serverID))
+    }
+
+    static func load(serverID: UUID) -> (carrier: String, cookie: String)? {
+        guard let dict = UserDefaults.standard.dictionary(forKey: key(serverID)),
+              let carrier = dict["carrier"] as? String,
+              let cookie = dict["cookie"] as? String, !cookie.isEmpty
+        else { return nil }
+        return (carrier, cookie)
+    }
+
+    static func remove(serverID: UUID) {
+        UserDefaults.standard.removeObject(forKey: key(serverID))
+    }
+}
+
 // MARK: - Уведомления
 
 /// Локальные уведомления о капче OpenFlux. Best-effort: источник событий —

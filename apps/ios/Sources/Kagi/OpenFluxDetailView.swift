@@ -166,7 +166,8 @@ struct OpenFluxDetailView: View {
             OpenFluxAuthSheet(
                 carrier: authCarrier,
                 startURL: authStartURL,
-                ua: model.status?.captcha?.ua
+                ua: model.status?.captcha?.ua,
+                serverID: server.id
             )
         }
     }

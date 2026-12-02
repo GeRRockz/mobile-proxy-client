@@ -11,19 +11,25 @@ struct OpenFluxAuthSheet: View {
     /// User-Agent из status.captcha: SmartCaptcha-кука привязана к UA ядра —
     /// WebView должен ходить с тем же (nil — системный дефолт)
     let ua: String?
+    /// id сервера — ключ для pending-cookies при недоступном туннеле
+    let serverID: UUID
 
     @Environment(\.dismiss) private var dismiss
     @State private var cookieString = ""
     @State private var hasSession = false
     @State private var submitting = false
     @State private var result: OpenFluxSubmitResult?
+    /// Расширение недоступно — cookies сохранены до следующего подключения
+    @State private var savedForLater = false
     /// Подтверждение отправки при пустых cookies («Отправить всё равно»/«Отмена»)
     @State private var confirmEmptySubmit = false
 
     var body: some View {
         NavigationStack {
             Group {
-                if let result {
+                if savedForLater {
+                    savedView
+                } else if let result {
                     resultView(result)
                 } else if submitting {
                     VStack(spacing: 12) {
@@ -116,6 +122,22 @@ struct OpenFluxAuthSheet: View {
         .padding(32)
     }
 
+    /// Транспорт не прошёл (расширение недоступно, не 400): cookies уходит
+    /// в pending — их вольёт в обёртку следующий старт туннеля
+    private var savedView: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "tray.and.arrow.down.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(Theme.accent)
+            Text("Cookies сохранены — они будут переданы туннелю при следующем подключении")
+                .font(.subheadline)
+                .multilineTextAlignment(.center)
+            Button("Закрыть") { dismiss() }
+                .buttonStyle(.borderedProminent)
+        }
+        .padding(32)
+    }
+
     /// «Готово»: при пустых cookies — подтверждение, иначе сразу отправка
     private func finish() {
         guard !submitting else { return }
@@ -132,7 +154,12 @@ struct OpenFluxAuthSheet: View {
         Task {
             let submitted = await OpenFluxStatusClient.submitCookies(carrier: carrier, cookie: cookieString)
             submitting = false
-            result = submitted ?? OpenFluxSubmitResult(error: "Расширение не отвечает (VPN не подключён?)")
+            if submitted == nil {
+                OpenFluxPendingCookies.save(serverID: serverID, carrier: carrier, cookie: cookieString)
+                savedForLater = true
+            } else {
+                result = submitted
+            }
         }
     }
 }
