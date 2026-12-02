@@ -17,6 +17,8 @@ struct OpenFluxAuthSheet: View {
     @State private var hasSession = false
     @State private var submitting = false
     @State private var result: OpenFluxSubmitResult?
+    /// Подтверждение отправки при пустых cookies («Отправить всё равно»/«Отмена»)
+    @State private var confirmEmptySubmit = false
 
     var body: some View {
         NavigationStack {
@@ -42,9 +44,17 @@ struct OpenFluxAuthSheet: View {
                         .disabled(submitting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Готово") { submit() }
-                        .disabled(cookieString.isEmpty || submitting)
+                    Button("Готово") { finish() }
+                        .disabled(submitting)
                 }
+            }
+            .confirmationDialog(
+                "cookies не найдены, вход не выполнен?",
+                isPresented: $confirmEmptySubmit,
+                titleVisibility: .visible
+            ) {
+                Button("Отправить всё равно") { submit() }
+                Button("Отмена", role: .cancel) {}
             }
         }
     }
@@ -106,8 +116,18 @@ struct OpenFluxAuthSheet: View {
         .padding(32)
     }
 
+    /// «Готово»: при пустых cookies — подтверждение, иначе сразу отправка
+    private func finish() {
+        guard !submitting else { return }
+        if cookieString.isEmpty {
+            confirmEmptySubmit = true
+        } else {
+            submit()
+        }
+    }
+
     private func submit() {
-        guard !cookieString.isEmpty, !submitting else { return }
+        guard !submitting else { return }
         submitting = true
         Task {
             let submitted = await OpenFluxStatusClient.submitCookies(carrier: carrier, cookie: cookieString)
@@ -152,10 +172,18 @@ private struct YandexWebView: UIViewRepresentable {
         func observe(store: WKHTTPCookieStore) {
             cookieStore = store
             store.add(self)
+            // Cookies, сохранённые с прошлой сессии: cookiesDidChange для них
+            // не приходит — читаем сразу при открытии
+            readCookies(store)
         }
 
         func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
-            cookieStore.getAllCookies { cookies in
+            guard let store = self.cookieStore else { return }
+            readCookies(store)
+        }
+
+        private func readCookies(_ store: WKHTTPCookieStore) {
+            store.getAllCookies { cookies in
                 let (cookieString, hasSession) = Self.yandexCookies(cookies)
                 let onUpdate = self.onUpdate
                 Task { @MainActor in

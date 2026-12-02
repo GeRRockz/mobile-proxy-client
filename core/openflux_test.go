@@ -1471,31 +1471,67 @@ func TestOpenFluxSessionParkedAndWorking(t *testing.T) {
 	}
 }
 
-// TestOpenFluxRevivableParked: классификация провала старта — оживаемая
-// парковка (captcha/login) не фатальна, parse/сеть — фатальны.
-func TestOpenFluxRevivableParked(t *testing.T) {
+// TestOpenFluxStartFailureMode: классификация провала старта — parked
+// только при ЧИСТОЙ капче у всех (captcha/login/нетронутый резерв);
+// любой иной сбой носителя (сеть/handshake/live-но-несогласован) — failed
+// со сводкой причин.
+func TestOpenFluxStartFailureMode(t *testing.T) {
 	mk := func(carriers map[string]*openfluxCarrierStatus, order []string) *openfluxAdapter {
 		return &openfluxAdapter{carriers: carriers, carrierOrder: order}
 	}
-	revivable := mk(map[string]*openfluxCarrierStatus{
+	// чистая капча (ленивые резервы не пробованы) — parked
+	pure := mk(map[string]*openfluxCarrierStatus{
 		"vyandex": {State: ofCarrierParked, ErrorType: "captcha"},
 		"boards":  {State: ofCarrierParked, ErrorType: "login"},
-	}, []string{"vyandex", "boards"})
-	if !revivable.revivableParkedLocked() {
-		t.Fatal("captcha/login parked carriers must be revivable")
+		"avito":   {State: ofCarrierReserve},
+	}, []string{"vyandex", "boards", "avito"})
+	parked, summary := pure.startFailureModeLocked()
+	if !parked {
+		t.Fatalf("pure captcha must park, summary: %s", summary)
 	}
 
-	dead := mk(map[string]*openfluxCarrierStatus{
-		"direct": {State: ofCarrierFailed, ErrorType: "network"},
-		"avito":  {State: ofCarrierParked, ErrorType: "parse"},
-	}, []string{"direct", "avito"})
-	if dead.revivableParkedLocked() {
-		t.Fatal("network-failed + parse-parked carriers are not revivable")
+	// инцидент: direct по сети/handshake + vyandex капча — failed
+	mixed := mk(map[string]*openfluxCarrierStatus{
+		"direct":  {State: ofCarrierFailed, ErrorType: "network"},
+		"vyandex": {State: ofCarrierParked, ErrorType: "captcha"},
+	}, []string{"direct", "vyandex"})
+	parked, summary = mixed.startFailureModeLocked()
+	if parked {
+		t.Fatal("network failure + captcha must FAIL (not park: no black hole)")
+	}
+	if !strings.Contains(summary, "direct: network") || !strings.Contains(summary, "vyandex: captcha") {
+		t.Fatalf("summary = %q, want per-carrier reasons", summary)
 	}
 
-	empty := mk(map[string]*openfluxCarrierStatus{}, nil)
-	if empty.revivableParkedLocked() {
-		t.Fatal("no carriers must not be revivable")
+	// direct live, но сессия не согласована (KDF) — failed
+	live := mk(map[string]*openfluxCarrierStatus{
+		"direct":  {State: ofCarrierUp},
+		"vyandex": {State: ofCarrierParked, ErrorType: "captcha"},
+	}, []string{"direct", "vyandex"})
+	if parked, _ = live.startFailureModeLocked(); parked {
+		t.Fatal("live-but-unestablished carrier must fail the park")
+	}
+
+	// стрик-парковка — не оживляемая
+	streak := mk(map[string]*openfluxCarrierStatus{
+		"cups": {State: ofCarrierParked, ErrorType: "network", Error: "10 неудачных попыток подряд"},
+	}, []string{"cups"})
+	if parked, _ = streak.startFailureModeLocked(); parked {
+		t.Fatal("streak park must fail")
+	}
+
+	// резерв С ошибкой (пробовался и упал) — не нейтральный
+	dirtyReserve := mk(map[string]*openfluxCarrierStatus{
+		"vyandex": {State: ofCarrierParked, ErrorType: "captcha"},
+		"avito":   {State: ofCarrierReserve, Error: "connection refused"},
+	}, []string{"vyandex", "avito"})
+	if parked, _ = dirtyReserve.startFailureModeLocked(); parked {
+		t.Fatal("reserve with an error must fail the park")
+	}
+
+	// нет носителей — failed
+	if parked, _ = mk(map[string]*openfluxCarrierStatus{}, nil).startFailureModeLocked(); parked {
+		t.Fatal("no carriers must fail")
 	}
 }
 
@@ -2912,6 +2948,9 @@ func TestOpenFluxEconomyFailover(t *testing.T) {
 // линк возвращается (носитель мёртвый, ниже приоритетом — цикл вернёт его
 // в резерв; важен факт активации).
 func TestOpenFluxEconomyRetryFromReserve(t *testing.T) {
+	prev := openfluxManualGrace
+	defer func() { openfluxManualGrace = prev }()
+	openfluxManualGrace = 300 * time.Millisecond // короткий grace: тест ждёт возврат в резерв
 	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
 	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
 	defer stopExit()
@@ -3628,5 +3667,319 @@ func TestOpenFluxCaptchaUA(t *testing.T) {
 	}
 	if !strings.Contains(st.Captcha.UA, "Firefox/153.0") || !strings.Contains(st.Captcha.UA, "Macintosh") {
 		t.Fatalf("captcha ua = %q, want volgaUserAgent (Firefox/macOS)", st.Captcha.UA)
+	}
+}
+
+// TestOpenFluxSeedCookiesFromWrapper: cookies из обёртки профиля
+// записываются в cookie-store ДО build — носитель получает jar при
+// старте (hasCookies), store-файл переживает рестарт. Формат:
+// {"openflux":{"url":"...","cookies":{"vyandex":"a=1; b=2"}}}.
+func TestOpenFluxSeedCookiesFromWrapper(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "cookies.json")
+	prev := openfluxCookieStorePathOverride
+	openfluxCookieStorePathOverride = storePath
+	defer func() { openfluxCookieStorePathOverride = prev }()
+
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfg := OpenFluxConfig{
+		URL: openfluxTestDirectLink(t, dial),
+		Cookies: map[string]string{
+			"direct":  "Session_id=seed-42; yandex_gid=221",
+			"nope":    "",        // неизвестный/пустой — скип с логом
+			"direct2": "garbage", // имя не из спеков — скип
+		},
+	}
+	cfgJSON, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// jar в store-файле
+	store, err := transport.NewCookieStore(storePath)
+	if err != nil {
+		t.Fatalf("NewCookieStore: %v", err)
+	}
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	key := a.carrierKeys["direct"]
+	a.mu.Unlock()
+	jar := store.Load(key)
+	if jar == nil || jar["Session_id"] != "seed-42" || jar["yandex_gid"] != "221" {
+		t.Fatalf("seed jar = %v (key %q)", jar, key)
+	}
+
+	// носитель получил cookies при build'е (hasCookies) + факт в логе
+	a.mu.Lock()
+	has := a.carriers["direct"].HasCookies
+	a.mu.Unlock()
+	if !has {
+		t.Fatal("seeded carrier has no hasCookies flag")
+	}
+	logBlob := string(openfluxLogJSON(0))
+	if !strings.Contains(logBlob, "seed cookies saved (2 cookies)") {
+		t.Fatalf("log has no seed event: %s", logBlob)
+	}
+	// redaction: значения не в логе/статусе
+	if strings.Contains(logBlob, "seed-42") || strings.Contains(string(openfluxStatusJSON()), "seed-42") {
+		t.Fatal("seed cookie value leaked")
+	}
+	// неизвестный — скип с логом
+	if !strings.Contains(logBlob, "seed cookies skipped") {
+		t.Fatalf("log has no skip event: %s", logBlob)
+	}
+
+	// рестарт: seed не задан, но store жив — hasCookies у нового адаптера
+	openfluxStop()
+	cfg.Cookies = nil
+	cfgJSON, _ = json.Marshal(cfg)
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart (restart): %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+	openfluxMu.Lock()
+	a = openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	has = a.carriers["direct"].HasCookies
+	a.mu.Unlock()
+	if !has {
+		t.Fatal("hasCookies lost after restart (store must survive)")
+	}
+}
+
+// TestOpenFluxReserveReasonNoActive: без активного — «резерв» без пустых
+// скобок; с активным — «резерв: активен X».
+func TestOpenFluxReserveReasonNoActive(t *testing.T) {
+	if got := openfluxReserveReason(""); got != "резерв" {
+		t.Fatalf("reason(empty) = %q, want %q", got, "резерв")
+	}
+	if got := openfluxReserveReason("direct"); got != "резерв: активен direct" {
+		t.Fatalf("reason(direct) = %q", got)
+	}
+	// статус с полностью запаркованными носителями (активного нет): в JSON
+	// нет «активен » с пустым именем
+	openfluxMu.Lock()
+	a := &openfluxAdapter{
+		carrierOrder: []string{"vyandex"},
+		carriers: map[string]*openfluxCarrierStatus{
+			"vyandex": {Name: "vyandex", State: ofCarrierReserve, Error: "резерв"},
+		},
+		secret: openfluxTestSecret,
+	}
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = nil
+		openfluxMu.Unlock()
+	}()
+	blob := string(openfluxStatusJSON())
+	if strings.Contains(blob, "резерв: активен ") && !strings.Contains(blob, "direct") {
+		t.Fatalf("status has dangling active name: %s", blob)
+	}
+}
+
+// TestOpenFluxLazySpecSurvivesActivation: ленивый резерв при активации
+// строит raw с ПОЛНЫМ спеком ссылки (тип/URL/params) — шов фабрики
+// registry фиксирует аргументы build'а и recreate.
+func TestOpenFluxLazySpecSurvivesActivation(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+
+	const boardsURL = "https://boards.yandex.ru/dash/testdash123"
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "boards", URL: boardsURL, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	type call struct {
+		typ, url string
+		params   map[string]any
+	}
+	var mu sync.Mutex
+	var calls []call
+	prev := openfluxRegistryNewFn
+	defer func() { openfluxRegistryNewFn = prev }()
+	openfluxRegistryNewFn = func(typ, url string, params map[string]any, opts registry.Options) (transport.Transport, error) {
+		// direct оставляем реальным (сессия должна подняться), спек
+		// остальных фиксируем; raw — стаб
+		if typ == "direct" {
+			return registry.New(typ, url, params, opts)
+		}
+		mu.Lock()
+		calls = append(calls, call{typ: typ, url: url, params: params})
+		mu.Unlock()
+		return newStubCarrier(nil), nil
+	}
+
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// build: одна деривация спека boards (raw ленивого резерва)
+	mu.Lock()
+	buildCalls := append([]call(nil), calls...)
+	mu.Unlock()
+	if len(buildCalls) != 1 || buildCalls[0].typ != "boards" || buildCalls[0].url != boardsURL {
+		t.Fatalf("build calls = %+v, want boards with URL", buildCalls)
+	}
+
+	// retry будит ленивый резерв: recreate зовёт фабрику с ТЕМ ЖЕ спеком
+	if err := openfluxRetry("boards"); err != nil {
+		t.Fatalf("openfluxRetry: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := len(calls)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("activation did not recreate raw: calls = %+v", calls)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	mu.Lock()
+	got := calls[len(calls)-1]
+	mu.Unlock()
+	if got.typ != "boards" || got.url != boardsURL || got.params != nil {
+		t.Fatalf("recreate call = %+v, want the full spec from the link (boards, %q, nil params)", got, boardsURL)
+	}
+}
+
+// TestOpenFluxRetryGrace: ручной retry из резерва даёт grace — экономный
+// цикл НЕ резервирует носителя, пока он поднимается; по истечении grace
+// (не live) — резервирует обычной логикой.
+func TestOpenFluxRetryGrace(t *testing.T) {
+	prev := openfluxManualGrace
+	defer func() { openfluxManualGrace = prev }()
+	openfluxManualGrace = 3 * time.Second
+
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxEconomyLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	var a *openfluxAdapter
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a = openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		res := a.carriers["direct-2"].State
+		a.mu.Unlock()
+		if res == ofCarrierReserve {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct-2 not reserved: %q", res)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// retry из резерва: будит с grace
+	if err := openfluxRetry("direct-2"); err != nil {
+		t.Fatalf("openfluxRetry: %v", err)
+	}
+	// grace: direct-2 (мёртвый, не live) НЕ резервируется 3 с
+	time.Sleep(1500 * time.Millisecond) // середина grace
+	a.mu.Lock()
+	res, manual, graceLeft := a.carriers["direct-2"].State, a.manualActive, a.manualGraceUntil
+	a.mu.Unlock()
+	if res == ofCarrierReserve {
+		t.Fatal("carrier re-reserved DURING grace")
+	}
+	if manual != "direct-2" || graceLeft.IsZero() {
+		t.Fatalf("manualActive = %q graceUntil zero=%v", manual, graceLeft.IsZero())
+	}
+
+	// grace истёк, носитель не live — обычная логика резервит
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		a.mu.Lock()
+		res = a.carriers["direct-2"].State
+		a.mu.Unlock()
+		if res == ofCarrierReserve {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("carrier not re-reserved after grace: %q", res)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(string(openfluxLogJSON(0)), "manual grace expired") {
+		t.Fatalf("log has no grace-expired event: %s", openfluxLogJSON(0))
+	}
+}
+
+// TestOpenFluxManualChoiceOverride: второй ручной выбор перебивает grace
+// первого (единственное manualActive, дедлайн обновляется).
+func TestOpenFluxManualChoiceOverride(t *testing.T) {
+	openfluxMu.Lock()
+	a := &openfluxAdapter{
+		carrierOrder: []string{"boards", "avito"},
+		carriers: map[string]*openfluxCarrierStatus{
+			"boards": {Name: "boards", State: ofCarrierReserve},
+			"avito":  {Name: "avito", State: ofCarrierReserve},
+		},
+		secret: openfluxTestSecret,
+	}
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = nil
+		openfluxMu.Unlock()
+	}()
+
+	a.mu.Lock()
+	a.setManualActiveLocked("boards")
+	first := a.manualGraceUntil
+	a.mu.Unlock()
+	time.Sleep(20 * time.Millisecond)
+
+	a.mu.Lock()
+	a.setManualActiveLocked("avito")
+	manual, second := a.manualActive, a.manualGraceUntil
+	a.mu.Unlock()
+	if manual != "avito" {
+		t.Fatalf("manualActive = %q, want avito (last choice wins)", manual)
+	}
+	if !second.After(first) {
+		t.Fatalf("grace deadline not refreshed: %v <= %v", second, first)
 	}
 }

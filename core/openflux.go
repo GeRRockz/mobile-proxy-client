@@ -34,6 +34,11 @@ import (
 // Саму ссылку разбирает ТОЛЬКО share.Decode (base64/deflate — их код).
 type OpenFluxConfig struct {
 	URL string `json:"url"`
+	// Cookies — сидирование cookie-store при старте (Swift подкладывает
+	// сохранённые cookies носителей, чтобы капчу можно было пройти ДО
+	// подъёма расширения): {"vyandex":"name1=v1; name2=v2"} — формат
+	// Cookie-header, тот же ключ store'а, что у /openflux/cookies.
+	Cookies map[string]string `json:"cookies,omitempty"`
 }
 
 func (c *OpenFluxConfig) Validate() error {
@@ -121,6 +126,13 @@ var openfluxHandshakeFallbackTimeout = 12 * time.Second
 // openfluxActivateTimeout — бюджет ручной активации носителя (POST
 // /openflux/activate). Var — для тестов.
 var openfluxActivateTimeout = 30 * time.Second
+
+// openfluxManualGrace — grace-период ручного пробуждения носителя
+// (⟳ retry из резерва / POST /openflux/activate): экономный цикл НЕ
+// резервирует его, пока он поднимается (комнаты/документ грузятся
+// 10-40 с, раньше эконом-тик возвращал его в резерв). Последний ручной
+// выбор побеждает (единственное manualActive). Var — для тестов.
+var openfluxManualGrace = 90 * time.Second
 
 // openfluxNextBackoff — расписание сетевого backoff: 0 → 5s → 10 → 20 →
 // 40 → 80 → 160 → 300s → 300s.
@@ -462,7 +474,7 @@ func (w *openfluxCarrierWrap) recreate() error {
 	if old != nil {
 		go func() { _ = old.Stop() }() // best-effort, не блокируем
 	}
-	raw, err := registry.New(w.typ, w.url, w.params, registry.Options{
+	raw, err := openfluxRegistryNewFn(w.typ, w.url, w.params, registry.Options{
 		Base:         transport.DefaultConfig(),
 		LowMemory:    true,
 		StrictDirect: true,
@@ -769,7 +781,7 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance
 	// добавляют лениво — один scrypt на активацию.
 	firstSpec := -1 // индекс лучшего по приоритету носителя (единственный с линком)
 	for i, spec := range specs {
-		raw, err := registry.New(spec.Type, spec.URL, spec.Params, registry.Options{
+		raw, err := openfluxRegistryNewFn(spec.Type, spec.URL, spec.Params, registry.Options{
 			Base:         transport.DefaultConfig(),
 			LowMemory:    true,
 			StrictDirect: true,
@@ -1163,8 +1175,12 @@ func openfluxRetry(carrier string) error {
 	a.mu.Unlock()
 
 	// зарезервированные носители были сняты из сессии — возвращаем линк
-	// (асинхронно: Start может блокировать до attemptTimeout)
+	// (асинхронно: Start может блокировать до attemptTimeout) и даём
+	// grace: экономный цикл не зарезервирует их, пока поднимаются
 	for _, w := range wake {
+		a.mu.Lock()
+		a.setManualActiveLocked(w.name)
+		a.mu.Unlock()
 		go func(w *openfluxCarrierWrap) {
 			if err := openfluxAddIfAbsent(inst, w); err != nil {
 				a.logf("carrier", w.name, "activate failed (retry): %s", openfluxSanitize(err.Error(), a.secret))
@@ -1218,7 +1234,7 @@ func openfluxActivate(carrier string) error {
 		}
 	}
 	a.mu.Lock()
-	a.manualActive = carrier
+	a.setManualActiveLocked(carrier)
 	a.mu.Unlock()
 
 	a.logf("carrier", carrier, "manual activate: %s", carrier)
@@ -1399,9 +1415,10 @@ type openfluxAdapter struct {
 	carrierKeys map[string]string // имя носителя → ключ jar'а в store
 
 	// экономный режим: один живой носитель
-	activeCarrier   string
-	activeDeadSince time.Time
-	manualActive    string // ручное переключение (POST /openflux/activate): цель
+	activeCarrier    string
+	activeDeadSince  time.Time
+	manualActive     string    // ручное пробуждение/переключение: цель (⟳ / activate)
+	manualGraceUntil time.Time // grace: до этого времени цель не резервируется
 
 	log        []openfluxLogEntry
 	logCursor  int64
@@ -1559,20 +1576,44 @@ func (a *openfluxAdapter) recordExitAuth(name, url, reason string) {
 	a.openfluxLogLocked("captcha", name, "exit's carrier needs a check (login/captcha): "+reason)
 }
 
-// revivableParkedLocked — есть ли носитель, запаркованный по captcha/login
-// (оживляем подачей cookies): тогда провал Session.Start не фатален.
+// startFailureModeLocked — классификация провала Session.Start.
+// Parked («ждём cookies, туннель жив-но-мёртв») допустим ТОЛЬКО когда
+// КАЖДЫЙ носитель либо запаркован по captcha/login, либо лежит в
+// ленивом резерве БЕЗ единой ошибки (не пробовался). Любая иная судьба
+// носителя (сеть/handshake/стрик/таймаут/live-но-несогласован) — failed:
+// onFail гасит VPN, у пользователя остаётся интернет пройти капчу.
+// Возвращает (parked, сводка причин по носителям).
 // Вызывающий держит a.mu.
-func (a *openfluxAdapter) revivableParkedLocked() bool {
+func (a *openfluxAdapter) startFailureModeLocked() (bool, string) {
+	allParked := len(a.carrierOrder) > 0
+	parts := make([]string, 0, len(a.carrierOrder))
 	for _, name := range a.carrierOrder {
 		c := a.carriers[name]
 		if c == nil {
 			continue
 		}
-		if c.State == ofCarrierParked && (c.ErrorType == "captcha" || c.ErrorType == "login") {
-			return true
+		switch {
+		case c.State == ofCarrierParked && (c.ErrorType == "captcha" || c.ErrorType == "login"):
+			parts = append(parts, name+": "+c.ErrorType)
+		case c.State == ofCarrierReserve && c.Error == "":
+			// ленивый резерв, не пробовался — не сбой
+			parts = append(parts, name+": reserve (not tried)")
+		case c.State == ofCarrierUp:
+			// live, но сессия не согласована (KDF/контекст не сошёлся)
+			allParked = false
+			parts = append(parts, name+": live (session not established)")
+		default:
+			allParked = false
+			if c.ErrorType != "" {
+				parts = append(parts, name+": "+c.ErrorType)
+			} else if c.Error != "" {
+				parts = append(parts, name+": "+c.Error)
+			} else {
+				parts = append(parts, name+": "+c.State)
+			}
 		}
 	}
-	return false
+	return allParked, strings.Join(parts, "; ")
 }
 
 // connectLoop — фоновый Session.Start: окончательная ошибка → состояние
@@ -1602,23 +1643,24 @@ func (a *openfluxAdapter) connectLoop(inst *openfluxInstance) {
 		return
 	}
 	if startErr != nil {
-		// Все носители в гейте, но есть ОЖИВАЕМЫЕ (captcha/login —
-		// пользователь может подать cookies) → не фатально: адаптер в
-		// parked (Xray не стартовал, VPN-иконка живёт, статус объясняет).
-		// Failed — только если оживляемых нет (все мертвы по сетевым
-		// причинам). Session.Stop уже вызван их Start'ом — сессия мертва,
-		// оживание = cookies + переподключение.
-		revivable := a.revivableParkedLocked()
-		if revivable {
+		// Parked («все капча, ждём cookies») — только если НИ У ОДНОГО
+		// носителя нет иной судьбы кроме captcha/login-парковки или
+		// нетронутого резерва. Иной сбой (сеть/handshake у direct и т.п.)
+		// — failed: onFail=stopXray гасит VPN, у пользователя остаётся
+		// интернет пройти капчу (иначе — чёрная дыра: туннель жив, но
+		// мёртв). Session.Stop уже вызван их Start'ом — сессия мертва.
+		parked, summary := a.startFailureModeLocked()
+		if parked {
 			a.setStateLocked(ofStateParked, "all carriers parked (captcha/login): submit cookies and reconnect")
 		} else {
-			a.setStateLocked(ofStateFailed, openfluxSanitize(startErr.Error(), a.secret))
+			a.setStateLocked(ofStateFailed, openfluxSanitize(startErr.Error(), a.secret)+
+				"; carriers: "+openfluxSanitize(summary, a.secret))
 		}
 		srv, inst0 := a.srv, a.inst
 		a.srv, a.inst = nil, nil
 		a.mu.Unlock()
 		openfluxRestoreMemLimit()
-		if !revivable && a.onFailGuarded() {
+		if !parked && a.onFailGuarded() {
 			// stopXray выполнен: гасит Xray и адаптер (идемпотентно)
 			return
 		}
@@ -1800,7 +1842,7 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 				if active == "" {
 					active = a.activeCarrier
 				}
-				reason := "резерв: активен " + active
+				reason := openfluxReserveReason(active)
 				if cs.State != ofCarrierReserve || cs.Error != reason {
 					cs.State = ofCarrierReserve
 					cs.Error = reason
@@ -1834,7 +1876,10 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 				if cs.State != ofCarrierUp {
 					cs.State = ofCarrierUp
 					cs.DocStatus = ofDocOK
-					cs.ErrorType = "" // носитель ожил: captcha/login снята
+					// носитель ожил: captcha/login снята и СТАРАЯ ошибка
+					// тоже (иначе красный текст висит рядом с «работает»)
+					cs.ErrorType = ""
+					cs.Error = ""
 					cs.Updated = time.Now()
 				}
 				a.clearLocalCaptchaLocked(c.name)
@@ -1900,10 +1945,18 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 				}
 				return best
 			}
+			// grace ручного выбора истёк и цель не стала активной —
+			// обычная логика (резерв/фолбэк) дальше действует сама
+			if a.manualActive != "" && a.manualActive != a.activeCarrier &&
+				time.Now().After(a.manualGraceUntil) {
+				a.openfluxLogLocked("carrier", a.manualActive, "manual grace expired")
+				a.manualActive = ""
+			}
 			switch {
 			case a.manualActive != "" && a.manualActive != cur:
-				// ручное переключение (POST /openflux/activate): линк уже
-				// добавлен хендлером; ждём live и переключаемся
+				// ручное пробуждение (⟳ из резерва / activate): линк уже
+				// добавлен хендлером; grace защищает от резерва, ждём live
+				// и переключаемся
 				for _, c := range cl {
 					if c.name == a.manualActive {
 						if c.parked {
@@ -1999,7 +2052,7 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 			a.mu.Lock()
 			if cs := a.carriers[name]; cs != nil {
 				cs.State = ofCarrierReserve
-				cs.Error = "резерв: активен " + a.activeCarrier
+				cs.Error = openfluxReserveReason(a.activeCarrier)
 				cs.Updated = time.Now()
 			}
 			a.mu.Unlock()
@@ -2107,6 +2160,31 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	cookieStore, err := transport.NewCookieStore(openfluxCookieStoreFile())
 	if err != nil {
 		cookieStore = nil
+	}
+	// сидирование cookies из обёртки ( ДО build: jar применяется к raw
+	// носителей через UseCookieStore): тот же ключ и санитайз, что у
+	// POST /openflux/cookies — значения в лог/статус не попадают
+	if cookieStore != nil && len(cfg.Cookies) > 0 {
+		specs := openfluxSpecsOf(link)
+		keys := make(map[string]string, len(specs))
+		for _, sp := range specs {
+			keys[sp.Name] = openfluxCarrierKey(sp.Type, sp.URL)
+		}
+		a.mu.Lock()
+		for name, header := range cfg.Cookies {
+			jar := parseCookieHeader(header)
+			key := keys[name]
+			if len(jar) == 0 || key == "" {
+				a.openfluxLogLocked("cookies", name, "seed cookies skipped: not parsed or unknown carrier")
+				continue
+			}
+			if err := cookieStore.Save(key, jar); err != nil {
+				a.openfluxLogLocked("cookies", name, "seed cookies save failed: "+openfluxSanitize(err.Error(), a.secret))
+				continue
+			}
+			a.openfluxLogLocked("cookies", name, fmt.Sprintf("seed cookies saved (%d cookies)", len(jar)))
+		}
+		a.mu.Unlock()
 	}
 	hooks := &openfluxBuildHooks{
 		onCarrierStart: a.recordCarrierStart,
@@ -2246,6 +2324,23 @@ func (a *openfluxAdapter) clearExitAuthLocked(name string) {
 	if a.exitAuth != nil && a.exitAuth.Carrier == name {
 		a.exitAuth = nil
 	}
+}
+
+// setManualActiveLocked — ручной выбор носителя (⟳ из резерва /
+// activate): цель получает grace (не резервируется, пока поднимается),
+// последний выбор побеждает. Вызывающий держит a.mu.
+func (a *openfluxAdapter) setManualActiveLocked(name string) {
+	a.manualActive = name
+	a.manualGraceUntil = time.Now().Add(openfluxManualGrace)
+}
+
+// openfluxReserveReason — причина резерва для статуса: без активного —
+// просто «резерв» (не «резерв: активен » с пустыми скобками).
+func openfluxReserveReason(active string) string {
+	if active == "" {
+		return "резерв"
+	}
+	return "резерв: активен " + active
 }
 
 // carrierTypeOf — тип носителя по имени (для UA в captcha-блоке).
@@ -2445,6 +2540,10 @@ var openfluxExitIPTargets = []string{
 	"ifconfig.me:80",
 	"checkip.amazonaws.com:80",
 }
+
+// openfluxRegistryNewFn — шов фабрики транспортов (registry.New):
+// тесты подменяют для проверки аргументов активации ленивых резервов.
+var openfluxRegistryNewFn = registry.New
 
 // openfluxCarrierUA — User-Agent, с которым их транспорт ходит в
 // docs.yandex.ru / boards (кука SmartCaptcha привязана к UA: WebView
