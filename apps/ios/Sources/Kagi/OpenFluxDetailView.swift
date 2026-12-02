@@ -12,6 +12,8 @@ final class OpenFluxDetailModel: ObservableObject {
     @Published var retryErrors: [String: String] = [:]
     @Published var activatingCarriers: Set<String> = []
     @Published var activateErrors: [String: String] = [:]
+    /// Последний носитель, успешно активированный вручную (сессия страницы)
+    @Published var manuallyActivated: String?
 
     private var logCursor = 0
     private var runID: String?
@@ -95,6 +97,8 @@ final class OpenFluxDetailModel: ObservableObject {
                 self?.activateErrors[type] = error
             } else if result == nil {
                 self?.activateErrors[type] = "Расширение не отвечает"
+            } else {
+                self?.manuallyActivated = type
             }
         }
     }
@@ -261,6 +265,10 @@ struct OpenFluxDetailView: View {
     /// Переключение доступно на не-активном носителе без ошибки парковки
     /// (reserve/up/connecting); parked/failed/captcha — сначала retry/cookies
     private func canActivate(_ carrier: OpenFluxCarrier) -> Bool {
+        Self.canSwitchCarrier(carrier)
+    }
+
+    static func canSwitchCarrier(_ carrier: OpenFluxCarrier) -> Bool {
         carrier.state == "reserve" || carrier.state == "up" || carrier.state == "connecting"
     }
 
@@ -662,6 +670,18 @@ private struct CarrierRow: View {
 
     private var retryKey: String { carrier.type ?? "" }
 
+    /// «выбран вручную»: последний успешный activate этой сессии страницы,
+    /// либо активный транспорт статуса совпал с носителем
+    private var manuallyChosen: Bool {
+        if let chosen = model.manuallyActivated, chosen == carrier.type {
+            return true
+        }
+        if let transport = model.status?.session?.activeTransport {
+            return transport == carrier.type || transport == carrier.name
+        }
+        return false
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
@@ -677,12 +697,16 @@ private struct CarrierRow: View {
                 Text(OpenFluxDetailView.carrierStateText(carrier.state))
                     .font(.caption)
                     .foregroundStyle(OpenFluxDetailView.carrierStateColor(carrier.state))
+                if manuallyChosen {
+                    Text("выбран вручную")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.accent)
+                }
                 Text(OpenFluxDetailView.shortTime(carrier.updated) ?? "")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
-                if model.activatingCarriers.contains(retryKey) {
-                    ProgressView()
-                        .controlSize(.mini)
+                if OpenFluxDetailView.canSwitchCarrier(carrier) {
+                    switchButton
                 }
                 retryButton
             }
@@ -723,6 +747,27 @@ private struct CarrierRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    /// Видимое ручное переключение (первое действие строки, перед ⟳)
+    private var switchButton: some View {
+        Button {
+            if let type = carrier.type {
+                model.activate(carrier: type)
+            }
+        } label: {
+            if model.activatingCarriers.contains(retryKey) {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.caption)
+                    .foregroundStyle(.mint)
+            }
+        }
+        .buttonStyle(.borderless)
+        .disabled(model.activatingCarriers.contains(retryKey) || model.retryingCarriers.contains(retryKey))
+        .accessibilityLabel("Переключиться на носитель")
     }
 
     private var retryButton: some View {

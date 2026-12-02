@@ -1069,11 +1069,18 @@ type stubCarrierTransport struct {
 	starts  int
 	stops   int
 	err     error
+	up      bool          // IsConnected(): контроль live в тестах экономики
 	blockCh chan struct{} // если задан: Start висит до закрытия (Stop)
 }
 
 func newStubCarrier(err error) *stubCarrierTransport {
 	return &stubCarrierTransport{err: err}
+}
+
+func (s *stubCarrierTransport) setConnected(v bool) {
+	s.mu.Lock()
+	s.up = v
+	s.mu.Unlock()
 }
 
 func (s *stubCarrierTransport) Start() error {
@@ -1100,9 +1107,13 @@ func (s *stubCarrierTransport) Stop() error {
 	return nil
 }
 
-func (s *stubCarrierTransport) Send([]byte) error               { return nil }
-func (s *stubCarrierTransport) Receive(func([]byte))            {}
-func (s *stubCarrierTransport) IsConnected() bool               { return false }
+func (s *stubCarrierTransport) Send([]byte) error    { return nil }
+func (s *stubCarrierTransport) Receive(func([]byte)) {}
+func (s *stubCarrierTransport) IsConnected() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.up
+}
 func (s *stubCarrierTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
 
 func (s *stubCarrierTransport) counters() (int, int) {
@@ -3599,7 +3610,9 @@ func TestOpenFluxActivateEndpoint(t *testing.T) {
 }
 
 // TestOpenFluxActivateTimeout: цель не поднимается — остаёмся на прежнем
-// активном, manualActive снят, событие о неудаче в логе.
+// активном; ЛИПКИЙ выбор НЕ снимается таймаутом (не парковка — снимется
+// только парковкой цели, сменой выбора или рестартом), событие о неудаче
+// в логе.
 func TestOpenFluxActivateTimeout(t *testing.T) {
 	prev := openfluxActivateTimeout
 	defer func() { openfluxActivateTimeout = prev }()
@@ -3633,30 +3646,27 @@ func TestOpenFluxActivateTimeout(t *testing.T) {
 	if err := openfluxActivate("direct-2"); err != nil {
 		t.Fatalf("openfluxActivate: %v", err)
 	}
-	// цель мёртвая: таймаут → manualSwitch снят, активный не сменился
-	var a *openfluxAdapter
+	// цель мёртвая: таймаут → событие о неудаче, активный не сменился
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		openfluxMu.Lock()
-		a = openfluxA
-		openfluxMu.Unlock()
-		a.mu.Lock()
-		manual := a.manualSwitch
-		a.mu.Unlock()
-		if manual == "" {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual activate failed") {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("manualActive not cleared after timeout: %q", manual)
+			t.Fatalf("log has no activate-failure event: %s", openfluxLogJSON(0))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !strings.Contains(string(openfluxLogJSON(0)), "manual activate failed") {
-		t.Fatalf("log has no activate-failure event: %s", openfluxLogJSON(0))
-	}
+	var a *openfluxAdapter
+	openfluxMu.Lock()
+	a = openfluxA
+	openfluxMu.Unlock()
 	a.mu.Lock()
-	active := a.activeCarrier
+	manual, active := a.manualSwitch, a.activeCarrier
 	a.mu.Unlock()
+	if manual != "direct-2" {
+		t.Fatalf("manualSwitch = %q, want sticky direct-2 (timeout must not clear)", manual)
+	}
 	if active != "direct" {
 		t.Fatalf("active switched to dead carrier: %q", active)
 	}
@@ -3975,8 +3985,9 @@ func TestOpenFluxRetryGrace(t *testing.T) {
 	}
 }
 
-// TestOpenFluxManualChoiceOverride: второй ручной выбор перебивает grace
-// первого (единственное manualActive, дедлайн обновляется).
+// TestOpenFluxManualChoiceOverride: ручные выборы взаимно перебивают друг
+// друга (единственный слот). Grace ставит ТОЛЬКО warm (⟳ retry): switch
+// (/activate) — липкий, бессрочный, grace не трогает.
 func TestOpenFluxManualChoiceOverride(t *testing.T) {
 	openfluxMu.Lock()
 	a := &openfluxAdapter{
@@ -3995,39 +4006,364 @@ func TestOpenFluxManualChoiceOverride(t *testing.T) {
 		openfluxMu.Unlock()
 	}()
 
-	// warm, потом switch: switch побеждает, warm снят
+	// switch: цель + сброс «уже был активным»; grace НЕ ставится
+	a.mu.Lock()
+	a.setManualSwitchLocked("avito")
+	switchTo, wasActive, warm, grace := a.manualSwitch, a.manualSwitchWasActive, a.manualWarm, a.manualGraceUntil
+	a.mu.Unlock()
+	if switchTo != "avito" || wasActive || warm != "" || !grace.IsZero() {
+		t.Fatalf("switch: manualSwitch=%q wasActive=%v warm=%q graceZero=%v",
+			switchTo, wasActive, warm, grace.IsZero())
+	}
+
+	// warm, потом switch: switch побеждает, warm снят; grace от warm НЕ тронут
+	time.Sleep(20 * time.Millisecond)
 	a.mu.Lock()
 	a.setManualWarmLocked("boards")
 	first := a.manualGraceUntil
 	a.mu.Unlock()
 	time.Sleep(20 * time.Millisecond)
-
 	a.mu.Lock()
 	a.setManualSwitchLocked("avito")
-	warm, switchTo, second := a.manualWarm, a.manualSwitch, a.manualGraceUntil
+	warm, switchTo, second, wasActive := a.manualWarm, a.manualSwitch, a.manualGraceUntil, a.manualSwitchWasActive
 	a.mu.Unlock()
 	if warm != "" {
 		t.Fatalf("manualWarm = %q, want cleared (last choice wins)", warm)
 	}
-	if switchTo != "avito" {
-		t.Fatalf("manualSwitch = %q, want avito", switchTo)
+	if switchTo != "avito" || wasActive {
+		t.Fatalf("manualSwitch = %q wasActive=%v, want avito/не был активным", switchTo, wasActive)
 	}
-	if !second.After(first) {
-		t.Fatalf("grace deadline not refreshed: %v <= %v", second, first)
+	if second != first {
+		t.Fatalf("switch touched grace: %v != %v (грace — только warm)", second, first)
 	}
 
-	// switch, потом warm: warm побеждает, switch снят
+	// switch, потом warm: warm побеждает, switch снят, grace обновлён
 	time.Sleep(20 * time.Millisecond)
 	a.mu.Lock()
 	a.setManualWarmLocked("boards")
-	warm, switchTo = a.manualWarm, a.manualSwitch
+	warm, switchTo, third, wasActive := a.manualWarm, a.manualSwitch, a.manualGraceUntil, a.manualSwitchWasActive
 	a.mu.Unlock()
 	if switchTo != "" {
 		t.Fatalf("manualSwitch = %q, want cleared (last choice wins)", switchTo)
 	}
-	if warm != "boards" {
-		t.Fatalf("manualWarm = %q, want boards", warm)
+	if warm != "boards" || wasActive {
+		t.Fatalf("manualWarm = %q wasActive=%v, want boards/не был активным", warm, wasActive)
 	}
+	if !third.After(first) {
+		t.Fatalf("warm grace not refreshed: %v <= %v", third, first)
+	}
+}
+
+// openfluxStickyEnv — ручной адаптер с РЕАЛЬНОЙ сессией и настоящим
+// watchLoop: direct — живой loopback-exit (приоритет 100), boards (80) и
+// spare (110, стартует запаркованным) — controllable-стабы: live махается
+// setConnected, парковка — openfluxParkWrap. Экономика крутится боевым
+// кодом; глобальный openfluxA подменяется (для openfluxActivate/логов).
+type openfluxStickyEnv struct {
+	a      *openfluxAdapter
+	inst   *openfluxInstance
+	boards *stubCarrierTransport
+	spare  *stubCarrierTransport
+	stop   func()
+}
+
+func openfluxNewStickyEnv(t *testing.T) *openfluxStickyEnv {
+	t.Helper()
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	sess, err := transport.NewSession(transport.PeerParameters{
+		Capabilities:  transport.CapabilityIPv4 | transport.CapabilityTCP | transport.CapabilityUDP,
+		MaxPacketSize: transport.MaxNegotiatedPacket,
+	}, false)
+	if err != nil {
+		stopExit()
+		t.Fatalf("NewSession: %v", err)
+	}
+	raw, err := registry.New("direct", "", map[string]any{"dial": dial}, registry.Options{
+		Base: transport.DefaultConfig(), LowMemory: true, StrictDirect: true,
+	})
+	if err != nil {
+		stopExit()
+		sess.Stop()
+		t.Fatalf("registry.New: %v", err)
+	}
+	wDirect := &openfluxCarrierWrap{Transport: raw, name: "direct", typ: "direct",
+		params: map[string]any{"dial": dial}, priority: 100, secret: openfluxTestSecret}
+	boards := newStubCarrier(nil)
+	wBoards := &openfluxCarrierWrap{Transport: boards, name: "boards", typ: "boards",
+		priority: 80, secret: openfluxTestSecret}
+	spare := newStubCarrier(nil)
+	wSpare := &openfluxCarrierWrap{Transport: spare, name: "spare", typ: "spare",
+		priority: 110, secret: openfluxTestSecret}
+	if err := sess.AddTransport("direct", wDirect, openfluxTestSecret, transport.ContextPlaceholder, 100); err != nil {
+		stopExit()
+		sess.Stop()
+		t.Fatalf("AddTransport: %v", err)
+	}
+	if err := sess.Start(); err != nil {
+		stopExit()
+		t.Fatalf("session start: %v", err)
+	}
+
+	a := &openfluxAdapter{
+		state:         ofStateConnected,
+		stateAt:       time.Now(),
+		startedAt:     time.Now(),
+		handshakeOK:   true,
+		activeCarrier: "direct",
+		carrierOrder:  []string{"direct", "boards", "spare"},
+		carriers: map[string]*openfluxCarrierStatus{
+			"direct": {Name: "direct", State: ofCarrierUp, DocStatus: ofDocOK},
+			"boards": {Name: "boards", State: ofCarrierReserve},
+			"spare":  {Name: "spare", State: ofCarrierReserve},
+		},
+		secret: openfluxTestSecret,
+		stopCh: make(chan struct{}),
+	}
+	hooks := &openfluxBuildHooks{onCarrierStart: a.recordCarrierStart}
+	wDirect.hooks, wBoards.hooks, wSpare.hooks = hooks, hooks, hooks
+	inst := &openfluxInstance{sess: sess, secret: openfluxTestSecret,
+		kdfContext: transport.ContextPlaceholder,
+		carriers:   []*openfluxCarrierWrap{wDirect, wBoards, wSpare}}
+	a.inst = inst
+
+	openfluxMu.Lock()
+	prev := openfluxA
+	openfluxA = a
+	openfluxMu.Unlock()
+
+	env := &openfluxStickyEnv{a: a, inst: inst, boards: boards, spare: spare}
+	env.stop = func() {
+		close(a.stopCh)
+		sess.Stop()
+		stopExit()
+		openfluxMu.Lock()
+		openfluxA = prev
+		openfluxMu.Unlock()
+	}
+	return env
+}
+
+// startWatch — запуск экономного цикла. Вызывается ПОСЛЕ ручной
+// настройки поля (manual-цель до первого тика не резервируется —
+// unreserve на зарезервированном wrap свайпнул бы raw, и контроль
+// stub.up потерялся бы).
+func (e *openfluxStickyEnv) startWatch() {
+	go e.a.watchLoop(e.inst)
+}
+
+// waitCarrier — ждём условие по полям адаптера под a.mu.
+func (e *openfluxStickyEnv) waitCarrier(t *testing.T, timeout time.Duration, check func(a *openfluxAdapter) string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		e.a.mu.Lock()
+		problem := check(e.a)
+		e.a.mu.Unlock()
+		if problem == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s\nlog: %s", problem, openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// waitLog — ждём подстроку в events-логе.
+func (e *openfluxStickyEnv) waitLog(t *testing.T, sub string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), sub) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log has no %q: %s", sub, openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestOpenFluxManualSticky: липкий ручной выбор (/activate) — держится
+// БЕССРОЧНО: моргание цели → failover временно уводит трафик, но выбор
+// сохраняется; цель ожила → возврат («switched back to manual choice»).
+// Эконом-приоритет цель не трогает. Снимается: парковка цели ошибкой,
+// другой ручной выбор, рестарт адаптера.
+func TestOpenFluxManualSticky(t *testing.T) {
+	prev := openfluxFailoverTimeout
+	defer func() { openfluxFailoverTimeout = prev }()
+	openfluxFailoverTimeout = 300 * time.Millisecond
+
+	env := openfluxNewStickyEnv(t)
+	defer env.stop()
+	// spare запаркован до конца сценария: не кандидат failover'а
+	// (его приоритет 110 выше direct) — проверяем возврат именно на direct
+	spareW := env.inst.findCarrier("spare")
+	openfluxParkWrap(spareW, "parked for test")
+
+	// sticky-выбор boards (live) ДО первого тика → переключение на неё
+	env.boards.setConnected(true)
+	env.a.mu.Lock()
+	env.a.setManualSwitchLocked("boards")
+	env.a.mu.Unlock()
+	env.startWatch()
+	env.waitLog(t, "switched active: direct ", 5*time.Second)
+	env.waitCarrier(t, 5*time.Second, func(a *openfluxAdapter) string {
+		if a.activeCarrier != "boards" {
+			return "active = " + a.activeCarrier + ", want boards"
+		}
+		if a.manualSwitch != "boards" || !a.manualSwitchWasActive {
+			return "manual choice lost after switch"
+		}
+		return ""
+	})
+
+	// boards моргнула: dead-таймаут → failover на direct; выбор НЕ снят
+	env.boards.setConnected(false)
+	env.waitLog(t, "failover: boards dead, activating direct", 10*time.Second)
+	env.waitCarrier(t, 5*time.Second, func(a *openfluxAdapter) string {
+		if a.activeCarrier != "direct" {
+			return "active = " + a.activeCarrier + ", want direct (failover)"
+		}
+		if a.manualSwitch != "boards" {
+			return "sticky manualSwitch cleared by failover: " + a.manualSwitch
+		}
+		return ""
+	})
+
+	// boards ожила → возврат на неё с событием
+	env.boards.setConnected(true)
+	env.waitLog(t, "switched back to manual choice boards", 5*time.Second)
+	env.waitCarrier(t, 5*time.Second, func(a *openfluxAdapter) string {
+		if a.activeCarrier != "boards" {
+			return "active = " + a.activeCarrier + ", want boards (switched back)"
+		}
+		return ""
+	})
+
+	// эконом-апгрейд подавлен: spare (110 > 80) live, но ручная цель
+	// неприкосновенна — активным остаётся boards
+	spareW.unpark()
+	env.spare.setConnected(true)
+	time.Sleep(900 * time.Millisecond) // 3+ тика экономики
+	env.a.mu.Lock()
+	active, manual := env.a.activeCarrier, env.a.manualSwitch
+	env.a.mu.Unlock()
+	if active != "boards" || manual != "boards" {
+		t.Fatalf("economy upgraded over manual choice: active=%q manual=%q\nlog: %s", active, manual, openfluxLogJSON(0))
+	}
+	if strings.Contains(string(openfluxLogJSON(0)), "economy: spare live with higher priority") {
+		t.Fatalf("economy upgraded live spare over sticky manual choice: %s", openfluxLogJSON(0))
+	}
+
+	// парковка цели (она активна) → откат к авто + failover на direct
+	env.spare.setConnected(false)
+	openfluxParkWrap(spareW, "parked for test")
+	openfluxParkWrap(env.inst.findCarrier("boards"), "auth: yandex docs: captcha required")
+	env.waitLog(t, "failover: boards parked, activating direct", 5*time.Second)
+	env.waitCarrier(t, 5*time.Second, func(a *openfluxAdapter) string {
+		if a.activeCarrier != "direct" {
+			return "active = " + a.activeCarrier + ", want direct (parked failover)"
+		}
+		if a.manualSwitch != "" || a.manualSwitchWasActive {
+			return "manual choice not rolled back on park"
+		}
+		return ""
+	})
+
+	// откат и по неактивной запаркованной цели: выбор снимается сразу
+	env.a.mu.Lock()
+	env.a.setManualSwitchLocked("spare")
+	env.a.mu.Unlock()
+	env.waitLog(t, "manual activate aborted: carrier parked", 5*time.Second)
+	env.waitCarrier(t, 5*time.Second, func(a *openfluxAdapter) string {
+		if a.manualSwitch != "" {
+			return "manualSwitch = " + a.manualSwitch + ", want cleared on parked target"
+		}
+		return ""
+	})
+}
+
+// TestOpenFluxUpCarrierErrorCleared: носитель ЖИВ (c.up) — в статусе нет
+// ошибки: фоновая неудачная попытка Start уже-подключённого носителя
+// пишет error ПОСЛЕ up, watchLoop чистит её КАЖДЫЙ тик. Причина остаётся
+// в LastError (json:"-": не для UI) — для /activate-таймаута.
+func TestOpenFluxUpCarrierErrorCleared(t *testing.T) {
+	env := openfluxNewStickyEnv(t)
+	defer env.stop()
+
+	// boards — активный и live (цель до первого тика)
+	env.boards.setConnected(true)
+	env.a.mu.Lock()
+	env.a.setManualSwitchLocked("boards")
+	env.a.mu.Unlock()
+	env.startWatch()
+	env.waitCarrier(t, 5*time.Second, func(a *openfluxAdapter) string {
+		if a.activeCarrier != "boards" {
+			return "active = " + a.activeCarrier + ", want boards"
+		}
+		if cs := a.carriers["boards"]; cs.State != ofCarrierUp {
+			return "boards state = " + cs.State + ", want up"
+		}
+		return ""
+	})
+
+	// фоновая попытка не удалась (уже-up носитель): ошибка легла в статус
+	env.a.recordCarrierStart("boards", errors.New("auth: yandex docs: HTTP 404 board gone"))
+	env.a.mu.Lock()
+	csErr, csState := env.a.carriers["boards"].Error, env.a.carriers["boards"].State
+	env.a.mu.Unlock()
+	if csErr == "" || csState != ofCarrierFailed {
+		t.Fatalf("after failed start: error=%q state=%q, want записана/failed", csErr, csState)
+	}
+
+	// следующий тик watchLoop: up ⇒ ошибка очищена, причина — в LastError
+	env.waitCarrier(t, 5*time.Second, func(a *openfluxAdapter) string {
+		cs := a.carriers["boards"]
+		if cs.State != ofCarrierUp {
+			return "boards state = " + cs.State + ", want up"
+		}
+		if cs.Error != "" || cs.ErrorType != "" {
+			return "up carrier keeps error: " + cs.Error
+		}
+		if !strings.Contains(cs.LastError, "HTTP 404") {
+			return "LastError lost: " + cs.LastError
+		}
+		return ""
+	})
+	// LastError не утекает в UI-статус
+	if bytes.Contains(openfluxStatusJSON(), []byte("LastError")) {
+		t.Fatalf("LastError leaked into status json: %s", openfluxStatusJSON())
+	}
+}
+
+// TestOpenFluxActivateTimeoutReason: таймаут /activate — в events-логе
+// ПРИЧИНА последней ошибки цели («не поднялся: …»), не просто «not live».
+// Липкий выбор таймаутом не снимается.
+func TestOpenFluxActivateTimeoutReason(t *testing.T) {
+	prev := openfluxActivateTimeout
+	defer func() { openfluxActivateTimeout = prev }()
+	openfluxActivateTimeout = 300 * time.Millisecond
+
+	env := openfluxNewStickyEnv(t)
+	defer env.stop()
+	// цель никогда не поднимется: её Start стаб-ошибки — HTTP 404
+	env.spare.err = errors.New("auth: yandex docs: HTTP 404 board gone")
+
+	if err := openfluxActivate("spare"); err != nil {
+		t.Fatalf("openfluxActivate: %v", err)
+	}
+	env.waitLog(t, "manual activate failed: not live within 300ms: ", 10*time.Second)
+	env.waitLog(t, "HTTP 404 board gone", 10*time.Second)
+	env.waitCarrier(t, 5*time.Second, func(a *openfluxAdapter) string {
+		if a.manualSwitch != "spare" {
+			return "manualSwitch = " + a.manualSwitch + ", want sticky spare"
+		}
+		if a.activeCarrier != "direct" {
+			return "active = " + a.activeCarrier + ", want direct"
+		}
+		return ""
+	})
 }
 
 // TestOpenFluxRetryHandlerFastUnderHeavyBuild: POST-хендлеры не блокируются

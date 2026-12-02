@@ -1272,13 +1272,21 @@ func openfluxActivate(carrier string) error {
 				return // switched: прежний активный зарезервирует сам цикл
 			}
 			if manual != carrier || time.Now().After(deadline) {
-				// цель снята (запарковалась) или таймаут — остаёмся
+				// цель снята (запарковалась/выбор сменился) или таймаут.
+				// Липкий выбор НЕ снимаем: смерть-не-парковка не откатывает —
+				// цель поднимется, экономный цикл вернёт её активной.
+				// Причина — из LastError носителя (не просто «not live»).
 				a.mu.Lock()
-				if a.manualSwitch == carrier {
-					a.manualSwitch = ""
+				reason := ""
+				if c := a.carriers[carrier]; c != nil {
+					reason = c.LastError
 				}
 				a.mu.Unlock()
-				a.logf("carrier", carrier, "manual activate failed: not live within %s", openfluxActivateTimeout)
+				if reason != "" {
+					a.logf("carrier", carrier, "manual activate failed: not live within %s: %s", openfluxActivateTimeout, reason)
+				} else {
+					a.logf("carrier", carrier, "manual activate failed: not live within %s", openfluxActivateTimeout)
+				}
 				return
 			}
 			time.Sleep(100 * time.Millisecond)
@@ -1365,7 +1373,8 @@ type openfluxCarrierStatus struct {
 	CookiesAt   time.Time `json:"cookiesAt"`
 	Updated     time.Time `json:"updated"`
 
-	URL string `json:"-"` // URL носителя (для captcha-блока статуса)
+	URL       string `json:"-"` // URL носителя (для captcha-блока статуса)
+	LastError string `json:"-"` // последняя ошибка запуска: причина для /activate-таймаута, в UI не показывается
 }
 
 // openfluxCaptchaStatus — незакрытая капча/логин-требование.
@@ -1439,9 +1448,10 @@ type openfluxAdapter struct {
 	// резервирования, БЕЗ претензии на активность (активный остаётся,
 	// пока жив; мёртв — обычный failover может выбрать цель).
 	// Единственный слот: последний ручной выбор побеждает.
-	manualSwitch     string    // /activate: цель явного переключения
-	manualWarm       string    // ⟳ retry: цель «тёплого» пробуждения
-	manualGraceUntil time.Time // grace: до этого времени цель не резервируется
+	manualSwitch          string    // /activate: цель явного переключения (липкая: держится до парковки цели, смены выбора или рестарта)
+	manualWarm            string    // ⟳ retry: цель «тёплого» пробуждения
+	manualGraceUntil      time.Time // grace: до этого времени цель не резервируется (только manualWarm)
+	manualSwitchWasActive bool      // липкий выбор уже был активным (для события «switched back»)
 
 	log        []openfluxLogEntry
 	logCursor  int64
@@ -1543,6 +1553,7 @@ func (a *openfluxAdapter) recordCarrierStart(name string, err error) {
 	}
 	errType, doc := openfluxClassifyError(err.Error())
 	c.Error = openfluxSanitize(err.Error(), a.secret)
+	c.LastError = c.Error
 	c.ErrorType = errType
 	c.DocStatus = doc
 	if errors.Is(err, errOpenFluxAttemptTimeout) || errType == "captcha" || errType == "login" || errType == "parse" {
@@ -1909,11 +1920,14 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 				continue
 			}
 			if c.up {
-				if cs.State != ofCarrierUp {
+				// носитель ЖИВ: красного в статусе быть не должно — чистим
+				// ошибку КАЖДЫЙ тик (не только на переход в up): фоновая
+				// неудачная попытка Start уже-подключённого носителя пишет
+				// error ПОСЛЕ up и иначе висит рядом с «работает».
+				// Причина остаётся в c.LastError (для /activate-таймаута).
+				if cs.State != ofCarrierUp || cs.Error != "" || cs.ErrorType != "" {
 					cs.State = ofCarrierUp
 					cs.DocStatus = ofDocOK
-					// носитель ожил: captcha/login снята и СТАРАЯ ошибка
-					// тоже (иначе красный текст висит рядом с «работает»)
 					cs.ErrorType = ""
 					cs.Error = ""
 					cs.Updated = time.Now()
@@ -1981,34 +1995,35 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 				}
 				return best
 			}
-			// grace ручного выбора истёк — обычная логика (резерв/
-			// фолбэк) дальше действует сама; manualWarm НЕ переключает
-			// активность — при истёкшем grace без live цель просто
-			// резервируется обратно
-			for _, m := range []string{a.manualSwitch, a.manualWarm} {
-				if m != "" && m != a.activeCarrier && time.Now().After(a.manualGraceUntil) {
-					a.openfluxLogLocked("carrier", m, "manual grace expired")
-					if m == a.manualSwitch {
-						a.manualSwitch = ""
-					} else {
-						a.manualWarm = ""
-					}
-				}
+			// grace — только для warm (⟳ «разбудить в тепло»): истёк без
+			// live — цель резервируется обратно. manualSwitch (/activate) —
+			// ЛИПКИЙ: бессрочно, до парковки цели ошибкой / другого
+			// ручного выбора / рестарта адаптера; моргнувшая цель не
+			// снимает его — как только снова live, возвращаемся на неё.
+			if a.manualWarm != "" && a.manualWarm != a.activeCarrier &&
+				time.Now().After(a.manualGraceUntil) {
+				a.openfluxLogLocked("carrier", a.manualWarm, "manual grace expired")
+				a.manualWarm = ""
 			}
 			switch {
 			case a.manualSwitch != "" && a.manualSwitch != cur:
-				// ЯВНОЕ переключение (/activate): линк уже добавлен
-				// хендлером; grace защищает от резерва, ждём live и
-				// переключаемся
+				// ЯВНОЕ ЛИПКОЕ переключение (/activate): цель не запаркована
+				// и live — становимся/возвращаемся на неё (моргающая цель:
+				// failover временно уводил трафик — вернулись)
 				for _, c := range cl {
 					if c.name == a.manualSwitch {
 						if c.parked {
 							// цель запарковалась ошибкой — откат к авто
 							a.manualSwitch = ""
-							a.logf("carrier", c.name, "manual activate aborted: carrier parked")
+							a.manualSwitchWasActive = false
+							a.openfluxLogLocked("carrier", c.name, "manual activate aborted: carrier parked")
 						} else if c.up {
 							wakeName = c.name
-							wakeReason = fmt.Sprintf("switched active: %s -> %s", cur, c.name)
+							if a.manualSwitchWasActive {
+								wakeReason = "switched back to manual choice " + c.name
+							} else {
+								wakeReason = fmt.Sprintf("switched active: %s -> %s", cur, c.name)
+							}
 						}
 					}
 				}
@@ -2020,6 +2035,7 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 			case curParked:
 				if cur == a.manualSwitch {
 					a.manualSwitch = ""
+					a.manualSwitchWasActive = false
 				}
 				if cur == a.manualWarm {
 					a.manualWarm = ""
@@ -2037,9 +2053,8 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 					a.activeDeadSince = time.Now()
 				}
 				if time.Since(a.activeDeadSince) >= openfluxFailoverTimeout {
-					if cur == a.manualSwitch {
-						a.manualSwitch = "" // ручной выбор умер — авто-экономика дальше
-					}
+					// manualSwitch НЕ снимаем (липкий): моргнувшая цель
+					// вернётся как только live; warm — снят
 					if cur == a.manualWarm {
 						a.manualWarm = ""
 					}
@@ -2052,11 +2067,14 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 				}
 			default:
 				a.activeDeadSince = time.Time{}
-				// апгрейд: live-кандидат с бОльшим приоритетом
-				if best := bestAny("", true); best != "" && best != cur {
-					for _, c := range cl {
-						if c.name == best && c.priority > curPriority {
-							wakeName, wakeReason = best, fmt.Sprintf("economy: %s live with higher priority, activating", best)
+				// апгрейд по эконом-приоритету — только БЕЗ липкого
+				// ручного выбора (пользовательская цель неприкосновенна)
+				if a.manualSwitch == "" {
+					if best := bestAny("", true); best != "" && best != cur {
+						for _, c := range cl {
+							if c.name == best && c.priority > curPriority {
+								wakeName, wakeReason = best, fmt.Sprintf("economy: %s live with higher priority, activating", best)
+							}
 						}
 					}
 				}
@@ -2064,6 +2082,9 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 			if wakeName != "" {
 				a.activeCarrier = wakeName
 				a.activeDeadSince = time.Time{}
+				if wakeName == a.manualSwitch {
+					a.manualSwitchWasActive = true
+				}
 			}
 			// в резерв — все не-активные не-запаркованные (live и
 			// недоподнятые: ретраи зря не жгутся)
@@ -2392,12 +2413,15 @@ func (a *openfluxAdapter) clearExitAuthLocked(name string) {
 	}
 }
 
-// setManualSwitchLocked — явное переключение (/activate): grace + цель
-// становится активной при live. Вызывающий держит a.mu.
+// setManualSwitchLocked — явное переключение (/activate): цель становится
+// активной при live и держится БЕССРОЧНО (липкая): экономика её не трогает,
+// failover при моргании лишь временно уводит трафик. Снимается только
+// парковкой цели, новым ручным выбором или рестартом адаптера.
+// Вызывающий держит a.mu.
 func (a *openfluxAdapter) setManualSwitchLocked(name string) {
 	a.manualSwitch = name
+	a.manualSwitchWasActive = false
 	a.manualWarm = ""
-	a.manualGraceUntil = time.Now().Add(openfluxManualGrace)
 }
 
 // setManualWarmLocked — «разбудить в тепло» (⟳ retry из резерва): grace
@@ -2405,6 +2429,7 @@ func (a *openfluxAdapter) setManualSwitchLocked(name string) {
 func (a *openfluxAdapter) setManualWarmLocked(name string) {
 	a.manualWarm = name
 	a.manualSwitch = ""
+	a.manualSwitchWasActive = false
 	a.manualGraceUntil = time.Now().Add(openfluxManualGrace)
 }
 
