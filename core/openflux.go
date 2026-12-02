@@ -28,6 +28,7 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport/manager"
 	"github.com/p1neappleXpress/OpenFlux/transport/registry"
 	"github.com/p1neappleXpress/OpenFlux/tunnel"
+	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
 // OpenFluxConfig — секция "openflux" обёртки: {"url":"openflux://v1/..."}.
@@ -674,6 +675,8 @@ func (w *openfluxCarrierWrap) SendWithHeadroom(buf []byte) error {
 type openfluxInstance struct {
 	sess       *transport.Session
 	mgr        *manager.Manager
+	demux      *transport.PortDemux // remote-auth: split входящих пакетов main|side
+	authProxy  *openfluxAuthProxy   // remote-auth: ленивый HTTP-прокси (loopback)
 	tun        *tunnel.TCPTunnel
 	carriers   []*openfluxCarrierWrap // raw-обёртки для IsConnected/Stats
 	secret     string
@@ -693,6 +696,9 @@ func (o *openfluxInstance) findCarrier(name string) *openfluxCarrierWrap {
 // close гасит инстанс: gVisor-стек, затем carriers сессии. SOCKS5-фронтенд
 // (если поднят) гасится ДО этого вызовом socks5Server.stop(). Идемпотентен.
 func (o *openfluxInstance) close() {
+	if o.authProxy != nil {
+		o.authProxy.close()
+	}
 	if o.tun != nil {
 		o.tun.Close()
 	}
@@ -773,6 +779,13 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance
 	})
 
 	inst := &openfluxInstance{sess: sess, mgr: mgr, secret: c.Secret, kdfContext: kdfContext}
+	// remote-auth: PortDemux над менеджером (как их main.go: trans =
+	// demux) — входящие IPv4 делятся по dst-порту: [12000..12999] →
+	// side-стек remote-auth, остальное → главный туннель. С control-каналом
+	// не конфликтует: demux занимает только Receive (данные), а
+	// SetControlHandler/DispatchControl живут уровнем сессии.
+	inst.demux = transport.NewPortDemux(mgr, openfluxAuthProxyPortLo, openfluxAuthProxyPortHi)
+	inst.authProxy = &openfluxAuthProxy{demux: inst.demux}
 	// ЛЕНИВЫЙ СТАРТ: AddTransport = новый линк = scrypt ~32 МиБ; при
 	// рестарте по смене сети пять дериваций поверх базовых ~40 МиБ heapSys
 	// убивали процесс. В сессию с build'а идёт ТОЛЬКО лучший по приоритету
@@ -835,7 +848,9 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance
 	}
 
 	openfluxTuneBuffers()
-	inst.tun = tunnel.NewTCPTunnelMode(sess, false, tunnel.ExitModeL4)
+	// главный туннель — НАД demux (их main.go: trans = demux): его Receive
+	// ставит main-ветку, Send идёт через менеджер в сессию как раньше
+	inst.tun = tunnel.NewTCPTunnelMode(inst.demux, false, tunnel.ExitModeL4)
 	if err := inst.tun.Err(); err != nil {
 		_ = sess.Stop()
 		return nil, fmt.Errorf("tunnel: %w", err)
@@ -1362,7 +1377,8 @@ type openfluxCaptchaStatus struct {
 	Carrier string    `json:"carrier"`
 	URL     string    `json:"url"`
 	Reason  string    `json:"reason"`
-	UA      string    `json:"ua"` // UA транспорта: WebView должен открыть капчу с ним
+	UA      string    `json:"ua"`              // UA транспорта: WebView должен открыть капчу с ним
+	Proxy   string    `json:"proxy,omitempty"` // scope=exit: HTTP-прокси через туннель (куки с адреса ноды)
 	Time    time.Time `json:"time"`
 }
 
@@ -1571,7 +1587,7 @@ func (a *openfluxAdapter) recordCaptcha(name, url, reason string) {
 // OfferCookies при submit). Локальный носитель не паркуем.
 func (a *openfluxAdapter) recordExitAuth(name, url, reason string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	inst := a.inst
 	a.exitAuth = &openfluxCaptchaStatus{
 		Scope:   "exit",
 		Carrier: name,
@@ -1581,6 +1597,19 @@ func (a *openfluxAdapter) recordExitAuth(name, url, reason string) {
 		Time:    time.Now(),
 	}
 	a.openfluxLogLocked("captcha", name, "exit's carrier needs a check (login/captcha): "+reason)
+	a.mu.Unlock()
+
+	// прогреваем remote-auth прокси (не в колбэке: их документация требует
+	// не блокировать; старт лёгкий — side-стек без новой деривации)
+	if inst != nil && inst.authProxy != nil {
+		go func() {
+			if addr, err := inst.authProxy.start(); err == nil {
+				a.logf("auth-proxy", name, "remote auth proxy up: %s", addr)
+			} else {
+				a.logf("auth-proxy", name, "remote auth proxy failed: %s", openfluxSanitize(err.Error(), a.secret))
+			}
+		}()
+	}
 }
 
 // startFailureModeLocked — классификация провала Session.Start.
@@ -2403,11 +2432,19 @@ func (a *openfluxAdapter) carrierTypeOf(name string) string {
 // конфига носителя, reason — из классификации, time — последнее событие.
 // Очищается, когда носитель ожил (watchLoop чистит errorType) или cookies
 // применены (submit чистит).
-func (a *openfluxAdapter) captchaStatusLocked() *openfluxCaptchaStatus {
+func (a *openfluxAdapter) captchaStatusLocked(sessConnected bool) *openfluxCaptchaStatus {
 	// приоритет: запрос ОТ EXIT (cookies нужны ноде, юзер должен их
 	// передать) > локальный notifier-event > вычисленный из носителей
 	if a.exitAuth != nil {
-		return a.exitAuth
+		st := *a.exitAuth
+		// прокси адрес — только при живой сессии (он работает через
+		// туннель); snapshot не поднимает прокси и не блокирует
+		if sessConnected && a.inst != nil && a.inst.authProxy != nil {
+			if addr := a.inst.authProxy.snapshot(); addr != "" {
+				st.Proxy = addr
+			}
+		}
+		return &st
 	}
 	if a.captcha != nil {
 		return a.captcha
@@ -2458,6 +2495,13 @@ func openfluxStatusJSON() []byte {
 				"reconnects":    st.Reconnects,
 				"connected":     st.Connected,
 			},
+		}
+	}
+
+	sessConnected := false
+	if sd, ok := sessData.(map[string]any); ok {
+		if v, ok := sd["connected"].(bool); ok {
+			sessConnected = v
 		}
 	}
 
@@ -2513,7 +2557,7 @@ func openfluxStatusJSON() []byte {
 		},
 		"session":    sessData,
 		"carriers":   carriers,
-		"captcha":    a.captchaStatusLocked(),
+		"captcha":    a.captchaStatusLocked(sessConnected),
 		"socksAddr":  a.socksAddr,
 		"logCursor":  a.logCursor,
 		"logDropped": a.logDropped,
@@ -2606,6 +2650,83 @@ var openfluxCarrierUA = map[string]string{
 	"vyandex": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) Gecko/20100101 Firefox/153.0",
 	"yandex":  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) Gecko/20100101 Firefox/153.0",
 	"boards":  "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36",
+}
+
+// openfluxAuthProxyPortLo/Hi — локальные TCP-порты side-стека remote-auth
+// (как их auth_proxy.go: ниже ephemeral-диапазона gVisor 16000+, не
+// пересекаются с главным клиентским стеком туннеля).
+const (
+	openfluxAuthProxyPortLo = 12000
+	openfluxAuthProxyPortHi = 12999
+)
+
+// openfluxAuthProxy — ленивый HTTP-прокси для remote-auth (как их
+// remoteAuthProxy): WebView открывает страницу проверки ЧЕРЕЗ этот прокси
+// — соединения идут side-стеком через туннель и выходят с адреса EXIT
+// (куки Яндекса привязаны к IP: с IP телефона они не подходят ноде).
+// Прокси — plain HTTP (CONNECT + absolute-URI), loopback-only, живёт пока
+// жив адаптер.
+type openfluxAuthProxy struct {
+	demux *transport.PortDemux
+
+	once sync.Once
+	mu   sync.Mutex
+	addr string
+	err  error
+	ln   net.Listener
+	side *tunnel.TCPTunnel
+}
+
+// start — однократный подъём (side-стек на портах [lo,hi] demux'а +
+// HTTP-прокси на loopback). Повторные вызовы возвращают тот же адрес.
+func (p *openfluxAuthProxy) start() (string, error) {
+	p.once.Do(func() {
+		side, err := tunnel.NewSideTunnel(p.demux.Side(), openfluxAuthProxyPortLo, openfluxAuthProxyPortHi)
+		if err != nil {
+			p.err = err
+			return
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			side.Close()
+			p.err = err
+			return
+		}
+		p.mu.Lock()
+		p.side, p.ln = side, ln
+		p.addr = ln.Addr().String()
+		p.mu.Unlock()
+		addr := ln.Addr().String()
+		utils.Debugf("[OPENFLUX] remote auth proxy on %s", addr)
+		utils.SafeGo("openflux-auth-proxy", func() {
+			_ = tunnel.ServeHTTPProxy(ln, side.DialTCP)
+		})
+	})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.addr, p.err
+}
+
+// snapshot — адрес без подъёма (для статуса: не блокирует).
+func (p *openfluxAuthProxy) snapshot() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.addr
+}
+
+// close гасит прокси (listener + side-стек). Идемпотентен.
+func (p *openfluxAuthProxy) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ln != nil {
+		_ = p.ln.Close()
+		p.ln = nil
+	}
+	if p.side != nil {
+		p.side.Close()
+		p.side = nil
+	}
+	p.addr = ""
 }
 
 // openfluxIPCandidateRE — кандидаты IP в тексте ответа (IPv4/IPv6:
@@ -2705,6 +2826,29 @@ func openfluxExitIPRefresh() {
 		a.exitIP.Error = ""
 		a.openfluxLogLocked("exit-ip", "", "exit ip: "+ip+" ("+target+")")
 	}()
+}
+
+// openfluxAuthProxyAddr — адрес remote-auth HTTP-прокси (лениво поднимает;
+// работает через туннель — имеет смысл при живой сессии). Пустая строка
+// и ошибка — когда поднимать нечего.
+func openfluxAuthProxyAddr() (string, error) {
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	if a == nil {
+		return "", errors.New("adapter not running")
+	}
+	inst := a.instSnapshot()
+	if inst == nil || inst.authProxy == nil {
+		return "", errors.New("adapter not running")
+	}
+	a.mu.Lock()
+	connected := a.handshakeOK && a.state != ofStateStopped && a.state != ofStateFailed
+	a.mu.Unlock()
+	if !connected {
+		return "", errors.New("session not connected")
+	}
+	return inst.authProxy.start()
 }
 
 // openfluxExitIPJSON — кэшированный результат {ip,time,error,inProgress}.

@@ -1,3 +1,4 @@
+import Network
 import SwiftUI
 import WebKit
 
@@ -13,6 +14,11 @@ struct OpenFluxAuthSheet: View {
     let ua: String?
     /// id сервера — ключ для pending-cookies при недоступном туннеле
     let serverID: UUID
+    /// HTTP-прокси через туннель (host:port) для scope=exit: Яндекс должен
+    /// видеть IP ноды, иначе куки не подойдут; nil — ходим напрямую
+    let proxy: String?
+    /// scope капчи: "exit" — проверка нужна серверу, "local"/nil — локально
+    let scope: String?
 
     @Environment(\.dismiss) private var dismiss
     @State private var cookieString = ""
@@ -88,10 +94,26 @@ struct OpenFluxAuthSheet: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
             }
+            if scope == "exit" {
+                if let proxy, !proxy.isEmpty {
+                    Text("Проверка идёт через сервер — куки будут привязаны к нему")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 4)
+                } else {
+                    Text("Прокси через сервер недоступен — куки могут не подойти ноде")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 4)
+                }
+            }
             ZStack {
                 YandexWebView(
                     url: startURL,
                     ua: ua,
+                    proxy: proxy,
                     reloadToken: reloadToken,
                     onUpdate: { cookies, hasSession in
                         self.cookieString = cookies
@@ -216,6 +238,8 @@ struct OpenFluxAuthSheet: View {
 private struct YandexWebView: UIViewRepresentable {
     let url: URL
     let ua: String?
+    /// HTTP-прокси host:port через туннель (scope=exit); nil — напрямую
+    let proxy: String?
     /// Бампается для reload тем же URL (после ошибки загрузки)
     let reloadToken: Int
     let onUpdate: (String, Bool) -> Void
@@ -226,7 +250,15 @@ private struct YandexWebView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        let web = WKWebView()
+        let configuration = WKWebViewConfiguration()
+        if let proxy, !proxy.isEmpty, let proxyConfig = Coordinator.proxyConfiguration(proxy) {
+            // Non-persistent store с прокси: cookies Яндекса собираются
+            // из него же (observe ниже берёт store этого webView)
+            let store = WKWebsiteDataStore.nonPersistent()
+            store.proxyConfigurations = [proxyConfig]
+            configuration.websiteDataStore = store
+        }
+        let web = WKWebView(frame: .zero, configuration: configuration)
         if let ua, !ua.isEmpty {
             web.customUserAgent = ua
         }
@@ -293,6 +325,19 @@ private struct YandexWebView: UIViewRepresentable {
         }
 
         // MARK: Cookies
+
+        /// host:port -> HTTP CONNECT-прокси (nil — некорректный адрес)
+        static func proxyConfiguration(_ addr: String) -> ProxyConfiguration? {
+            let parts = addr.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2,
+                  let port = UInt16(parts[1]),
+                  let port = NWEndpoint.Port(rawValue: port),
+                  !parts[0].isEmpty
+            else { return nil }
+            return ProxyConfiguration(
+                httpCONNECTProxy: NWEndpoint.hostPort(host: NWEndpoint.Host(String(parts[0])), port: port)
+            )
+        }
 
         func observe(store: WKHTTPCookieStore) {
             cookieStore = store

@@ -51,6 +51,14 @@ enum OpenFluxStatusClient {
         return (try? JSONDecoder().decode(OpenFluxExitIPStart.self, from: data))?.started ?? false
     }
 
+    /// GET /openflux/auth-proxy — лениво поднимает remote-auth прокси (для
+    /// scope=exit); nil — 404/расширение недоступно
+    static func authProxy() async -> String? {
+        let response: OpenFluxAuthProxy? = await get("/openflux/auth-proxy")
+        guard let addr = response?.addr, !addr.isEmpty else { return nil }
+        return addr
+    }
+
     /// POST /openflux/cookies — сырая cookie-строка (как из WKWebView)
     /// в живой носитель; restart=true — адаптер был parked и перезапускается
     static func submitCookies(carrier: String, cookie: String) async -> OpenFluxSubmitResult? {
@@ -153,6 +161,7 @@ struct OpenFluxCaptcha: Codable {
     var time: String?
     var scope: String?
     var ua: String?
+    var proxy: String?
 }
 
 struct OpenFluxExitIP: Codable {
@@ -185,6 +194,10 @@ struct OpenFluxLogEntry: Codable, Identifiable {
     var carrier: String?
     var message: String?
     var id: Int { cursor ?? 0 }
+}
+
+struct OpenFluxAuthProxy: Codable {
+    var addr: String?
 }
 
 struct OpenFluxExitIPStart: Codable {

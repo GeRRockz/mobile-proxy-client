@@ -129,6 +129,9 @@ struct OpenFluxDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = OpenFluxDetailModel()
     @State private var showAuth = false
+    /// Прокси remote-auth для sheet (scope=exit): из captcha.proxy либо
+    /// лениво поднятый через /openflux/auth-proxy
+    @State private var authSheetProxy: String?
     let server: ServerItem
 
     var body: some View {
@@ -167,8 +170,31 @@ struct OpenFluxDetailView: View {
                 carrier: authCarrier,
                 startURL: authStartURL,
                 ua: model.status?.captcha?.ua,
-                serverID: server.id
+                serverID: server.id,
+                proxy: authSheetProxy,
+                scope: model.status?.captcha?.scope
             )
+        }
+    }
+
+    /// Открыть проверку: для scope=exit берём captcha.proxy либо лениво
+    /// поднимаем прокси через /openflux/auth-proxy; недоступен — sheet
+    /// покажет предупреждение и попробует напрямую
+    private func openAuth() {
+        let captcha = model.status?.captcha
+        if let proxy = captcha?.proxy, !proxy.isEmpty {
+            authSheetProxy = proxy
+            showAuth = true
+            return
+        }
+        guard captcha?.scope == "exit" else {
+            authSheetProxy = nil
+            showAuth = true
+            return
+        }
+        Task {
+            authSheetProxy = await OpenFluxStatusClient.authProxy()
+            showAuth = true
         }
     }
 
@@ -268,7 +294,7 @@ struct OpenFluxDetailView: View {
             }
             HStack(spacing: 12) {
                 Button {
-                    showAuth = true
+                    openAuth()
                 } label: {
                     Label("Пройти проверку", systemImage: "checkmark.shield")
                 }
@@ -450,7 +476,7 @@ struct OpenFluxDetailView: View {
                 .buttonStyle(.bordered)
             }
             Button {
-                showAuth = true
+                openAuth()
             } label: {
                 Label("Пройти проверку", systemImage: "checkmark.shield")
             }

@@ -46,7 +46,11 @@ var (
 //
 //	адаптер (SOCKS/gVisor путь);
 //
-// GET  /openflux/exit-ip  — кэшированный результат {ip,time,error}.
+// GET  /openflux/exit-ip  — кэшированный результат {ip,time,error};
+// GET  /openflux/auth-proxy — remote-auth прокси {addr} (лениво поднимает;
+//
+//	404, если нет адаптера/сессии).
+//
 // Прочее — 404.
 func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/openflux/") && r.Method == http.MethodPost {
@@ -242,6 +246,14 @@ func diagOpenFluxGet(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/openflux/status":
 		_, _ = w.Write(openfluxStatusJSON())
+	case "/openflux/auth-proxy":
+		addr, err := openfluxAuthProxyAddr()
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write(mustJSON(map[string]string{"error": err.Error()}))
+			return
+		}
+		_, _ = w.Write(mustJSON(map[string]string{"addr": addr}))
 	case "/openflux/log":
 		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 		_, _ = w.Write(openfluxLogJSON(since))

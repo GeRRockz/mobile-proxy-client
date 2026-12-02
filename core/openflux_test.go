@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"context"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,6 +29,7 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/transport/manager"
 	"github.com/p1neappleXpress/OpenFlux/transport/registry"
+	"github.com/p1neappleXpress/OpenFlux/tunnel"
 )
 
 // openfluxTestSecret — фейковый ключ (не секрет), длина ≥ MinSecretChars.
@@ -4364,5 +4367,211 @@ func TestOpenFluxRetryWarmNoSwitch(t *testing.T) {
 	}
 	if !strings.Contains(string(openfluxLogJSON(0)), "switched active") {
 		t.Fatalf("log has no switch event after activate: %s", openfluxLogJSON(0))
+	}
+}
+
+// openfluxTestExitFull — loopback-exit с L4-туннелем (как реальная нода):
+// session (exit) + direct (listen) + TCPTunnel exit-mode — форвардит TCP
+// из туннеля в интернет (в тестах — в локальный стаб).
+func openfluxTestExitFull(t *testing.T, secret string) (dial string, stop func()) {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	listen := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+
+	sess, err := transport.NewSession(transport.PeerParameters{
+		Capabilities: transport.CapabilityIPv4 | transport.CapabilityTCP |
+			transport.CapabilityUDP | transport.CapabilityICMPErrors,
+		MaxPacketSize: transport.MaxNegotiatedPacket,
+	}, true)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	raw, err := registry.New("direct", "", map[string]any{"listen": listen}, registry.Options{
+		Base:      transport.DefaultConfig(),
+		IsExit:    true,
+		LowMemory: true,
+	})
+	if err != nil {
+		t.Fatalf("registry.New direct: %v", err)
+	}
+	if err := sess.AddTransport("direct", raw, secret, transport.ContextPlaceholder, 0); err != nil {
+		t.Fatalf("AddTransport: %v", err)
+	}
+	if err := sess.Start(); err != nil {
+		t.Fatalf("exit session start: %v", err)
+	}
+	// L4-выход: gVisor-стек поверх exit-сессии, TCP-форвардер диалит цели
+	etun := tunnel.NewTCPTunnelMode(sess, true, tunnel.ExitModeL4)
+	return listen, func() {
+		etun.Close()
+		_ = sess.Stop()
+	}
+}
+
+// TestOpenFluxAuthProxy: remote-auth прокси поднимается при exitAuth,
+// проксирует HTTP ЧЕРЕЗ туннель (запрос через прокси доходит до
+// локального стаба через exit-ноду), статус captcha.proxy при
+// scope=exit+connected, закрытие при stop.
+func TestOpenFluxAuthProxy(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+
+	// HTTP-стаб «интернета» с адреса ноды. КлючИК: клиентский side-стек
+	// диалит ЦЕЛЬ как обычный адрес — 127.0.0.1 gVisor считает loopback'ом
+	// и заворачивает обратно (см. их сеттинг: реальные адреса), поэтому
+	// стаб слушает на LAN-IP машины (exit диалит dst буквально).
+	lanIP := openfluxTestLANIP(t)
+	ln, err := net.Listen("tcp", net.JoinHostPort(lanIP, "0"))
+	if err != nil {
+		t.Fatalf("listen lan: %v", err)
+	}
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "remote-auth-ok")
+	}))
+	target.Listener = ln
+	target.Start()
+	defer target.Close()
+
+	dial, stopExit := openfluxTestExitFull(t, openfluxTestSecret)
+	defer stopExit()
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: openfluxTestDirectLink(t, dial)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+
+	// ДО события: status.captcha пуст, прокси не поднят
+	if a.captchaStatusLocked(true) != nil {
+		t.Fatal("captcha present without a remote auth event")
+	}
+	inst := a.instSnapshot()
+	if got := inst.authProxy.snapshot(); got != "" {
+		t.Fatalf("proxy warmed before exitAuth: %q", got)
+	}
+
+	// exitAuth (как пришёл бы от Manager.SetRemoteAuthNotifier)
+	a.recordExitAuth("vyandex", "https://docs.yandex.ru/edit/d/x", "login")
+
+	// прокси поднялся + статус captcha.proxy (scope=exit + connected)
+	deadline := time.Now().Add(10 * time.Second)
+	var proxyAddr string
+	for {
+		if st := a.captchaStatusLocked(true); st != nil && st.Proxy != "" {
+			proxyAddr = st.Proxy
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("captcha.proxy not set: %+v", a.captchaStatusLocked(true))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.HasPrefix(proxyAddr, "127.0.0.1:") {
+		t.Fatalf("proxy addr = %q, want loopback", proxyAddr)
+	}
+	if !strings.Contains(string(openfluxStatusJSON()), `"proxy":"127.0.0.1:`) {
+		t.Fatal("status JSON has no proxy field")
+	}
+
+	// HTTP GET через прокси: absolute-URI запрос идёт side-стеком через
+	// туннель и выходит с ноды (стаб видит соединение)
+	proxyURL, _ := url.Parse("http://" + proxyAddr)
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+		},
+	}
+	resp, err := client.Get(target.URL)
+	if err != nil {
+		t.Fatalf("GET through auth proxy: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "remote-auth-ok" {
+		t.Fatalf("proxy body = %q", body)
+	}
+
+	// CONNECT-путь (WebView использует CONNECT для https)
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	targetAddr := strings.TrimPrefix(target.URL, "http://")
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetAddr, targetAddr)
+	br := bufio.NewReader(conn)
+	reply, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("CONNECT reply: %v", err)
+	}
+	if !strings.Contains(reply, "200") {
+		t.Fatalf("CONNECT reply = %q", reply)
+	}
+	_ = conn.Close()
+
+	// stop: прокси погашен
+	openfluxStop()
+	if got := inst.authProxy.snapshot(); got != "" {
+		t.Fatalf("proxy not closed on stop: %q", got)
+	}
+	if _, err := net.DialTimeout("tcp", proxyAddr, time.Second); err == nil {
+		t.Fatal("proxy listener still accepting after stop")
+	}
+}
+
+// openfluxTestLANIP — первый non-loopback IPv4 машины (UDP-трюк: пакет
+// не шлётся, ядро лишь выбирает интерфейс/адрес).
+func openfluxTestLANIP(t *testing.T) string {
+	t.Helper()
+	c, err := net.Dial("udp", "8.8.8.8:80")
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer c.Close()
+	return c.LocalAddr().(*net.UDPAddr).IP.String()
+}
+
+// TestOpenFluxAuthProxyNotReady: без адаптера/сессии endpoint-хелпер
+// возвращает ошибку (404 на HTTP).
+func TestOpenFluxAuthProxyNotReady(t *testing.T) {
+	if _, err := openfluxAuthProxyAddr(); err == nil {
+		t.Fatal("auth proxy addr without adapter")
+	}
+
+	openfluxMu.Lock()
+	a := &openfluxAdapter{
+		state:    ofStateConnecting,
+		stopCh:   make(chan struct{}),
+		carriers: map[string]*openfluxCarrierStatus{},
+	}
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = nil
+		openfluxMu.Unlock()
+	}()
+	// инстанса нет → «adapter not running»
+	if _, err := openfluxAuthProxyAddr(); err == nil {
+		t.Fatal("auth proxy addr without instance")
+	}
+
+	// инстанс есть, сессия не connected → «session not connected»
+	a.inst = &openfluxInstance{authProxy: &openfluxAuthProxy{}}
+	if _, err := openfluxAuthProxyAddr(); err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("auth proxy addr without session: %v", err)
 	}
 }
