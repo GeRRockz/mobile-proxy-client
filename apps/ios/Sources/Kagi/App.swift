@@ -2734,6 +2734,8 @@ struct ServersView: View {
     @State private var showJSONImport = false
     @State private var showQRScan = false
     @State private var openFluxDetail: ServerItem?
+    /// Подписка, ожидающая подтверждения удаления
+    @State private var pendingDeleteSub: Subscription?
 
     var body: some View {
         NavigationStack {
@@ -2767,6 +2769,22 @@ struct ServersView: View {
                 }
             }
             .listSectionSpacing(8)
+            .confirmationDialog(
+                "Удалить подписку?",
+                isPresented: Binding(
+                    get: { pendingDeleteSub != nil },
+                    set: { if !$0 { pendingDeleteSub = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingDeleteSub
+            ) { sub in
+                Button("Удалить", role: .destructive) {
+                    vm.deleteSubscription(sub.id)
+                }
+                Button("Отмена", role: .cancel) {}
+            } message: { sub in
+                Text("Подписка «\(sub.title.isEmpty ? hostOf(sub.url) : sub.title)» и её серверы будут удалены")
+            }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Серверы")
             .toolbar {
@@ -2909,10 +2927,12 @@ struct ServersView: View {
     }
 
     /// Заголовок подписки-карточка: название + счётчик, сворачивание,
-    /// галочка активной, обновление, удаление; info/announce, трафик и срок
+    /// галочка активной, обновление, удаление; info/announce, трафик и срок.
+    /// Все кнопки — borderless с отдельной хит-зоной: без явного buttonStyle
+    /// List-строка активирует сразу все кнопки при тапе в любое место.
     private func subscriptionHeaderCard(_ sub: Subscription, collapsed: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Button {
                     vm.toggleCollapsed(sub.id)
                 } label: {
@@ -2924,8 +2944,9 @@ struct ServersView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
                     }
+                    .padding(.vertical, 4)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 Spacer()
                 Text(sub.servers.isEmpty ? "" : serverCountText(sub.servers.count))
                     .font(.caption)
@@ -2938,27 +2959,37 @@ struct ServersView: View {
                         .font(.caption)
                         .foregroundStyle(vm.activeSubID == sub.id
                             ? theme.accentColor : .secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .accessibilityLabel("Активная подписка")
                 if !sub.url.isEmpty {
                     Button {
                         vm.refreshSubscription(sub.id)
                     } label: {
                         if vm.refreshingSubID == sub.id {
-                            ProgressView().controlSize(.mini)
+                            ProgressView()
+                                .controlSize(.mini)
+                                .frame(width: 32, height: 32)
                         } else {
                             Image(systemName: "arrow.clockwise")
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
                     }
+                    .buttonStyle(.borderless)
                     .disabled(vm.refreshingSubID != nil)
                 }
                 Button {
-                    vm.deleteSubscription(sub.id)
+                    pendingDeleteSub = sub
                 } label: {
                     Image(systemName: "trash")
                         .foregroundStyle(.red)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.borderless)
             }
             if sub.servers.isEmpty {
                 Text("Нет серверов — обновите подписку")
