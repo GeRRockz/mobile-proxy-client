@@ -2864,9 +2864,10 @@ struct ServersView: View {
                 }
                 .buttonStyle(.borderless)
                 Spacer()
-                Text(sub.servers.isEmpty ? "" : serverCountText(sub.servers.count))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                // Диагностика описаний: N = серверы с непустым desc
+                Text("\(sub.servers.isEmpty ? "" : serverCountText(sub.servers.count)) · ⓘ \(sub.servers.filter { !($0.desc ?? "").isEmpty }.count)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
                 Button {
                     vm.setActiveSub(sub.id)
                 } label: {
