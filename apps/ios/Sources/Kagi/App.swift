@@ -194,7 +194,8 @@ struct FetchError: Error {
     @Published private(set) var connectedAt: Date?
     /// Выбранная вкладка TabView (RootView) — свитч из карточек Home
     @Published var selectedTab = 0
-    /// Баннер «конфиг изменился при работающем туннеле» (смена сервера на лету)
+    /// Выбор расходится с работающим конфигом (смена сервера на лету):
+    /// флаг внутренний — при connected инициирует автоматический реконнект
     @Published var pendingReconnect = false
     /// id сервера, чей конфиг реально работает в туннеле; nil — туннель не поднят/не наш
     @Published private(set) var activeServerID: UUID?
@@ -395,6 +396,11 @@ struct FetchError: Error {
         }
         if vpnStatus == .connected {
             if connectedAt == nil { connectedAt = Date() }
+            // Конфиг в туннеле отстал от выбора (смена сервера во время
+            // старта/переходных состояний) — доводим до выбранного
+            if pendingReconnect, !starting {
+                reconnect()
+            }
         } else if vpnStatus == .invalid || vpnStatus == .disconnected {
             connectedAt = nil
         }
@@ -1331,8 +1337,13 @@ struct FetchError: Error {
     private func setSelected(_ id: UUID?) {
         selectedID = id
         if isConnected || isTransitioning {
-            // Баннер только если выбор расходится с реально работающим конфигом
+            // Выбор расходится с реально работающим конфигом: при живом
+            // туннеле переподключаемся сами (starting-защита внутри reconnect);
+            // во время перехода — дождёмся события статуса в refresh()
             pendingReconnect = id != activeServerID
+            if pendingReconnect, isConnected {
+                reconnect()
+            }
         }
         if let id {
             UserDefaults.standard.set(id.uuidString, forKey: "selectedServerID")
@@ -1876,7 +1887,8 @@ struct FetchError: Error {
                             for id in cookieServerIDs {
                                 OpenFluxPendingCookies.remove(serverID: id)
                             }
-                            // Баннер, если за время асинхронного окна выбор сменился
+                            // Выбор сменился за время асинхронного окна старта:
+                            // refresh() по connected сам переподключит к новому
                             self.pendingReconnect = self.selectedID != serverID
                             self.manager = box.value
                             self.refresh()
@@ -2513,20 +2525,6 @@ struct HomeView: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
                     .multilineTextAlignment(.leading)
-            }
-        }
-        if vm.isConnected, vm.pendingReconnect {
-            bannerCard(tint: .orange, icon: "arrow.triangle.2.circlepath") {
-                HStack {
-                    Text("Выбран другой сервер — туннель работает со старым конфигом")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Переподключить") {
-                        vm.reconnect()
-                    }
-                    .font(.footnote)
-                }
             }
         }
     }

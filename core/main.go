@@ -32,9 +32,10 @@ import (
 )
 
 var (
-	mu            sync.Mutex
-	instance      *core.Instance
-	tunInboundTag string // тег инбаунда TUN текущего инстанса (для trafficTotals)
+	mu               sync.Mutex
+	instance         *core.Instance
+	tunInboundTag    string   // тег инбаунда TUN текущего инстанса (для trafficTotals)
+	xrayOutboundTags []string // теги outbound'ов конфига (сумма outbound-счётчиков)
 )
 
 // setTunFd передаёт Xray файловый дескриптор utun-интерфейса.
@@ -498,8 +499,10 @@ func startXrayInternal(cfg string) error {
 		return errors.New("xray is already running")
 	}
 	tunTag := ""
+	var obTags []string
 	if parsed := map[string]any{}; json.Unmarshal([]byte(cfg), &parsed) == nil && parsed != nil {
 		tunTag = findTunInboundTag(parsed)
+		obTags = xrayOutboundTagsOf(parsed)
 		if injectStatsMap(parsed) {
 			if raw, err := json.Marshal(parsed); err == nil {
 				cfg = string(raw)
@@ -520,7 +523,47 @@ func startXrayInternal(cfg string) error {
 	}
 	instance = server
 	tunInboundTag = tunTag
+	xrayOutboundTags = obTags
+	go trafficStatsDiagLoop(server)
 	return nil
+}
+
+// trafficStatsDiagLoop — диагностический лог фактического состояния
+// счётчиков трафика в stderr (журнал туннеля) через ~5с и ~30с после
+// старта: какие счётчики существуют/растут (устройство: /traffic отдавал
+// нули при трафике — proxy/tun не инкрементит inbound-счётчики).
+// Гнерационная защита: логируем, только пока переданный инстанс ещё
+// текущий.
+func trafficStatsDiagLoop(inst *core.Instance) {
+	for _, delay := range []time.Duration{5 * time.Second, 25 * time.Second} {
+		time.Sleep(delay)
+		mu.Lock()
+		cur := instance
+		mu.Unlock()
+		if cur != inst {
+			return // поколение сменилось (stop/рестарт)
+		}
+		s := collectTrafficStats(inst)
+		fmt.Fprintf(os.Stderr,
+			"traffic-stats: instance=%v tunTag=%s counters=%d in=%d out=%d u=%d d=%d source=%s names=%v\n",
+			s.instance, s.tunTag, s.counters, s.inboundN, s.outboundN, s.uplink, s.downlink, s.source, s.names)
+	}
+}
+
+// xrayOutboundTagsOf — теги outbound'ов конфига (порядок сохранён).
+// outbound-счётчик создаётся ТОЛЬКО для тега непустого.
+func xrayOutboundTagsOf(cfg map[string]any) []string {
+	var tags []string
+	if outbounds, ok := cfg["outbounds"].([]any); ok {
+		for _, obAny := range outbounds {
+			if ob, ok := obAny.(map[string]any); ok {
+				if tag, _ := ob["tag"].(string); tag != "" {
+					tags = append(tags, tag)
+				}
+			}
+		}
+	}
+	return tags
 }
 
 // stopXray останавливает запущенный экземпляр.
@@ -539,6 +582,7 @@ func stopXray() {
 		instance = nil
 	}
 	tunInboundTag = ""
+	xrayOutboundTags = nil
 }
 
 // xrayRunning возвращает 1, если экземпляр запущен.
@@ -589,14 +633,13 @@ func coreMemStats() (ret *C.char) {
 	return C.CString(memStatsJSON())
 }
 
-// coreTrafficStats возвращает JSON {"uplink":N,"downlink":N} — накопительный
-// трафик работающего туннеля в БАЙТАХ с момента старта (приложение само
-// считает дельту для скорости). Uplink — от устройства в сеть, downlink —
-// к устройству: считаем на TUN-инбаунде (единая точка входа всего
-// VPN-трафика, не зависит от outbound-структуры: балансиры/observatory/
-// direct-правила). Нет tun-инбаунда — сумма по всем inbound-счётчикам,
-// нет инбаундов — по outbound'ам. Инстанс не запущен / stats недоступны —
-// {"uplink":0,"downlink":0} без ошибки. Освобождается через freeString.
+// coreTrafficStats возвращает JSON {"uplink":N,"downlink":N,"debug":{...}} —
+// накопительный трафик работающего туннеля в БАЙТАХ с момента старта
+// (приложение само считает дельту для скорости). Uplink — от устройства в
+// сеть, downlink — к устройству: считаем по outbound-счётчикам (сумма по
+// тегам конфига) — proxy/tun диспатчит мимо inbound-счётчиков, а каждый
+// outbound-dial оборачивается счётчиком. Инстанс не запущен / stats
+// недоступны — нули без ошибки. Освобождается через freeString.
 //
 //export coreTrafficStats
 func coreTrafficStats() (ret *C.char) {
@@ -610,83 +653,149 @@ func coreTrafficStats() (ret *C.char) {
 	return C.CString(trafficStatsJSON())
 }
 
-// trafficStatsJSON — {"uplink":N,"downlink":N} для coreTrafficStats.
+// trafficStatsSnapshot — внутренний снимок статистики (для /traffic,
+// coreTrafficStats и диагностического лога).
+type trafficStatsSnapshot struct {
+	uplink, downlink int64
+	instance         bool
+	tunTag           string
+	source           string // outbound | tun | inbound | none
+	counters         int    // всего счётчиков в менеджере
+	inboundN         int    // inbound-*-счётчиков
+	outboundN        int    // outbound-*-счётчиков
+	names            []string
+}
+
+// trafficStatsJSON — {"uplink":N,"downlink":N,"debug":{instance,tag,
+// counters,source}} для coreTrafficStats и GET /traffic. source — какая
+// ветка дала значения (outbound — основная).
 func trafficStatsJSON() string {
-	up, down := trafficTotals()
-	out, _ := json.Marshal(map[string]int64{"uplink": up, "downlink": down})
+	s := collectCurrentTrafficStats()
+	out, _ := json.Marshal(map[string]any{
+		"uplink":   s.uplink,
+		"downlink": s.downlink,
+		"debug": map[string]any{
+			"instance": s.instance,
+			"tag":      s.tunTag,
+			"counters": s.counters,
+			"source":   s.source,
+		},
+	})
 	return string(out)
 }
 
 // trafficTotals — накопительные байты (uplink, downlink) работающего
-// инстанса Xray через stats-менеджер. Приоритет: счётчики TUN-инбаунда →
-// все inbound-счётчики → все outbound-счётчики.
+// инстанса (uplink/downlink из collectCurrentTrafficStats).
 func trafficTotals() (uplink, downlink int64) {
+	s := collectCurrentTrafficStats()
+	return s.uplink, s.downlink
+}
+
+func collectCurrentTrafficStats() *trafficStatsSnapshot {
 	mu.Lock()
-	inst, tunTag := instance, tunInboundTag
+	inst := instance
 	mu.Unlock()
+	return collectTrafficStats(inst)
+}
+
+// collectTrafficStats — снимок статистики инстанса inst (nil → нули).
+// Приоритет источников:
+//  1. outbound-счётчики (outbound>>>tag>>>traffic>>>…, сумма по тегам
+//     конфига): создаются app/proxyman/outbound при непустом теге и
+//     политике statsOutbound*, инкрементятся CounterConnection'ом на
+//     КАЖДОМ dial outbound'а — единственный источник, растущий для
+//     TUN-инбаунда (proxy/tun не имеет воркеров и не инкрементит
+//     inbound-счётчики);
+//  2. inbound-счётчики TUN-тега (dokodemo/socks-инбаунды растут честно,
+//     proxy/tun — существуют, но всегда 0);
+//  3. все inbound-счётчики.
+func collectTrafficStats(inst *core.Instance) *trafficStatsSnapshot {
+	s := &trafficStatsSnapshot{source: "none"}
+	mu.Lock()
+	s.tunTag = tunInboundTag
+	obTags := xrayOutboundTags
+	mu.Unlock()
+	s.instance = inst != nil
 	if inst == nil {
-		return 0, 0
+		return s
 	}
 	sm, ok := inst.GetFeature(featurestats.ManagerType()).(featurestats.Manager)
 	if !ok || sm == nil {
-		return 0, 0
+		return s
 	}
-	if tunTag != "" {
-		upC := sm.GetCounter("inbound>>>" + tunTag + ">>>traffic>>>uplink")
-		downC := sm.GetCounter("inbound>>>" + tunTag + ">>>traffic>>>downlink")
+	// полный обход — только у конкретного app/stats.Manager (VisitCounters
+	// в features-интерфейсе нет); значения ниже интерфейсом GetCounter
+	var inUp, inDown int64
+	if mgr, ok := sm.(*stats.Manager); ok {
+		mgr.VisitCounters(func(name string, c featurestats.Counter) bool {
+			s.counters++
+			if len(s.names) < 5 {
+				s.names = append(s.names, name)
+			}
+			switch {
+			case strings.HasPrefix(name, "inbound>>>"):
+				if _, dir, ok := splitCounterTag(name[len("inbound>>>"):]); ok {
+					s.inboundN++
+					if dir == "uplink" {
+						inUp += c.Value()
+					} else {
+						inDown += c.Value()
+					}
+				}
+			case strings.HasPrefix(name, "outbound>>>"):
+				if _, _, ok := splitCounterTag(name[len("outbound>>>"):]); ok {
+					s.outboundN++
+				}
+			}
+			return true
+		})
+	}
+
+	// 1) сумма outbound-счётчиков по тегам конфига
+	var outUp, outDown int64
+	have := false
+	for _, tag := range obTags {
+		if tag == "" {
+			continue
+		}
+		upC := sm.GetCounter("outbound>>>" + tag + ">>>traffic>>>uplink")
+		downC := sm.GetCounter("outbound>>>" + tag + ">>>traffic>>>downlink")
 		if upC != nil || downC != nil {
-			// счётчики TUN-инбаунда живут с момента старта (ноль до
-			// первого трафика — это честный ноль, не «нет данных»)
+			have = true
 			if upC != nil {
-				uplink = upC.Value()
+				outUp += upC.Value()
 			}
 			if downC != nil {
-				downlink = downC.Value()
-			}
-			return uplink, downlink
-		}
-		// счётчиков TUN-инбаунда нет (тег не совпал) — падаем в общий обход
-	}
-	// VisitCounters есть только у конкретного app/stats.Manager (в
-	// features-интерфейсе его нет)
-	mgr, ok := sm.(*stats.Manager)
-	if !ok {
-		return 0, 0
-	}
-	var inUp, inDown, outUp, outDown int64
-	haveInbound := false
-	const (
-		pfxInbound  = "inbound>>>"
-		pfxOutbound = "outbound>>>"
-		sfxUplink   = ">>>traffic>>>uplink"
-		sfxDownlink = ">>>traffic>>>downlink"
-	)
-	mgr.VisitCounters(func(name string, c featurestats.Counter) bool {
-		switch {
-		case strings.HasPrefix(name, pfxInbound):
-			if _, dir, ok := splitCounterTag(name[len(pfxInbound):]); ok {
-				haveInbound = true
-				if dir == "uplink" {
-					inUp += c.Value()
-				} else {
-					inDown += c.Value()
-				}
-			}
-		case strings.HasPrefix(name, pfxOutbound):
-			if _, dir, ok := splitCounterTag(name[len(pfxOutbound):]); ok {
-				if dir == "uplink" {
-					outUp += c.Value()
-				} else {
-					outDown += c.Value()
-				}
+				outDown += downC.Value()
 			}
 		}
-		return true
-	})
-	if haveInbound {
-		return inUp, inDown
 	}
-	return outUp, outDown
+	if have {
+		s.uplink, s.downlink, s.source = outUp, outDown, "outbound"
+		return s
+	}
+
+	// 2) inbound-счётчики TUN-тега
+	if s.tunTag != "" {
+		upC := sm.GetCounter("inbound>>>" + s.tunTag + ">>>traffic>>>uplink")
+		downC := sm.GetCounter("inbound>>>" + s.tunTag + ">>>traffic>>>downlink")
+		if upC != nil || downC != nil {
+			if upC != nil {
+				s.uplink = upC.Value()
+			}
+			if downC != nil {
+				s.downlink = downC.Value()
+			}
+			s.source = "tun"
+			return s
+		}
+	}
+
+	// 3) все inbound-счётчики
+	if s.inboundN > 0 {
+		s.uplink, s.downlink, s.source = inUp, inDown, "inbound"
+	}
+	return s
 }
 
 // splitCounterTag — «tag>>>traffic>>>uplink|downlink» → (tag, направление).

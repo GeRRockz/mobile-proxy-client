@@ -732,13 +732,22 @@ func TestTrafficStatsEndToEnd(t *testing.T) {
 		t.Errorf("counters less than payload: up=%d down=%d (payload %d)", up, down, len(payload))
 	}
 
-	// JSON-формат экспорта
-	var stats map[string]int64
+	// JSON-формат экспорта (+ debug.source — источник значений)
+	var stats struct {
+		Uplink   int64 `json:"uplink"`
+		Downlink int64 `json:"downlink"`
+		Debug    struct {
+			Source string `json:"source"`
+		} `json:"debug"`
+	}
 	if err := json.Unmarshal([]byte(trafficStatsJSON()), &stats); err != nil {
 		t.Fatalf("trafficStatsJSON: %v", err)
 	}
-	if stats["uplink"] != up || stats["downlink"] != down {
-		t.Errorf("json %v != totals (%d, %d)", stats, up, down)
+	if stats.Uplink != up || stats.Downlink != down {
+		t.Errorf("json (%d, %d) != totals (%d, %d)", stats.Uplink, stats.Downlink, up, down)
+	}
+	if stats.Debug.Source != "outbound" {
+		t.Errorf("debug.source = %q, want outbound (proxy/tun не инкрементит inbound)", stats.Debug.Source)
 	}
 
 	// после стопа — нули без ошибки

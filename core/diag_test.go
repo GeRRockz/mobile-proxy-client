@@ -141,7 +141,19 @@ func TestDiagTrafficEndpoint(t *testing.T) {
 	defer stopDiagServerImpl()
 	base := "http://127.0.0.1:" + strconv.Itoa(port)
 
-	getTraffic := func() (int, map[string]int64) {
+	// ответ /traffic: uplink/downlink + debug (instance/tag/counters/source)
+	type trafficResp struct {
+		Uplink   int64 `json:"uplink"`
+		Downlink int64 `json:"downlink"`
+		Debug    struct {
+			Instance bool   `json:"instance"`
+			Tag      string `json:"tag"`
+			Counters int    `json:"counters"`
+			Source   string `json:"source"`
+		} `json:"debug"`
+	}
+
+	getTraffic := func() (int, trafficResp) {
 		t.Helper()
 		resp, err := http.Get(base + "/traffic?token=traffic-token")
 		if err != nil {
@@ -149,17 +161,14 @@ func TestDiagTrafficEndpoint(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
-		var m map[string]int64
-		if err := json.Unmarshal(body, &m); err != nil {
+		var tr trafficResp
+		if err := json.Unmarshal(body, &tr); err != nil {
 			t.Fatalf("unmarshal %q: %v", body, err)
 		}
-		if _, ok := m["uplink"]; !ok {
-			t.Fatalf("missing uplink in %q", body)
+		if tr.Uplink < 0 || tr.Downlink < 0 {
+			t.Fatalf("negative counters in %q", body)
 		}
-		if _, ok := m["downlink"]; !ok {
-			t.Fatalf("missing downlink in %q", body)
-		}
-		return resp.StatusCode, m
+		return resp.StatusCode, tr
 	}
 
 	// неверный токен — 403
@@ -172,10 +181,13 @@ func TestDiagTrafficEndpoint(t *testing.T) {
 		t.Fatalf("wrong token status = %d, want 403", resp.StatusCode)
 	}
 
-	// без инстанса — нули, 200
-	code, m := getTraffic()
-	if code != 200 || m["uplink"] != 0 || m["downlink"] != 0 {
-		t.Fatalf("no instance: code=%d %v, want 200 zeros", code, m)
+	// без инстанса — нули, 200, source=none
+	code, tr := getTraffic()
+	if code != 200 || tr.Uplink != 0 || tr.Downlink != 0 {
+		t.Fatalf("no instance: code=%d up=%d down=%d, want 200 zeros", code, tr.Uplink, tr.Downlink)
+	}
+	if tr.Debug.Instance || tr.Debug.Source != "none" {
+		t.Fatalf("no instance debug: %+v, want instance=false source=none", tr.Debug)
 	}
 
 	// реальный инстанс (по образцу TestTrafficStatsEndToEnd): dokodemo-инбаунд
@@ -232,26 +244,33 @@ func TestDiagTrafficEndpoint(t *testing.T) {
 	conn.Close()
 
 	// endpoint отдаёт растущие значения (обновление может добежать
-	// асинхронно — поллим)
+	// асинхронно — поллим); источник — outbound-счётчики (proxy/tun не
+	// инкрементит inbound — приоритет outbound ветки)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		code, m = getTraffic()
-		if m["uplink"] > 0 && m["downlink"] > 0 {
+		code, tr = getTraffic()
+		if tr.Uplink > 0 && tr.Downlink > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("counters not grown via endpoint: code=%d %v", code, m)
+			t.Fatalf("counters not grown via endpoint: code=%d %+v", code, tr)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if m["uplink"] < int64(len(payload)) || m["downlink"] < int64(len(payload)) {
-		t.Errorf("endpoint counters less than payload: %v (payload %d)", m, len(payload))
+	if tr.Uplink < int64(len(payload)) || tr.Downlink < int64(len(payload)) {
+		t.Errorf("endpoint counters less than payload: up=%d down=%d (payload %d)", tr.Uplink, tr.Downlink, len(payload))
+	}
+	if !tr.Debug.Instance || tr.Debug.Source != "outbound" {
+		t.Errorf("debug = %+v, want instance=true source=outbound", tr.Debug)
+	}
+	if tr.Debug.Tag != "tun" || tr.Debug.Counters <= 0 {
+		t.Errorf("debug = %+v, want tag=tun counters>0", tr.Debug)
 	}
 
-	// после стопа инстанса — нули
+	// после стопа инстанса — нули, source=none
 	stopXray()
-	code, m = getTraffic()
-	if code != 200 || m["uplink"] != 0 || m["downlink"] != 0 {
-		t.Fatalf("after stop: code=%d %v, want 200 zeros", code, m)
+	code, tr = getTraffic()
+	if code != 200 || tr.Uplink != 0 || tr.Downlink != 0 || tr.Debug.Source != "none" {
+		t.Fatalf("after stop: code=%d %+v, want 200 zeros source=none", code, tr)
 	}
 }
