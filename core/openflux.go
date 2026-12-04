@@ -1862,13 +1862,43 @@ func (a *openfluxAdapter) connectLoop(inst *openfluxInstance) {
 		return
 	}
 	if startErr != nil {
+		parked, summary := a.startFailureModeLocked()
+		// Ручной режим (manualSwitch задан): провал старта сессии на цели
+		// — НЕ failed (пользователь в тупике: из меню OpenFlux ничего не
+		// переключить), а откат в авто: снять выбор и управляемый рестарт.
+		// Луп-защита: откат идёт уже БЕЗ manualSwitch — его провал даст
+		// обычный failed. Капча-парковка (parked) — не сюда: это
+		// пользовательский флоу cookies.
+		if manual := a.manualSwitch; manual != "" && !parked {
+			event := "manual switch failed: " + openfluxSanitize(startErr.Error(), a.secret) +
+				"; rolling back to auto"
+			a.manualSwitch = ""
+			a.manualSwitchWasActive = false
+			srv, inst0 := a.srv, a.inst
+			a.srv, a.inst = nil, nil
+			a.mu.Unlock()
+			openfluxRestoreMemLimit()
+			if srv != nil {
+				srv.stop()
+			}
+			if inst0 != nil {
+				inst0.close()
+			}
+			openfluxMu.Lock()
+			openfluxManualChoice = ""
+			// событие переживёт рестарт (openfluxStartEx залогирует)
+			openfluxManualRollbackNote = event
+			openfluxMu.Unlock()
+			a.logf("carrier", manual, "%s", event)
+			go a.restartAdapterEx("manual switch rollback: restarting in auto mode")
+			return
+		}
 		// Parked («все капча, ждём cookies») — только если НИ У ОДНОГО
 		// носителя нет иной судьбы кроме captcha/login-парковки или
 		// нетронутого резерва. Иной сбой (сеть/handshake у direct и т.п.)
 		// — failed: onFail=stopXray гасит VPN, у пользователя остаётся
 		// интернет пройти капчу (иначе — чёрная дыра: туннель жив, но
 		// мёртв). Session.Stop уже вызван их Start'ом — сессия мертва.
-		parked, summary := a.startFailureModeLocked()
 		if parked {
 			a.setStateLocked(ofStateParked, "all carriers parked (captcha/login): submit cookies and reconnect")
 		} else {
@@ -2398,8 +2428,12 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 		return "", errors.New("openflux already running")
 	}
 	// ручной выбор (⇄ /openflux/activate), переживающий рестарт: build
-	// стартует линк ТОЛЬКО цели, manualSwitch восстановлен ниже
+	// стартует линк ТОЛЬКО цели, manualSwitch восстановлен ниже;
+	// rollbackNote — событие отката, которое новый адаптер залогирует
+	// (снимается здесь, чтобы не зависло при неудачном build'е)
 	manualChoice := openfluxManualChoice
+	rollbackNote := openfluxManualRollbackNote
+	openfluxManualRollbackNote = ""
 	openfluxMu.Unlock()
 	// build — ДОЛГО (scrypt + GC-очистки, секунды) и БЕЗ openfluxMu:
 	// POST-хендлеры (retry/activate/cookies/status) берут его на входе —
@@ -2519,13 +2553,9 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	openfluxMu.Unlock()
 
 	// событие отката ручного выбора, пережившее рестарт (см.
-	// manualSwitchWatchdog): логируем в живой лог нового адаптера
-	openfluxMu.Lock()
-	note := openfluxManualRollbackNote
-	openfluxManualRollbackNote = ""
-	openfluxMu.Unlock()
-	if note != "" {
-		a.logf("carrier", "", "%s", note)
+	// manualSwitchWatchdog/connectLoop): логируем в живой лог
+	if rollbackNote != "" {
+		a.logf("carrier", "", "%s", rollbackNote)
 	}
 
 	go a.connectLoop(inst)

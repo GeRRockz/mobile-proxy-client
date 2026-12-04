@@ -5851,3 +5851,169 @@ func socks5ConnectThrough(t *testing.T, conn net.Conn, host string, port int) er
 	}
 	return nil
 }
+
+// openfluxBlackHoleExit — TCP-слушатель, который принимает и молчит:
+// raw live (коннект установлен), но exit не отвечает на hello —
+// Session.Start падает по хендшейк-таймауту (~20с).
+func openfluxBlackHoleExit(t *testing.T) (dial string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("blackhole listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(io.Discard, c)
+				_ = c.Close()
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// TestOpenFluxManualHandshakeFailRollback: провал СТАРТА сессии на
+// ручной цели (цель live локально, handshake не проходит) — НЕ failed
+// (иначе пользователь в тупике: из меню OpenFlux ничего не переключить),
+// а откат в авто: событие «manual switch failed: …; rolling back to
+// auto» (переживает рестарт), выбор снят, адаптер поднялся в авто на
+// резерве, VPN жив.
+func TestOpenFluxManualHandshakeFailRollback(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	blackDial := openfluxBlackHoleExit(t)
+	liveDial, stopLiveExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopLiveExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: liveDial, Priority: 100},
+			{Type: "direct", Dial: blackDial, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	// ручное переключение на «чёрную дыру»: хендшейк на цели не
+	// пройдёт (~20с их таймаут), connectLoop получает ошибку ДО
+	// watchdog'а (30с) — откат в авто, НЕ failed
+	openfluxMu.Lock()
+	aBefore := openfluxA
+	openfluxMu.Unlock()
+	if err := openfluxActivate("direct-2"); err != nil {
+		t.Fatalf("openfluxActivate: %v", err)
+	}
+	// рестарт на цели: новый адаптер с восстановленным выбором
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a := openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		manual := a.manualSwitch
+		a.mu.Unlock()
+		if a != aBefore && manual == "direct-2" {
+			break
+		}
+		if openfluxAdapterState() == ofStateFailed {
+			t.Fatalf("manual adapter failed instead of rollback (регрессия)")
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manual restart not observed: manual=%q state=%s", manual, openfluxAdapterState())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// хендшейк на цели падает (~20с) → откат в авто → connected на
+	// резерве; failed в любой момент — регрессия
+	deadline = time.Now().Add(45 * time.Second)
+	for {
+		if openfluxAdapterState() == ofStateFailed {
+			t.Fatalf("state failed during manual handshake rollback (регрессия)")
+		}
+		openfluxMu.Lock()
+		a := openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		manual, active, state := a.manualSwitch, a.activeCarrier, a.state
+		a.mu.Unlock()
+		if manual == "" && active == "direct" && state == ofStateConnected {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no auto recovery: manual=%q active=%q state=%s\nlog: %s", manual, active, openfluxAdapterState(), openfluxLogJSON(0))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// событие отката (пережило рестарт — залогировано откатным адаптером)
+	if b := string(openfluxLogJSON(0)); !strings.Contains(b, "manual switch failed: ") ||
+		!strings.Contains(b, "rolling back to auto") {
+		t.Fatalf("log has no manual-switch rollback event: %s", b)
+	}
+}
+
+// TestOpenFluxHandshakeFailAuto: тот же мёртвый-на-handshake exit в
+// АВТО-режиме (без ручного выбора) — обычный failed (регрессии нет).
+func TestOpenFluxHandshakeFailAuto(t *testing.T) {
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	blackDial := openfluxBlackHoleExit(t)
+	// ДВА носителя: одиночный включил бы classic-fallback (Start не
+	// падает — «sending in classic mode»), а нам нужен именно провал
+	// хендшейка сессии
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: blackDial, Priority: 100},
+			{Type: "direct", Dial: blackDial, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+
+	// хендшейк не проходит (~20с) → failed
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		if st := openfluxAdapterState(); st == ofStateFailed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("state = %q, want failed after handshake timeout", openfluxAdapterState())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// причина — в статусе
+	var st struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(openfluxStatusJSON(), &st); err != nil {
+		t.Fatalf("status json: %v", err)
+	}
+	if !strings.Contains(st.Error, "handshake") {
+		t.Fatalf("status error = %q, want handshake failure", st.Error)
+	}
+}
