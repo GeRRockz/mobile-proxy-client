@@ -115,7 +115,7 @@ func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // diagOpenFluxPost — POST /openflux/* (токен обязателен): exit-ip,
-// cookies, retry.
+// cookies, retry, activate.
 func diagOpenFluxPost(w http.ResponseWriter, r *http.Request) {
 	diagMu.Lock()
 	token := diagToken
@@ -134,6 +134,8 @@ func diagOpenFluxPost(w http.ResponseWriter, r *http.Request) {
 		diagOpenFluxCookies(w, r)
 	case "/openflux/retry":
 		diagOpenFluxRetry(w, r)
+	case "/openflux/activate":
+		diagOpenFluxActivate(w, r)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}

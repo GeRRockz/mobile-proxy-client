@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -272,5 +273,78 @@ func TestDiagTrafficEndpoint(t *testing.T) {
 	code, tr = getTraffic()
 	if code != 200 || tr.Uplink != 0 || tr.Downlink != 0 || tr.Debug.Source != "none" {
 		t.Fatalf("after stop: code=%d %+v, want 200 zeros source=none", code, tr)
+	}
+}
+
+// TestDiagOpenFluxRoutesHTTP: все маршруты /openflux/* отвечают через
+// РЕАЛЬНЫЙ HTTP-сервер (не прямой вызов хендлеров — так ловится
+// незарегистрированный маршрут, как было с /openflux/activate: POST
+// возвращал 404). Без адаптера: GET status/log/exit-ip — 200, POST
+// exit-ip — 202, POST cookies/retry/activate — 400 («adapter not
+// running»), GET auth-proxy — 404 by design (нет адаптера/сессии).
+// Неверный токен — 403 на каждом маршруте.
+func TestDiagOpenFluxRoutesHTTP(t *testing.T) {
+	stopDiagServerImpl()
+	port, err := startDiagServerImpl(0, "routes-token", filepath.Join(t.TempDir(), "kagi-tunnel-stderr.log"))
+	if err != nil {
+		t.Fatalf("startDiagServerImpl: %v", err)
+	}
+	defer stopDiagServerImpl()
+	base := "http://127.0.0.1:" + strconv.Itoa(port)
+
+	do := func(method, path, body string, token string) (int, string) {
+		t.Helper()
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, base+path+"?token="+token, rd)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	for _, tt := range []struct {
+		method, path, body string
+		wantCode           int
+		note               string
+	}{
+		{"POST", "/openflux/activate", `{"carrier":"boards"}`, 400, "activate ДОЛЖЕН быть маршрутом (был 404)"},
+		{"POST", "/openflux/retry", `{}`, 400, ""},
+		{"POST", "/openflux/cookies", `{"carrier":"boards","cookie":"a=1"}`, 400, ""},
+		{"POST", "/openflux/exit-ip", "", 202, ""},
+		{"GET", "/openflux/status", "", 200, ""},
+		{"GET", "/openflux/log", "", 200, ""},
+		{"GET", "/openflux/exit-ip", "", 200, ""},
+		{"GET", "/openflux/auth-proxy", "", 404, "by design: нет адаптера/сессии"},
+	} {
+		code, body := do(tt.method, tt.path, tt.body, "routes-token")
+		if code != tt.wantCode {
+			t.Errorf("%s %s = %d (%s), want %d\nbody: %s", tt.method, tt.path, code, tt.note, tt.wantCode, body)
+		}
+	}
+
+	// неверный токен — 403 на каждом маршруте (и POST, и GET)
+	for _, tt := range []struct{ method, path, body string }{
+		{"POST", "/openflux/activate", `{"carrier":"boards"}`},
+		{"POST", "/openflux/retry", `{}`},
+		{"POST", "/openflux/cookies", `{"carrier":"x","cookie":"y"}`},
+		{"POST", "/openflux/exit-ip", ""},
+		{"GET", "/openflux/status", ""},
+		{"GET", "/openflux/log", ""},
+		{"GET", "/openflux/exit-ip", ""},
+		{"GET", "/openflux/auth-proxy", ""},
+	} {
+		code, _ := do(tt.method, tt.path, tt.body, "wrong")
+		if code != http.StatusForbidden {
+			t.Errorf("%s %s wrong token = %d, want 403", tt.method, tt.path, code)
+		}
 	}
 }

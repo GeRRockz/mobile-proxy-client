@@ -4384,58 +4384,61 @@ func statusCarrierEntry(t *testing.T, name string) map[string]any {
 	return nil
 }
 
-// TestOpenFluxStatusUpMasksError: ЖИВОЙ носитель не показывает ошибку —
-// даже если она легла в статус ПОСЛЕ тика watchLoop (внутренние
-// реконнекты носителя шлют ошибки при up; watchLoop не стартуем —
-// маскирует именно сборка статуса). Причина остаётся в LastError.
+// TestOpenFluxStatusUpMasksError: носитель с state=up («работает») не
+// показывает ошибку — маска по ТОМУ ЖЕ признаку, что и отображаемый
+// state (c.State==up, единый источник): flappy-носитель структурно не
+// даст «работает»+красное. Внутренние поля не мутируются; не-up —
+// ошибка видна.
 func TestOpenFluxStatusUpMasksError(t *testing.T) {
-	env := openfluxNewStickyEnv(t)
-	defer env.stop()
-	// boards жива, watchLoop НЕ запускаем — ошибка должна закрыться
-	// сборкой статуса, а не тиком
-	env.boards.setConnected(true)
+	openfluxMu.Lock()
+	a := &openfluxAdapter{
+		carrierOrder: []string{"boards", "avito"},
+		carriers: map[string]*openfluxCarrierStatus{
+			// «работает» + грязная ошибка (гонка: ошибка легла после тика)
+			"boards": {Name: "boards", State: ofCarrierUp, DocStatus: ofDocUnavailable,
+				Error: "auth: yandex docs: HTTP 404 board gone", ErrorType: "missing"},
+			// не-up — ошибка показывается
+			"avito": {Name: "avito", State: ofCarrierFailed, DocStatus: ofDocUnavailable,
+				Error: "auth: yandex docs: HTTP 404 board gone", ErrorType: "missing"},
+		},
+		secret: openfluxTestSecret,
+	}
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = nil
+		openfluxMu.Unlock()
+	}()
 
-	// ошибка «после тика»: notifier/Start-перехват пишет при живом носителе
-	env.a.recordCarrierStart("boards", errors.New("auth: yandex docs: HTTP 404 board gone"))
-	env.a.mu.Lock()
-	errBefore, errTypeBefore := env.a.carriers["boards"].Error, env.a.carriers["boards"].ErrorType
-	env.a.mu.Unlock()
-	if errBefore == "" {
-		t.Fatal("setup: error not recorded")
+	boards := statusCarrierEntry(t, "boards")
+	if boards["error"] != "" {
+		t.Errorf("up carrier shows error %q, want empty", boards["error"])
+	}
+	if _, present := boards["errorType"]; present {
+		t.Errorf("up carrier shows errorType %v, want absent", boards["errorType"])
+	}
+	if boards["state"] != ofCarrierUp {
+		t.Errorf("up carrier state = %v, want up", boards["state"])
+	}
+	if boards["docStatus"] != ofDocOK {
+		t.Errorf("up carrier docStatus = %v, want ok", boards["docStatus"])
+	}
+	// внутренние поля не мутированы (watchLoop/LastError видят правду)
+	a.mu.Lock()
+	errAfter, errTypeAfter := a.carriers["boards"].Error, a.carriers["boards"].ErrorType
+	a.mu.Unlock()
+	if errAfter == "" || errTypeAfter == "" {
+		t.Errorf("status build mutated internal state: error=%q errorType=%q", errAfter, errTypeAfter)
 	}
 
-	entry := statusCarrierEntry(t, "boards")
-	if entry["error"] != "" {
-		t.Errorf("up carrier shows error %q, want empty", entry["error"])
+	// не-up носитель — ошибка как была
+	avito := statusCarrierEntry(t, "avito")
+	if !strings.Contains(fmt.Sprint(avito["error"]), "HTTP 404") {
+		t.Errorf("down carrier error = %v, want с причиной", avito["error"])
 	}
-	if _, present := entry["errorType"]; present {
-		t.Errorf("up carrier shows errorType %v, want absent", entry["errorType"])
-	}
-	if entry["state"] != ofCarrierUp {
-		t.Errorf("up carrier state = %v, want up", entry["state"])
-	}
-	if entry["docStatus"] != ofDocOK {
-		t.Errorf("up carrier docStatus = %v, want ok", entry["docStatus"])
-	}
-	// внутреннее состояние НЕ мутировано (watchLoop/LastError видят правду)
-	env.a.mu.Lock()
-	errAfter, errTypeAfter, lastErr := env.a.carriers["boards"].Error, env.a.carriers["boards"].ErrorType, env.a.carriers["boards"].LastError
-	env.a.mu.Unlock()
-	if errAfter != errBefore || errTypeAfter != errTypeBefore {
-		t.Errorf("status build mutated internal state: error %q, errorType %q", errAfter, errTypeAfter)
-	}
-	if !strings.Contains(lastErr, "HTTP 404") {
-		t.Errorf("LastError lost: %q", lastErr)
-	}
-
-	// мёртвый носитель с ошибкой — как был, с ошибкой (маска только для up)
-	env.a.recordCarrierStart("spare", errors.New("auth: yandex docs: HTTP 404 board gone"))
-	spareEntry := statusCarrierEntry(t, "spare")
-	if !strings.Contains(fmt.Sprint(spareEntry["error"]), "HTTP 404") {
-		t.Errorf("down carrier error = %v, want с причиной", spareEntry["error"])
-	}
-	if spareEntry["state"] == ofCarrierUp {
-		t.Errorf("down carrier masked as up")
+	if avito["state"] != ofCarrierFailed {
+		t.Errorf("down carrier state = %v, want failed", avito["state"])
 	}
 }
 

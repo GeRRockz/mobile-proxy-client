@@ -126,6 +126,12 @@ struct FetchError: Error {
     @Published var autoUpdateSubs: Bool {
         didSet { UserDefaults.standard.set(autoUpdateSubs, forKey: "autoUpdateSubs") }
     }
+    /// Отправлять X-HWID/X-Device-* панелям: нужен для лимита устройств
+    /// (Remnawave HWID), но такие панели могут скрывать описания хостов.
+    /// Дефолт — выкл
+    @Published var sendHWID: Bool {
+        didSet { UserDefaults.standard.set(sendHWID, forKey: "sendHWID") }
+    }
     /// Маршрутизация/DNS (panel | globalProxy | ruDirect | ruProxy)
     @Published var routingDNS: RoutingDNSSettings {
         didSet { routingDNS.save() }
@@ -212,6 +218,7 @@ struct FetchError: Error {
         pingMode = savedMode == "tcp" ? "tcp" : "core"
         autoReconnect = UserDefaults.standard.bool(forKey: "autoReconnect")
         autoUpdateSubs = UserDefaults.standard.object(forKey: "autoUpdateSubs") as? Bool ?? true
+        sendHWID = UserDefaults.standard.bool(forKey: "sendHWID")
         routingDNS = RoutingDNSSettings.load()
         let legacyKeys = ["servers", "subURL", "subTitle", "subInfo"]
         var legacyMigrated = false
@@ -699,12 +706,16 @@ struct FetchError: Error {
         var request = URLRequest(url: url)
         // UA, при котором сервер подписок отдаёт формат XRAY_JSON
         request.setValue("Kagi/1.0", forHTTPHeaderField: "User-Agent")
-        request.setValue(Self.hwid(), forHTTPHeaderField: "X-HWID")
-        request.setValue(Self.deviceModel(), forHTTPHeaderField: "X-Device-Model")
-        request.setValue("\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
-                         forHTTPHeaderField: "X-Ver-OS")
-        request.setValue("iOS", forHTTPHeaderField: "X-Device-OS")
-        request.setValue(Locale.current.identifier, forHTTPHeaderField: "X-Device-Locale")
+        // X-HWID/X-Device-* — только по настройке: панелям с лимитом устройств
+        // нужен HWID, но с ним они могут отдавать конфиги без meta (описания)
+        if sendHWID {
+            request.setValue(Self.hwid(), forHTTPHeaderField: "X-HWID")
+            request.setValue(Self.deviceModel(), forHTTPHeaderField: "X-Device-Model")
+            request.setValue("\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
+                             forHTTPHeaderField: "X-Ver-OS")
+            request.setValue("iOS", forHTTPHeaderField: "X-Device-OS")
+            request.setValue(Locale.current.identifier, forHTTPHeaderField: "X-Device-Locale")
+        }
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 30
@@ -3440,6 +3451,10 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                     Toggle("Обновлять подписки при открытии", isOn: $vm.autoUpdateSubs)
                     Text("Устаревшие подписки (старше интервала из profile-update-interval) обновляются автоматически")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle("Отправлять HWID панели", isOn: $vm.sendHWID)
+                    Text("Идентификатор устройства нужен для лимита устройств на некоторых панелях; может скрывать описания хостов. Обновите подписку после изменения")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

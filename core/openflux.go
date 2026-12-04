@@ -2613,17 +2613,6 @@ func openfluxStatusJSON() []byte {
 		}
 	}
 
-	// liveness носителей — вне a.mu (как watchLoop). Живой носитель не
-	// показывает ошибку В ПРИНЦИПЕ: внутренние реконнекты носителя пишут
-	// error и ПОСЛЕ тика watchLoop (гонка «up очищает error каждый тик» не
-	// покрывает), поэтому маскируем при сборке статуса по факту IsConnected.
-	up := map[string]bool{}
-	if inst != nil {
-		for _, w := range inst.carriers {
-			up[w.name] = w.raw().IsConnected()
-		}
-	}
-
 	sessConnected := false
 	if sd, ok := sessData.(map[string]any); ok {
 		if v, ok := sd["connected"].(bool); ok {
@@ -2656,12 +2645,14 @@ func openfluxStatusJSON() []byte {
 			continue
 		}
 		state, doc, errText, errType := c.State, c.DocStatus, c.Error, c.ErrorType
-		// ЖИВОЙ не-запаркованный не-резервный носитель: state=up, ошибки
-		// нет — даже если она легла в c.Error после последнего тика
-		// (причина остаётся в c.LastError для /activate-таймаута).
-		// Парковка/резерв не маскируем: их причина — часть статуса.
-		if up[name] && state != ofCarrierParked && state != ofCarrierReserve {
-			state, doc, errText, errType = ofCarrierUp, ofDocOK, "", ""
+		// Носитель с state=up («работает») не показывает ошибку — В ТОМ
+		// ЖЕ признаке, которым выставлен state (единый источник, не
+		// отдельный liveness-снимок: flappy-носитель — тик видел up —
+		// не покажет «работает»+красное). Причина остаётся в c.LastError
+		// для /activate-таймаута. Парковка/резерв не маскируются: их
+		// причина — часть статуса.
+		if state == ofCarrierUp {
+			doc, errText, errType = ofDocOK, "", ""
 		}
 		entry := map[string]any{
 			"type": c.Type, "name": c.Name, "priority": c.Priority,
