@@ -28,31 +28,6 @@ func statusText(_ s: NEVPNStatus) -> String {
     }
 }
 
-struct SavedServer: Codable, Identifiable {
-    /// Стабильный идентификатор сервера: генерируется при парсинге подписки
-    /// (или при миграции старых данных без id), не меняется между перезагрузками.
-    var id: UUID
-    let name: String
-    let json: String
-    let desc: String?
-
-    init(id: UUID = UUID(), name: String, json: String, desc: String?) {
-        self.id = id
-        self.name = name
-        self.json = json
-        self.desc = desc
-    }
-
-    /// Совместимость со старыми данными, где поле id отсутствовало: генерируем новый.
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        name = try c.decode(String.self, forKey: .name)
-        json = try c.decode(String.self, forKey: .json)
-        desc = try c.decodeIfPresent(String.self, forKey: .desc)
-        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-    }
-}
-
 struct Subscription: Identifiable, Codable {
     let id: UUID
     var url: String
@@ -618,7 +593,7 @@ struct FetchError: Error {
         }
         let index = ensureManualSub()
         for (i, config) in configs.enumerated() {
-            guard let server = Self.makeSavedServer(config, fallbackName: "JSON-конфиг \(i + 1)") else { continue }
+            guard let server = ShareLinkParser.makeSavedServer(config, fallbackName: "JSON-конфиг \(i + 1)") else { continue }
             subs[index].servers.append(server)
         }
         validateSelection()
@@ -997,7 +972,7 @@ struct FetchError: Error {
     static func parseSubscriptionData(_ data: Data) -> [SavedServer] {
         // 1) XRAY_JSON: массив конфигов
         if let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            return parseXrayConfigArray(array)
+            return ShareLinkParser.parseXrayConfigArray(array)
         }
         // 2) Классические подписки:
         //    a) тело как текст (строки со ссылками xxx://)
@@ -1012,25 +987,6 @@ struct FetchError: Error {
             return parseShareLinks(text)
         }
         return []
-    }
-
-    /// Xray-конфиг -> SavedServer: инъекция tun-inbound + сериализация.
-    /// Имя — remarks, иначе fallbackName; desc — meta.serverDescription.
-    /// nil — конфиг не сериализуется.
-    private static func makeSavedServer(_ config: [String: Any], fallbackName: String) -> SavedServer? {
-        let name = config["remarks"] as? String ?? fallbackName
-        let desc = (config["meta"] as? [String: Any])?["serverDescription"] as? String
-        var config = config
-        config["inbounds"] = [[
-            "tag": "tun",
-            "port": 0,
-            "protocol": "tun",
-            "settings": ["mtu": 1500, "name": "utun9"],
-        ]]
-        guard let serialized = try? JSONSerialization.data(withJSONObject: config),
-              let jsonString = String(data: serialized, encoding: .utf8)
-        else { return nil }
-        return SavedServer(name: name, json: jsonString, desc: desc)
     }
 
     /// Share-ссылка -> сервер. vless/trojan/ss/vmess/hysteria2 -> полный
@@ -1084,7 +1040,7 @@ struct FetchError: Error {
                 ],
             ],
         ]
-        return makeSavedServer(config, fallbackName: parsed.name)
+        return ShareLinkParser.makeSavedServer(config, fallbackName: parsed.name)
     }
 
     /// Разбор vpn://-ссылки ядром (awgLinkInfo): {"name","host","port"} либо
@@ -1098,17 +1054,6 @@ struct FetchError: Error {
             guard let data = String(cString: info).data(using: .utf8) else { return nil }
             return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         }
-    }
-
-    /// XRAY_JSON: массив конфигов -> серверы со стабильными id
-    private static func parseXrayConfigArray(_ array: [[String: Any]]) -> [SavedServer] {
-        var items: [SavedServer] = []
-        for config in array {
-            if let server = makeSavedServer(config, fallbackName: "Сервер \(items.count + 1)") {
-                items.append(server)
-            }
-        }
-        return items
     }
 
     /// Строки с share-ссылками (xxx://) -> серверы в формате Xray-конфига

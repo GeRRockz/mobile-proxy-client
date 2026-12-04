@@ -4353,7 +4353,7 @@ func TestOpenFluxActivateTimeoutReason(t *testing.T) {
 	if err := openfluxActivate("spare"); err != nil {
 		t.Fatalf("openfluxActivate: %v", err)
 	}
-	env.waitLog(t, "manual activate failed: not live within 300ms: ", 10*time.Second)
+	env.waitLog(t, "manual activate failed: not up within 300ms: ", 10*time.Second)
 	env.waitLog(t, "HTTP 404 board gone", 10*time.Second)
 	env.waitCarrier(t, 5*time.Second, func(a *openfluxAdapter) string {
 		if a.manualSwitch != "spare" {
@@ -4474,10 +4474,11 @@ func TestOpenFluxStatusManualCarrier(t *testing.T) {
 		t.Fatalf("manualCarrier after activate = %q, want boards", got)
 	}
 
-	// парковка цели → откат липкого выбора → снова пусто
+	// парковка цели (она активна — sync-переключение activate) → откат к
+	// авто + failover на direct
 	openfluxParkWrap(env.inst.findCarrier("boards"), "auth: yandex docs: captcha required")
 	env.startWatch()
-	env.waitLog(t, "manual activate aborted: carrier parked", 5*time.Second)
+	env.waitLog(t, "failover: boards parked, activating direct", 5*time.Second)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if got := statusManual(); got == "" {
@@ -4517,6 +4518,74 @@ func TestOpenFluxActivateRetryRejectedLog(t *testing.T) {
 		t.Fatal("retry unknown carrier accepted")
 	}
 	env.waitLog(t, `retry rejected: carrier \"nope\" not found`, 5*time.Second)
+}
+
+// TestOpenFluxActivateUpReserveImmediate: активация уже-подключённого
+// (up) резервного носителя переключает НЕМЕДЛЕННО — без ожидания тика
+// экономики и без «слышимости» (live): пин в сессии + смена активного
+// сразу в вызове activate.
+func TestOpenFluxActivateUpReserveImmediate(t *testing.T) {
+	env := openfluxNewStickyEnv(t)
+	defer env.stop()
+	// watchLoop НЕ запускаем: переключение делает сам activate; линк
+	// boards уже в сессии (сценарий «поднят ранее warm-retry»)
+	env.boards.setConnected(true)
+	if err := openfluxAddIfAbsent(env.inst, env.inst.findCarrier("boards")); err != nil {
+		t.Fatalf("add boards: %v", err)
+	}
+
+	if err := openfluxActivate("boards"); err != nil {
+		t.Fatalf("openfluxActivate: %v", err)
+	}
+	env.a.mu.Lock()
+	active, manual, wasActive := env.a.activeCarrier, env.a.manualSwitch, env.a.manualSwitchWasActive
+	env.a.mu.Unlock()
+	if active != "boards" || manual != "boards" || !wasActive {
+		t.Fatalf("immediate switch failed: active=%q manual=%q wasActive=%v", active, manual, wasActive)
+	}
+	// трафик реально уходит только в цель: пин сессии
+	if pinned := env.inst.sess.PinnedCarrier(); pinned != "boards" {
+		t.Fatalf("session pinned carrier = %q, want boards", pinned)
+	}
+	env.waitLog(t, "switched active: direct ", 5*time.Second)
+	env.waitLog(t, "manual carrier pinned: boards", 5*time.Second)
+}
+
+// TestOpenFluxActivateTimeoutStaleLastError: текст таймаута не подставляет
+// протухший LastError: ошибка ДО активации + успешная попытка старта
+// (Start=nil) чистят её — событие без причины; свежая ошибка (после
+// начала активации) — с причиной.
+func TestOpenFluxActivateTimeoutStaleLastError(t *testing.T) {
+	prev := openfluxActivateTimeout
+	defer func() { openfluxActivateTimeout = prev }()
+	openfluxActivateTimeout = 300 * time.Millisecond
+
+	env := openfluxNewStickyEnv(t)
+	defer env.stop()
+
+	// протухшая ошибка ДО активации; Start стаба успешен (err=nil) —
+	// recordCarrierStart(nil) чистит LastError
+	env.a.recordCarrierStart("spare", errors.New("auth: yandex docs: HTTP 404 board gone"))
+	if err := openfluxActivate("spare"); err != nil {
+		t.Fatalf("openfluxActivate: %v", err)
+	}
+	env.waitLog(t, "manual activate failed: not up within 300ms", 10*time.Second)
+	// сообщение таймаута БЕЗ причины (протухший LastError не подставлен;
+	// отдельное событие «start failed: …» — легитимная история попыток)
+	if !strings.Contains(string(openfluxLogJSON(0)), `manual activate failed: not up within 300ms"`) {
+		t.Fatalf("timeout message has stale reason: %s", openfluxLogJSON(0))
+	}
+
+	// свежая ошибка (перехват Start) ВО ВРЕМЯ активации — с причиной
+	env.a.mu.Lock()
+	env.a.manualSwitch = "" // снимаем липкий выбор первой активации
+	env.a.mu.Unlock()
+	if err := openfluxActivate("spare"); err != nil {
+		t.Fatalf("openfluxActivate (fresh): %v", err)
+	}
+	time.Sleep(100 * time.Millisecond) // активация ещё ждёт
+	env.a.recordCarrierStart("spare", errors.New("auth: yandex docs: HTTP 404 fresh failure"))
+	env.waitLog(t, "manual activate failed: not up within 300ms: auth: yandex docs: HTTP 404 fresh failure", 10*time.Second)
 }
 
 // TestOpenFluxRetryHandlerFastUnderHeavyBuild: POST-хендлеры не блокируются

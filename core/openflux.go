@@ -1224,9 +1224,14 @@ var (
 
 // openfluxActivate — ручное переключение активного носителя (POST
 // /openflux/activate): валидация синхронно (запаркованный ошибкой — 400),
-// дальше асинхронно: ленивый будильник, до openfluxActivateTimeout ждём
-// live — экономный цикл переключит activeCarrier и зарезервирует прежний.
-// Не поднялся — остаёмся на прежнем, событие в лог.
+// дальше: цель уже подключена (wrap up) — переключаем НЕМЕДЛЕННО: пин
+// носителя в сессии (SetPinnedCarrier — весь исходящий трафик идёт ТОЛЬКО
+// в него, слышимость подтянется keepalive'ами пина) + смена активного;
+// цель не подключена — будим и ждём до openfluxActivateTimeout именно UP
+// (не «live»/слышимость: неслышимый резерв без трафика не оживает сам,
+// а после пина трафик его разбудит). Не поднялся — остаёмся на прежнем,
+// липкий выбор НЕ снимаем, событие с причиной только СВЕЖЕЙ ошибки
+// (после начала активации), протухший LastError не подставляем.
 func openfluxActivate(carrier string) error {
 	openfluxMu.Lock()
 	a := openfluxA
@@ -1262,7 +1267,12 @@ func openfluxActivate(carrier string) error {
 	a.mu.Unlock()
 
 	a.logf("carrier", carrier, "manual activate: %s", carrier)
+	// цель уже подключена — переключение немедленно, без тика/слышимости
+	if w := inst.findCarrier(carrier); w != nil && w.raw().IsConnected() {
+		openfluxManualSwitchNow(a, inst, carrier)
+	}
 	go func() {
+		started := time.Now()
 		// ленивый будильник: линк мог быть снят (резерв) или ещё не
 		// создан (ленивый резерв) — вернуть/создать (идемпотентно)
 		if w := inst.findCarrier(carrier); w != nil {
@@ -1271,31 +1281,36 @@ func openfluxActivate(carrier string) error {
 				a.logf("carrier", carrier, "activate failed: %s", openfluxSanitize(err.Error(), a.secret))
 			}
 		}
-		// ждём переключения (экономный цикл делает его по live)
-		deadline := time.Now().Add(openfluxActivateTimeout)
+		// ждём UP цели (не live: пин + трафик сами сделают линк
+		// услышанным); переключаем как только подключилась
+		deadline := started.Add(openfluxActivateTimeout)
 		for {
+			if w := inst.findCarrier(carrier); w != nil && w.raw().IsConnected() {
+				openfluxManualSwitchNow(a, inst, carrier)
+				return
+			}
 			a.mu.Lock()
-			active := a.activeCarrier
 			manual := a.manualSwitch
 			a.mu.Unlock()
-			if active == carrier {
-				return // switched: прежний активный зарезервирует сам цикл
+			if manual != carrier {
+				// выбор снят (парковка/другой выбор) — события отката
+				// уже в логе (watchLoop), дубль не нужен
+				return
 			}
-			if manual != carrier || time.Now().After(deadline) {
-				// цель снята (запарковалась/выбор сменился) или таймаут.
-				// Липкий выбор НЕ снимаем: смерть-не-парковка не откатывает —
-				// цель поднимется, экономный цикл вернёт её активной.
-				// Причина — из LastError носителя (не просто «not live»).
+			if time.Now().After(deadline) {
+				// таймаут: липкий выбор НЕ снимаем (смерть-не-парковка не
+				// откатывает). Причина — только СВЕЖАЯ ошибка (после
+				// начала активации); успешная/давняя попытка — без причины
 				a.mu.Lock()
 				reason := ""
-				if c := a.carriers[carrier]; c != nil {
+				if c := a.carriers[carrier]; c != nil && c.LastErrorAt.After(started) {
 					reason = c.LastError
 				}
 				a.mu.Unlock()
 				if reason != "" {
-					a.logf("carrier", carrier, "manual activate failed: not live within %s: %s", openfluxActivateTimeout, reason)
+					a.logf("carrier", carrier, "manual activate failed: not up within %s: %s", openfluxActivateTimeout, reason)
 				} else {
-					a.logf("carrier", carrier, "manual activate failed: not live within %s", openfluxActivateTimeout)
+					a.logf("carrier", carrier, "manual activate failed: not up within %s", openfluxActivateTimeout)
 				}
 				return
 			}
@@ -1303,6 +1318,35 @@ func openfluxActivate(carrier string) error {
 		}
 	}()
 	return nil
+}
+
+// openfluxManualSwitchNow — немедленное ручное переключение на
+// ПОДКЛЮЧЁННЫЙ (up) носитель: пин в сессии (их SetPinnedCarrier — исходящий
+// трафик только в него, приоритеты игнорируются, пир сам уходит с прочих
+// линков) + смена активного + событие. Прежний активный зарезервирует
+// экономный цикл ближайшим тиком. Идемпотентна.
+func openfluxManualSwitchNow(a *openfluxAdapter, inst *openfluxInstance, carrier string) {
+	if inst.sess.SetPinnedCarrier(carrier) {
+		a.logf("carrier", carrier, "manual carrier pinned: %s", carrier)
+	}
+	// линка ещё нет в сессии — пин невозможен; экономный цикл
+	// добавит и запинит (watchLoop)
+	a.mu.Lock()
+	prev := a.activeCarrier
+	wasActive := a.manualSwitchWasActive
+	if prev != carrier {
+		a.activeCarrier = carrier
+		a.activeDeadSince = time.Time{}
+	}
+	a.manualSwitchWasActive = true
+	a.mu.Unlock()
+	if prev != carrier {
+		if wasActive {
+			a.logf("carrier", carrier, "switched back to manual choice %s", carrier)
+		} else {
+			a.logf("carrier", carrier, "switched active: %s -> %s", prev, carrier)
+		}
+	}
 }
 
 // restartAdapter — полный рестарт адаптера с тем же конфигом (cookies
@@ -1383,8 +1427,12 @@ type openfluxCarrierStatus struct {
 	CookiesAt   time.Time `json:"cookiesAt"`
 	Updated     time.Time `json:"updated"`
 
-	URL       string `json:"-"` // URL носителя (для captcha-блока статуса)
-	LastError string `json:"-"` // последняя ошибка запуска: причина для /activate-таймаута, в UI не показывается
+	URL string `json:"-"`
+	// LastError/LastErrorAt — последняя ошибка запуска (санитизирована) и
+	// её время: причина для /activate-таймаута (только СВЕЖАЯ — после
+	// начала активации), в UI не показывается. Успешная попытка чистит.
+	LastError   string    `json:"-"`
+	LastErrorAt time.Time `json:"-"`
 }
 
 // openfluxCaptchaStatus — незакрытая капча/логин-требование.
@@ -1559,11 +1607,16 @@ func (a *openfluxAdapter) recordCarrierStart(name string, err error) {
 			c.State = ofCarrierConnecting
 			c.Error, c.ErrorType = "", ""
 		}
+		// успешная попытка: прошлая причина (для /activate-таймаута)
+		// протухла — чистим, чтобы таймаут не подставил «HTTP 404»
+		// от давней неудачи
+		c.LastError, c.LastErrorAt = "", time.Time{}
 		return
 	}
 	errType, doc := openfluxClassifyError(err.Error())
 	c.Error = openfluxSanitize(err.Error(), a.secret)
 	c.LastError = c.Error
+	c.LastErrorAt = time.Now()
 	c.ErrorType = errType
 	c.DocStatus = doc
 	if errors.Is(err, errOpenFluxAttemptTimeout) || errType == "captcha" || errType == "login" || errType == "parse" {
@@ -1870,6 +1923,7 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 
 		var fireConnected func()
 		var restartCarriers []string
+		var pinWant string // желаемый пин ручного выбора (применяется вне a.mu)
 		firstConnected := false
 		a.mu.Lock()
 		if a.gen != gen || a.stopped || a.inst != inst {
@@ -2104,8 +2158,33 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 					reserveNames = append(reserveNames, c.name)
 				}
 			}
+			// пин ручного выбора в сессии: пока цель подключена и не
+			// запаркована — весь исходящий трафик ТОЛЬКО в неё (их
+			// SetPinnedCarrier; приоритеты/слышимость игнорируются, пир
+			// сам уходит с прочих линков). Цель умерла/запаркована — пин
+			// снимаем, иначе сессия откажется слать вообще («этот
+			// носитель или ничего»). Применение — вне a.mu (порядок
+			// блокировок: sess.mu без a.mu).
+			pinWant = ""
+			if a.manualSwitch != "" {
+				for _, c := range cl {
+					if c.name == a.manualSwitch && c.up && !c.parked {
+						pinWant = a.manualSwitch
+					}
+				}
+			}
 		}
 		a.mu.Unlock()
+		// поддержание пина ручного выбора (только на изменение)
+		if pinned := inst.sess.PinnedCarrier(); pinned != pinWant {
+			if inst.sess.SetPinnedCarrier(pinWant) {
+				if pinWant != "" {
+					a.logf("carrier", pinWant, "manual carrier pinned: %s", pinWant)
+				} else {
+					a.logf("carrier", pinned, "manual carrier unpinned: %s (was manual choice)", pinned)
+				}
+			}
+		}
 		if firstConnected {
 			// хендшейк пройден: scrypt-пиков больше не будет — рабочий
 			// лимит возвращаем ДО старта Xray (он тоже аллоцирует)

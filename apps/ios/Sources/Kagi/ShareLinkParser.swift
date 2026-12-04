@@ -22,6 +22,32 @@ import Foundation
 ///   outbound; payload не декодируется)
 ///
 /// Имя сервера: из #fragment (URL-decoded), иначе host.
+/// Сохранённый сервер подписки (Codable, хранится в UserDefaults).
+struct SavedServer: Codable, Identifiable {
+    /// Стабильный идентификатор сервера: генерируется при парсинге подписки
+    /// (или при миграции старых данных без id), не меняется между перезагрузками.
+    var id: UUID
+    let name: String
+    let json: String
+    let desc: String?
+
+    init(id: UUID = UUID(), name: String, json: String, desc: String?) {
+        self.id = id
+        self.name = name
+        self.json = json
+        self.desc = desc
+    }
+
+    /// Совместимость со старыми данными, где поле id отсутствовало: генерируем новый.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        json = try c.decode(String.self, forKey: .json)
+        desc = try c.decodeIfPresent(String.self, forKey: .desc)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+    }
+}
+
 enum ShareLinkParser {
 
     /// proxyOutbound + tag "proxy" (для outbounds-массива готового конфига).
@@ -281,6 +307,55 @@ enum ShareLinkParser {
             stream[key] = extra
         }
         return stream
+    }
+
+    // MARK: - XRAY_JSON-подписки
+
+    /// Xray-конфиг -> SavedServer: инъекция tun-inbound + сериализация.
+    /// Имя: remarks (первая строка), иначе fallbackName. Описание:
+    /// meta.serverDescription панели, иначе вторая строка remarks (часть
+    /// панелей кладёт туда пометки вроде «⭐», «Gemini»). nil — конфиг
+    /// не сериализуется.
+    static func makeSavedServer(_ config: [String: Any], fallbackName: String) -> SavedServer? {
+        let metaDesc = (config["meta"] as? [String: Any])?["serverDescription"] as? String
+        let (remarksName, remarksDesc) = splitRemarks(config["remarks"] as? String)
+        let name = remarksName.isEmpty ? fallbackName : remarksName
+        let desc = (metaDesc?.isEmpty == false ? metaDesc : nil) ?? remarksDesc
+        var config = config
+        config["inbounds"] = [[
+            "tag": "tun",
+            "port": 0,
+            "protocol": "tun",
+            "settings": ["mtu": 1500, "name": "utun9"],
+        ]]
+        guard let serialized = try? JSONSerialization.data(withJSONObject: config),
+              let jsonString = String(data: serialized, encoding: .utf8)
+        else { return nil }
+        return SavedServer(name: name, json: jsonString, desc: desc)
+    }
+
+    /// remarks панели: первая строка — имя, вторая (и далее) — описание.
+    /// Строки триммим, пустые отбрасываем
+    private static func splitRemarks(_ remarks: String?) -> (name: String, desc: String?) {
+        guard let remarks, !remarks.isEmpty else { return ("", nil) }
+        let lines = remarks
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard let first = lines.first else { return ("", nil) }
+        let desc = lines.count > 1 ? lines.dropFirst().joined(separator: " · ") : nil
+        return (first, desc)
+    }
+
+    /// XRAY_JSON: массив конфигов -> серверы со стабильными id
+    static func parseXrayConfigArray(_ array: [[String: Any]]) -> [SavedServer] {
+        var items: [SavedServer] = []
+        for config in array {
+            if let server = makeSavedServer(config, fallbackName: "Сервер \(items.count + 1)") {
+                items.append(server)
+            }
+        }
+        return items
     }
 
     // MARK: - vless://
