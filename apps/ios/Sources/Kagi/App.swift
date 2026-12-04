@@ -2176,6 +2176,58 @@ struct ProtocolBadge: View {
     }
 }
 
+/// Строка сервера (ServersView / ServerPickerView): бейдж протокола, имя +
+/// описание хоста (meta.serverDescription панели), пинг и индикатор выбора.
+/// Карточный стиль; выбранная строка — фон/обводка акцентом.
+struct ServerRow: View {
+    @EnvironmentObject private var theme: ThemeSettings
+    let server: ServerItem
+    let isSelected: Bool
+    let ping: Int?
+    let pingError: String?
+    let pinging: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ProtocolBadge(name: server.protocolName)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(server.name)
+                    .foregroundStyle(.primary)
+                if let desc = server.desc, !desc.isEmpty {
+                    Text(desc)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                if let pingError {
+                    Text(pingError)
+                        .font(.caption2)
+                        .foregroundStyle(.red.opacity(0.8))
+                        .lineLimit(2)
+                }
+            }
+            Spacer()
+            PingBadge(ms: ping, pinging: pinging)
+            if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(theme.accentColor)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 16)
+                .fill(isSelected ? theme.accentColor.opacity(0.08) : Theme.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(
+                    isSelected ? theme.accentColor.opacity(0.35) : Color.clear,
+                    lineWidth: 1
+                )
+        )
+    }
+}
+
 /// Счётчики трафика туннеля: GET /traffic диагностического HTTP-сервера
 /// расширения (127.0.0.1:19777, тот же токен, что у журнала/OpenFlux) —
 /// {"uplink","downlink"} байтов накопительно с старта туннеля (нули, когда
@@ -2441,6 +2493,12 @@ struct HomeView: View {
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
                     }
+                    if let desc = server.desc, !desc.isEmpty {
+                        Text(desc)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     PingBadge(
                         ms: vm.pings[server.id],
                         pinging: vm.pingingIDs.contains(server.id)
@@ -2600,36 +2658,18 @@ struct ServerPickerView: View {
                             vm.select(server)
                             dismiss()
                         } label: {
-                            HStack(spacing: 8) {
-                                ProtocolBadge(name: server.protocolName)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(server.name)
-                                        .foregroundStyle(.primary)
-                                    if let desc = server.desc, !desc.isEmpty {
-                                        Text(desc)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    if let err = vm.pingErrors[server.id] {
-                                        Text(err)
-                                            .font(.caption2)
-                                            .foregroundStyle(.red.opacity(0.8))
-                                            .lineLimit(2)
-                                    }
-                                }
-                                Spacer()
-                                PingBadge(
-                                    ms: vm.pings[server.id],
-                                    pinging: vm.pingingIDs.contains(server.id)
-                                        || (vm.pinging && vm.pings[server.id] == nil)
-                                )
-                                if server.id == vm.selectedID {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(theme.accentColor)
-                                }
-                            }
+                            ServerRow(
+                                server: server,
+                                isSelected: server.id == vm.selectedID,
+                                ping: vm.pings[server.id],
+                                pingError: vm.pingErrors[server.id],
+                                pinging: vm.pingingIDs.contains(server.id)
+                                    || (vm.pinging && vm.pings[server.id] == nil)
+                            )
                         }
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                         .swipeActions(edge: .trailing) {
                             if server.protocolName == "openflux" {
                                 Button {
@@ -2717,246 +2757,35 @@ struct ServersView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Добавить подписку") {
-                    // Строка 1: поле ввода + очистка
-                    HStack(spacing: 8) {
-                        TextField("https://… или vless://…", text: $newSubURL)
-                            .keyboardType(.URL)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .font(.system(.footnote, design: .monospaced))
-                            .submitLabel(.done)
-                            .layoutPriority(1)
-                            .onSubmit { addSubscriptionFromField() }
-                        if !newSubURL.isEmpty {
-                            Button {
-                                newSubURL = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 32, height: 32)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("Очистить")
-                        }
-                    }
-                    // Строка 2: действия
-                    HStack(spacing: 10) {
-                        if vm.addingSub {
-                            ProgressView()
-                                .frame(maxWidth: .infinity)
-                        } else {
-                            Button("Добавить") {
-                                addSubscriptionFromField()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 38)
-                            .disabled(newSubURL.trimmingCharacters(in: .whitespaces).isEmpty)
-                        }
-                        Button {
-                            pasteFromClipboard()
-                        } label: {
-                            Image(systemName: "doc.on.clipboard")
-                                .frame(width: 40, height: 40)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("Вставить из буфера")
-                        Button {
-                            showJSONImport = true
-                        } label: {
-                            ZStack(alignment: .bottom) {
-                                Image(systemName: "doc.text")
-                                    .offset(y: -3)
-                                Text("JSON")
-                                    .font(.system(size: 7, weight: .bold))
-                                    .offset(y: 4)
-                            }
-                            .frame(width: 40, height: 40)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("Импорт JSON-конфига")
-                        Button {
-                            showQRScan = true
-                        } label: {
-                            Image(systemName: "qrcode.viewfinder")
-                                .frame(width: 40, height: 40)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("Сканировать QR")
-                    }
-                    if let err = vm.errorText {
-                        Text(err).foregroundStyle(.red).font(.footnote)
-                    }
+                Section {
+                    addSubscriptionCard
                 }
                 if vm.subs.isEmpty {
                     Section {
                         Text("Подписок пока нет — добавьте URL выше")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                            .listRowBackground(Color.clear)
                     }
                 } else {
                     ForEach(vm.subs) { sub in
                         let collapsed = vm.collapsedSubs.contains(sub.id)
                         Section {
-                            if collapsed {
-                                if sub.servers.isEmpty {
-                                    Text("Нет серверов — обновите подписку")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text(serverCountText(sub.servers.count))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            } else {
-                                if !sub.info.isEmpty {
-                                    Text(sub.info)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                if !sub.announce.isEmpty {
-                                    Text(sub.announce)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(nil)
-                                }
-                                if sub.servers.isEmpty {
-                                    Text("Нет серверов — обновите подписку")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                            subscriptionHeaderCard(sub, collapsed: collapsed)
+                            if !collapsed {
                                 ForEach(sub.servers) { saved in
                                     let item = ServerItem(
                                         id: saved.id, subID: sub.id,
                                         name: saved.name, configJSON: saved.json, desc: saved.desc
                                     )
-                                    Button {
-                                        vm.select(item)
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            ProtocolBadge(name: item.protocolName)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(item.name)
-                                                    .foregroundStyle(.primary)
-                                                if let desc = item.desc, !desc.isEmpty {
-                                                    Text(desc)
-                                                        .font(.caption)
-                                                        .foregroundStyle(.secondary)
-                                                        .lineLimit(1)
-                                                }
-                                                if let err = vm.pingErrors[item.id] {
-                                                    Text(err)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.red.opacity(0.8))
-                                                        .lineLimit(2)
-                                                }
-                                            }
-                                            Spacer()
-                                            PingBadge(
-                                                ms: vm.pings[item.id],
-                                                pinging: vm.pingingIDs.contains(item.id)
-                                                    || (vm.pinging && vm.pings[item.id] == nil)
-                                            )
-                                            if item.id == vm.selectedID {
-                                                Image(systemName: "checkmark.circle.fill")
-                                                    .foregroundStyle(theme.accentColor)
-                                            }
-                                        }
-                                    }
-                                    .swipeActions(edge: .trailing) {
-                                        if item.protocolName == "openflux" {
-                                            Button {
-                                                openFluxDetail = item
-                                            } label: {
-                                                Label("Подробно", systemImage: "info.circle")
-                                            }
-                                            .tint(.mint)
-                                        }
-                                        Button {
-                                            vm.pingServer(item)
-                                        } label: {
-                                            Label("Пинг", systemImage: "antenna.radiowaves.left.and.right")
-                                        }
-                                        .tint(.blue)
-                                    }
-                                    .contextMenu {
-                                        Button {
-                                            vm.pingServer(item)
-                                        } label: {
-                                            Label("Проверить пинг", systemImage: "antenna.radiowaves.left.and.right")
-                                        }
-                                        if item.protocolName == "openflux" {
-                                            Button {
-                                                openFluxDetail = item
-                                            } label: {
-                                                Label("Подробно", systemImage: "info.circle")
-                                            }
-                                        }
-                                        if item.subID == VM.manualSubID {
-                                            Button(role: .destructive) {
-                                                vm.deleteManualServer(item.id)
-                                            } label: {
-                                                Label("Удалить", systemImage: "trash")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } header: {
-                            HStack {
-                                Button {
-                                    vm.toggleCollapsed(sub.id)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                        Text(sub.title.isEmpty ? hostOf(sub.url) : sub.title)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                Spacer()
-                                Button {
-                                    vm.setActiveSub(sub.id)
-                                } label: {
-                                    Image(systemName: vm.activeSubID == sub.id
-                                        ? "checkmark.circle.fill" : "circle")
-                                        .font(.caption)
-                                        .foregroundStyle(vm.activeSubID == sub.id
-                                            ? theme.accentColor : .secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Активная подписка")
-                                if !sub.url.isEmpty {
-                                    Button {
-                                        vm.refreshSubscription(sub.id)
-                                    } label: {
-                                        if vm.refreshingSubID == sub.id {
-                                            ProgressView().controlSize(.mini)
-                                        } else {
-                                            Image(systemName: "arrow.clockwise")
-                                        }
-                                    }
-                                    .disabled(vm.refreshingSubID != nil)
-                                }
-                                Button {
-                                    vm.deleteSubscription(sub.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .foregroundStyle(.red)
+                                    serverRow(item)
                                 }
                             }
                         }
                     }
                 }
             }
+            .listSectionSpacing(12)
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Серверы")
             .toolbar {
@@ -3011,6 +2840,243 @@ struct ServersView: View {
                     .environmentObject(theme)
             }
         }
+    }
+
+    // MARK: Карточки экрана
+
+    /// Поле добавления подписки/ссылки + кнопки — единая карточка
+    private var addSubscriptionCard: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                TextField("https://… или vless://…", text: $newSubURL)
+                    .keyboardType(.URL)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .font(.system(.footnote, design: .monospaced))
+                    .submitLabel(.done)
+                    .layoutPriority(1)
+                    .onSubmit { addSubscriptionFromField() }
+                if !newSubURL.isEmpty {
+                    Button {
+                        newSubURL = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Очистить")
+                }
+            }
+            HStack(spacing: 10) {
+                if vm.addingSub {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                } else {
+                    Button("Добавить") {
+                        addSubscriptionFromField()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 38)
+                    .disabled(newSubURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                Button {
+                    pasteFromClipboard()
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Вставить из буфера")
+                Button {
+                    showJSONImport = true
+                } label: {
+                    ZStack(alignment: .bottom) {
+                        Image(systemName: "doc.text")
+                            .offset(y: -3)
+                        Text("JSON")
+                            .font(.system(size: 7, weight: .bold))
+                            .offset(y: 4)
+                    }
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Импорт JSON-конфига")
+                Button {
+                    showQRScan = true
+                } label: {
+                    Image(systemName: "qrcode.viewfinder")
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Сканировать QR")
+            }
+            if let err = vm.errorText {
+                Text(err).foregroundStyle(.red).font(.footnote)
+            }
+        }
+        .padding(12)
+        .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 16))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
+    /// Заголовок подписки-карточка: название + счётчик, сворачивание,
+    /// галочка активной, обновление, удаление; info/announce, трафик и срок
+    private func subscriptionHeaderCard(_ sub: Subscription, collapsed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    vm.toggleCollapsed(sub.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(sub.title.isEmpty ? hostOf(sub.url) : sub.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Text(sub.servers.isEmpty ? "" : serverCountText(sub.servers.count))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button {
+                    vm.setActiveSub(sub.id)
+                } label: {
+                    Image(systemName: vm.activeSubID == sub.id
+                        ? "checkmark.circle.fill" : "circle")
+                        .font(.caption)
+                        .foregroundStyle(vm.activeSubID == sub.id
+                            ? theme.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Активная подписка")
+                if !sub.url.isEmpty {
+                    Button {
+                        vm.refreshSubscription(sub.id)
+                    } label: {
+                        if vm.refreshingSubID == sub.id {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(vm.refreshingSubID != nil)
+                }
+                Button {
+                    vm.deleteSubscription(sub.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .foregroundStyle(.red)
+                }
+            }
+            if sub.servers.isEmpty {
+                Text("Нет серверов — обновите подписку")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if collapsed {
+                EmptyView()
+            } else if !sub.announce.isEmpty {
+                Text(sub.announce)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            if let total = sub.trafficTotal, total > 0, let used = sub.trafficUsed {
+                ProgressView(value: Double(used), total: Double(total))
+                    .tint(theme.accentColor)
+                Text(trafficText(sub))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if !sub.info.isEmpty {
+                Text(sub.info)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(10)
+        .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 16))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
+    /// «N ГБ из M · до N дн.» для карточки подписки
+    private func trafficText(_ sub: Subscription) -> String {
+        var text = ""
+        if let used = sub.trafficUsed, let total = sub.trafficTotal, total > 0 {
+            text = "\(Theme.bytesText(used)) из \(Theme.bytesText(total))"
+        }
+        if let expire = sub.expireAt {
+            let days = max(0, Int(ceil(expire.timeIntervalSinceNow / 86400)))
+            let suffix = days > 0 ? "до \(days) дн." : "истекла"
+            text += text.isEmpty ? suffix : " · \(suffix)"
+        }
+        return text
+    }
+
+    /// Строка сервера (переиспользуемая ServerRow) + свайпы и контекстное меню
+    private func serverRow(_ item: ServerItem) -> some View {
+        Button {
+            vm.select(item)
+        } label: {
+            ServerRow(
+                server: item,
+                isSelected: item.id == vm.selectedID,
+                ping: vm.pings[item.id],
+                pingError: vm.pingErrors[item.id],
+                pinging: vm.pingingIDs.contains(item.id)
+                    || (vm.pinging && vm.pings[item.id] == nil)
+            )
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing) {
+            if item.protocolName == "openflux" {
+                Button {
+                    openFluxDetail = item
+                } label: {
+                    Label("Подробно", systemImage: "info.circle")
+                }
+                .tint(.mint)
+            }
+            Button {
+                vm.pingServer(item)
+            } label: {
+                Label("Пинг", systemImage: "antenna.radiowaves.left.and.right")
+            }
+            .tint(.blue)
+        }
+        .contextMenu {
+            Button {
+                vm.pingServer(item)
+            } label: {
+                Label("Проверить пинг", systemImage: "antenna.radiowaves.left.and.right")
+            }
+            if item.protocolName == "openflux" {
+                Button {
+                    openFluxDetail = item
+                } label: {
+                    Label("Подробно", systemImage: "info.circle")
+                }
+            }
+            if item.subID == VM.manualSubID {
+                Button(role: .destructive) {
+                    vm.deleteManualServer(item.id)
+                } label: {
+                    Label("Удалить", systemImage: "trash")
+                }
+            }
+        }
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
     }
 
     /// Схемы share-ссылок для поля ввода и вставки из буфера (единый список,
