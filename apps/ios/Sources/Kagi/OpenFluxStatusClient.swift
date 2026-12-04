@@ -127,6 +127,8 @@ struct OpenFluxSession: Codable {
     var mode: String?
     var activeTransport: String?
     var liveTransports: [String]?
+    /// Ручной выбор носителя через /openflux/activate (пусто — авто)
+    var manualCarrier: String?
     var stats: OpenFluxSessionStats?
 }
 

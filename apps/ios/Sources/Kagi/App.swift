@@ -214,6 +214,9 @@ struct FetchError: Error {
     @Published var pings: [UUID: Int] = [:]
     /// Тексты ошибок ping-check для серверов с ms == -1
     @Published var pingErrors: [UUID: String] = [:]
+    /// Ошибки обновления подписок: subID -> человекочитаемый текст.
+    /// Подписка и её серверы при любой ошибке остаются как были
+    @Published var subErrors: [UUID: String] = [:]
     @Published var pinging = false
     /// Серверы, для которых сейчас идёт одиночный пинг (pingServer)
     @Published var pingingIDs: Set<UUID> = []
@@ -677,30 +680,31 @@ struct FetchError: Error {
     }
 
     private func refreshSubscriptionAsync(_ id: UUID) async {
+        // Спиннер снимается на любом пути выхода, включая ошибки и удаление
+        // подписки во время загрузки
+        defer { refreshingSubID = nil }
         guard let index = subs.firstIndex(where: { $0.id == id }) else { return }
         let url = subs[index].url
         // Подписки без URL («Вручную») не обновляются
-        guard !url.isEmpty else {
-            refreshingSubID = nil
-            return
-        }
+        guard !url.isEmpty else { return }
         guard Self.normalizedSubURL(url) != nil else {
-            errorText = "Некорректный URL подписки"
-            refreshingSubID = nil
+            subErrors[id] = "Некорректный URL подписки"
             return
         }
         errorText = nil
+        subErrors[id] = nil
         let result = await fetchSubscriptionData(url: url)
-        refreshingSubID = nil
         // Подписка могла быть удалена во время загрузки
         guard let index = subs.firstIndex(where: { $0.id == id }) else { return }
         switch result {
         case .failure(let error):
-            errorText = error.message
+            // Сеть/таймаут/HTTP-ошибка: список серверов не трогаем
+            subErrors[id] = error.message
         case .success(let headers, let data):
             let items = Self.parseSubscriptionData(data)
             guard !items.isEmpty else {
-                errorText = "Неизвестный формат подписки"
+                // Пустой/битый ответ (HTML вместо подписки и т.п.) не затирает список
+                subErrors[id] = "Панель вернула нечитаемый ответ — серверы не изменены"
                 return
             }
             var sub = subs[index]
@@ -765,6 +769,11 @@ struct FetchError: Error {
         let removedIDs = Set(sub.servers.map(\.id))
         subs.removeAll { $0.id == id }
         collapsedSubs.remove(id)
+        // Удаление во время обновления: снимаем спиннер, иначе он зависнет
+        if refreshingSubID == id {
+            refreshingSubID = nil
+        }
+        subErrors[id] = nil
         pingGeneration += 1
         for sid in removedIDs {
             pings[sid] = nil
@@ -789,7 +798,9 @@ struct FetchError: Error {
         }
     }
 
-    /// Запрос подписки (UA "Kagi/1.0" + X-HWID/X-Device-Model/X-Ver-OS/X-Device-Locale) + разбор заголовков
+    /// Запрос подписки (UA "Kagi/1.0" + X-HWID/X-Device-Model/X-Ver-OS/X-Device-Locale) + разбор заголовков.
+    /// Явные таймауты (запрос 20с, ресурс 30с): зависшая панель не крутит
+    /// спиннер бесконечно. Любая ошибка -> .failure, список не меняется.
     private func fetchSubscriptionData(url: String) async -> Result<(SubscriptionHeaders, Data), FetchError> {
         guard let url = URL(string: url) else {
             return .failure(FetchError(message: "Некорректный URL подписки"))
@@ -803,17 +814,41 @@ struct FetchError: Error {
                          forHTTPHeaderField: "X-Ver-OS")
         request.setValue("iOS", forHTTPHeaderField: "X-Device-OS")
         request.setValue(Locale.current.identifier, forHTTPHeaderField: "X-Device-Locale")
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 20
+        configuration.timeoutIntervalForResource = 30
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await URLSession(configuration: configuration).data(for: request)
         } catch {
-            return .failure(FetchError(message: "Ошибка загрузки: \(error.localizedDescription)"))
+            return .failure(FetchError(message: Self.loadErrorText(error)))
         }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            return .failure(FetchError(message: "Сервер вернул HTTP \(http.statusCode)"))
+            let code = http.statusCode
+            if code == 401 || code == 403 {
+                return .failure(FetchError(message: "Панель вернула HTTP \(code) — доступ запрещён"))
+            }
+            return .failure(FetchError(message: "Панель вернула HTTP \(code)"))
         }
         let headers = Self.parseSubscriptionHeaders(response as? HTTPURLResponse)
         return .success((headers, data))
+    }
+
+    /// Человекочитаемый текст сетевой ошибки загрузки подписки
+    private static func loadErrorText(_ error: Error) -> String {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case URLError.timedOut.rawValue: return "Сервер не отвечает (таймаут)"
+            case URLError.notConnectedToInternet.rawValue: return "Нет сети"
+            case URLError.networkConnectionLost.rawValue: return "Соединение потеряно"
+            case URLError.cannotFindHost.rawValue, URLError.cannotConnectToHost.rawValue:
+                return "Сервер не отвечает"
+            case URLError.dnsLookupFailed.rawValue: return "Не удалось найти сервер (DNS)"
+            default: break
+            }
+        }
+        return "Ошибка загрузки: \(error.localizedDescription)"
     }
 
     /// Заголовки profile-title / subscription-userinfo / announce /
@@ -2188,9 +2223,9 @@ struct ServerRow: View {
     let pinging: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             ProtocolBadge(name: server.protocolName)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(server.name)
                     .foregroundStyle(.primary)
                 if let desc = server.desc, !desc.isEmpty {
@@ -2213,7 +2248,7 @@ struct ServerRow: View {
                     .foregroundStyle(theme.accentColor)
             }
         }
-        .padding(10)
+        .padding(7)
         .background(
             RoundedRectangle(cornerRadius: 16)
                 .fill(isSelected ? theme.accentColor.opacity(0.08) : Theme.cardBackground)
@@ -2670,6 +2705,7 @@ struct ServerPickerView: View {
                         .buttonStyle(.plain)
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
                         .swipeActions(edge: .trailing) {
                             if server.protocolName == "openflux" {
                                 Button {
@@ -2785,7 +2821,7 @@ struct ServersView: View {
                     }
                 }
             }
-            .listSectionSpacing(12)
+            .listSectionSpacing(8)
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Серверы")
             .toolbar {
@@ -2846,7 +2882,7 @@ struct ServersView: View {
 
     /// Поле добавления подписки/ссылки + кнопки — единая карточка
     private var addSubscriptionCard: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             HStack(spacing: 8) {
                 TextField("https://… или vless://…", text: $newSubURL)
                     .keyboardType(.URL)
@@ -2920,16 +2956,17 @@ struct ServersView: View {
                 Text(err).foregroundStyle(.red).font(.footnote)
             }
         }
-        .padding(12)
+        .padding(10)
         .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 16))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
     }
 
     /// Заголовок подписки-карточка: название + счётчик, сворачивание,
     /// галочка активной, обновление, удаление; info/announce, трафик и срок
     private func subscriptionHeaderCard(_ sub: Subscription, collapsed: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Button {
                     vm.toggleCollapsed(sub.id)
@@ -3002,11 +3039,18 @@ struct ServersView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            if let error = vm.subErrors[sub.id] {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
         }
-        .padding(10)
+        .padding(8)
         .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 16))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
     }
 
     /// «N ГБ из M · до N дн.» для карточки подписки
@@ -3077,6 +3121,7 @@ struct ServersView: View {
         }
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
     }
 
     /// Схемы share-ссылок для поля ввода и вставки из буфера (единый список,

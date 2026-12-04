@@ -1149,7 +1149,9 @@ func openfluxRetry(carrier string) error {
 		return nil
 	}
 	if inst == nil {
-		return errors.New("adapter not running")
+		err := errors.New("adapter not running")
+		a.logf("carrier", carrier, "retry rejected: %s", err)
+		return err
 	}
 	n := 0
 	var wake []*openfluxCarrierWrap
@@ -1179,7 +1181,9 @@ func openfluxRetry(carrier string) error {
 	}
 	if n == 0 {
 		a.mu.Unlock()
-		return fmt.Errorf("carrier %q not found", carrier)
+		err := fmt.Errorf("carrier %q not found", carrier)
+		a.logf("carrier", carrier, "retry rejected: %s", err)
+		return err
 	}
 	who := carrier
 	if who == "" {
@@ -1235,16 +1239,22 @@ func openfluxActivate(carrier string) error {
 	inst := a.inst
 	a.mu.Unlock()
 	if cs == nil {
-		return fmt.Errorf("carrier %q not found", carrier)
+		err := fmt.Errorf("carrier %q not found", carrier)
+		a.logf("carrier", carrier, "activate rejected: %s", err)
+		return err
 	}
 	if inst == nil {
-		return errors.New("adapter not running")
+		err := errors.New("adapter not running")
+		a.logf("carrier", carrier, "activate rejected: %s", err)
+		return err
 	}
 	// парковку проверяем по ГЕЙТУ обёртки (безопасно без ожидания тика
 	// синхронизации статусов)
 	if w := inst.findCarrier(carrier); w != nil {
 		if parked, reason, _, _ := w.parkState(); parked {
-			return fmt.Errorf("carrier %q is parked (%s); use retry or cookies first", carrier, reason)
+			err := fmt.Errorf("carrier %q is parked (%s); use retry or cookies first", carrier, reason)
+			a.logf("carrier", carrier, "activate rejected: %s", err)
+			return err
 		}
 	}
 	a.mu.Lock()
@@ -2504,8 +2514,9 @@ func openfluxStatusJSON() []byte {
 	}
 
 	// данные сессии — вне a.mu
+	inst := a.instSnapshot()
 	var sessData any
-	if inst := a.instSnapshot(); inst != nil {
+	if inst != nil {
 		st := inst.sess.Stats()
 		sessData = map[string]any{
 			"connected":       inst.sess.IsConnected(),
@@ -2520,6 +2531,17 @@ func openfluxStatusJSON() []byte {
 				"reconnects":    st.Reconnects,
 				"connected":     st.Connected,
 			},
+		}
+	}
+
+	// liveness носителей — вне a.mu (как watchLoop). Живой носитель не
+	// показывает ошибку В ПРИНЦИПЕ: внутренние реконнекты носителя пишут
+	// error и ПОСЛЕ тика watchLoop (гонка «up очищает error каждый тик» не
+	// покрывает), поэтому маскируем при сборке статуса по факту IsConnected.
+	up := map[string]bool{}
+	if inst != nil {
+		for _, w := range inst.carriers {
+			up[w.name] = w.raw().IsConnected()
 		}
 	}
 
@@ -2542,6 +2564,11 @@ func openfluxStatusJSON() []byte {
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// липкий ручной выбор (/openflux/activate) — в блок session: бейдж
+	// «выбран вручную» в UI (пусто — выбора нет)
+	if sd, ok := sessData.(map[string]any); ok {
+		sd["manualCarrier"] = a.manualSwitch
+	}
 	carriers := make([]map[string]any, 0, len(a.carrierOrder))
 	docWorst, docReason, docCarrier := ofDocOK, "", ""
 	for _, name := range a.carrierOrder {
@@ -2549,23 +2576,31 @@ func openfluxStatusJSON() []byte {
 		if c == nil {
 			continue
 		}
+		state, doc, errText, errType := c.State, c.DocStatus, c.Error, c.ErrorType
+		// ЖИВОЙ не-запаркованный не-резервный носитель: state=up, ошибки
+		// нет — даже если она легла в c.Error после последнего тика
+		// (причина остаётся в c.LastError для /activate-таймаута).
+		// Парковка/резерв не маскируем: их причина — часть статуса.
+		if up[name] && state != ofCarrierParked && state != ofCarrierReserve {
+			state, doc, errText, errType = ofCarrierUp, ofDocOK, "", ""
+		}
 		entry := map[string]any{
 			"type": c.Type, "name": c.Name, "priority": c.Priority,
-			"state": c.State, "error": c.Error,
-			"docStatus": c.DocStatus, "attempts": c.Attempts,
+			"state": state, "error": errText,
+			"docStatus": doc, "attempts": c.Attempts,
 			"nextRetryAt": c.NextRetryAt, "hasCookies": c.HasCookies,
 			"cookiesAt": c.CookiesAt, "updated": c.Updated,
 		}
 		// errorType эмитим ТОЛЬКО непустым: Swift рендерит
 		// «error (errorType)» — пустое значение давало висящие «()»
 		// («резерв: активен direct ()»)
-		if c.ErrorType != "" {
-			entry["errorType"] = c.ErrorType
+		if errType != "" {
+			entry["errorType"] = errType
 		}
 		carriers = append(carriers, entry)
 		// worst-статус документа: captcha > login > unavailable > unknown > ok
-		if c.DocStatus != ofDocOK && (docWorst == ofDocOK || docRank(c.DocStatus) > docRank(docWorst)) {
-			docWorst, docReason, docCarrier = c.DocStatus, c.Error, c.Name
+		if doc != ofDocOK && (docWorst == ofDocOK || docRank(doc) > docRank(docWorst)) {
+			docWorst, docReason, docCarrier = doc, errText, c.Name
 		}
 	}
 	return mustJSON(map[string]any{

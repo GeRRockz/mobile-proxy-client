@@ -4366,6 +4366,159 @@ func TestOpenFluxActivateTimeoutReason(t *testing.T) {
 	})
 }
 
+// statusCarrierEntry — запись носителя из openfluxStatusJSON.
+func statusCarrierEntry(t *testing.T, name string) map[string]any {
+	t.Helper()
+	var st struct {
+		Carriers []map[string]any `json:"carriers"`
+	}
+	if err := json.Unmarshal(openfluxStatusJSON(), &st); err != nil {
+		t.Fatalf("status json: %v", err)
+	}
+	for _, c := range st.Carriers {
+		if c["name"] == name {
+			return c
+		}
+	}
+	t.Fatalf("carrier %q not in status: %s", name, openfluxStatusJSON())
+	return nil
+}
+
+// TestOpenFluxStatusUpMasksError: ЖИВОЙ носитель не показывает ошибку —
+// даже если она легла в статус ПОСЛЕ тика watchLoop (внутренние
+// реконнекты носителя шлют ошибки при up; watchLoop не стартуем —
+// маскирует именно сборка статуса). Причина остаётся в LastError.
+func TestOpenFluxStatusUpMasksError(t *testing.T) {
+	env := openfluxNewStickyEnv(t)
+	defer env.stop()
+	// boards жива, watchLoop НЕ запускаем — ошибка должна закрыться
+	// сборкой статуса, а не тиком
+	env.boards.setConnected(true)
+
+	// ошибка «после тика»: notifier/Start-перехват пишет при живом носителе
+	env.a.recordCarrierStart("boards", errors.New("auth: yandex docs: HTTP 404 board gone"))
+	env.a.mu.Lock()
+	errBefore, errTypeBefore := env.a.carriers["boards"].Error, env.a.carriers["boards"].ErrorType
+	env.a.mu.Unlock()
+	if errBefore == "" {
+		t.Fatal("setup: error not recorded")
+	}
+
+	entry := statusCarrierEntry(t, "boards")
+	if entry["error"] != "" {
+		t.Errorf("up carrier shows error %q, want empty", entry["error"])
+	}
+	if _, present := entry["errorType"]; present {
+		t.Errorf("up carrier shows errorType %v, want absent", entry["errorType"])
+	}
+	if entry["state"] != ofCarrierUp {
+		t.Errorf("up carrier state = %v, want up", entry["state"])
+	}
+	if entry["docStatus"] != ofDocOK {
+		t.Errorf("up carrier docStatus = %v, want ok", entry["docStatus"])
+	}
+	// внутреннее состояние НЕ мутировано (watchLoop/LastError видят правду)
+	env.a.mu.Lock()
+	errAfter, errTypeAfter, lastErr := env.a.carriers["boards"].Error, env.a.carriers["boards"].ErrorType, env.a.carriers["boards"].LastError
+	env.a.mu.Unlock()
+	if errAfter != errBefore || errTypeAfter != errTypeBefore {
+		t.Errorf("status build mutated internal state: error %q, errorType %q", errAfter, errTypeAfter)
+	}
+	if !strings.Contains(lastErr, "HTTP 404") {
+		t.Errorf("LastError lost: %q", lastErr)
+	}
+
+	// мёртвый носитель с ошибкой — как был, с ошибкой (маска только для up)
+	env.a.recordCarrierStart("spare", errors.New("auth: yandex docs: HTTP 404 board gone"))
+	spareEntry := statusCarrierEntry(t, "spare")
+	if !strings.Contains(fmt.Sprint(spareEntry["error"]), "HTTP 404") {
+		t.Errorf("down carrier error = %v, want с причиной", spareEntry["error"])
+	}
+	if spareEntry["state"] == ofCarrierUp {
+		t.Errorf("down carrier masked as up")
+	}
+}
+
+// TestOpenFluxStatusManualCarrier: session.manualCarrier — липкий ручной
+// выбор (/openflux/activate): пусто до выбора, имя после, снова пусто
+// после отката (парковка цели).
+func TestOpenFluxStatusManualCarrier(t *testing.T) {
+	env := openfluxNewStickyEnv(t)
+	defer env.stop()
+	openfluxParkWrap(env.inst.findCarrier("spare"), "parked for test")
+
+	statusManual := func() string {
+		t.Helper()
+		var st struct {
+			Session struct {
+				ManualCarrier string `json:"manualCarrier"`
+			} `json:"session"`
+		}
+		if err := json.Unmarshal(openfluxStatusJSON(), &st); err != nil {
+			t.Fatalf("status json: %v", err)
+		}
+		return st.Session.ManualCarrier
+	}
+
+	// до выбора — пусто (поле есть)
+	if got := statusManual(); got != "" {
+		t.Fatalf("manualCarrier before activate = %q, want empty", got)
+	}
+
+	// /openflux/activate — выбор виден в статусе сразу
+	env.boards.setConnected(true)
+	if err := openfluxActivate("boards"); err != nil {
+		t.Fatalf("openfluxActivate: %v", err)
+	}
+	if got := statusManual(); got != "boards" {
+		t.Fatalf("manualCarrier after activate = %q, want boards", got)
+	}
+
+	// парковка цели → откат липкого выбора → снова пусто
+	openfluxParkWrap(env.inst.findCarrier("boards"), "auth: yandex docs: captcha required")
+	env.startWatch()
+	env.waitLog(t, "manual activate aborted: carrier parked", 5*time.Second)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got := statusManual(); got == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manualCarrier not cleared after abort: %q", statusManual())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// (waiter активации завершится сам: manualSwitch снят)
+}
+
+// TestOpenFluxActivateRetryRejectedLog: отказы POST /openflux/activate и
+// /openflux/retry (400: не найден/запаркован/не запущен) оставляют след в
+// events-логе — «activate rejected: …» / «retry rejected: …».
+func TestOpenFluxActivateRetryRejectedLog(t *testing.T) {
+	env := openfluxNewStickyEnv(t)
+	defer env.stop()
+
+	// activate: неизвестный носитель
+	if err := openfluxActivate("nope"); err == nil {
+		t.Fatal("activate unknown carrier accepted")
+	}
+	env.waitLog(t, `activate rejected: carrier \"nope\" not found`, 5*time.Second)
+
+	// activate: запаркованная цель (причина в событии)
+	openfluxParkWrap(env.inst.findCarrier("spare"), "auth: yandex docs: captcha required")
+	if err := openfluxActivate("spare"); err == nil {
+		t.Fatal("activate parked carrier accepted")
+	}
+	env.waitLog(t, "activate rejected: carrier ", 5*time.Second)
+	env.waitLog(t, "is parked", 5*time.Second)
+
+	// retry: неизвестный носитель
+	if err := openfluxRetry("nope"); err == nil {
+		t.Fatal("retry unknown carrier accepted")
+	}
+	env.waitLog(t, `retry rejected: carrier \"nope\" not found`, 5*time.Second)
+}
+
 // TestOpenFluxRetryHandlerFastUnderHeavyBuild: POST-хендлеры не блокируются
 // рестартом — build (тяжёлая фабрика, scrypt+GC ~секунды) больше не держит
 // openfluxMu, retry отвечает мгновенно.

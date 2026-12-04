@@ -12,8 +12,6 @@ final class OpenFluxDetailModel: ObservableObject {
     @Published var retryErrors: [String: String] = [:]
     @Published var activatingCarriers: Set<String> = []
     @Published var activateErrors: [String: String] = [:]
-    /// Последний носитель, успешно активированный вручную (сессия страницы)
-    @Published var manuallyActivated: String?
 
     private var logCursor = 0
     private var runID: String?
@@ -68,38 +66,89 @@ final class OpenFluxDetailModel: ObservableObject {
 
     /// POST /openflux/retry для одного носителя (type) или всех (nil);
     /// состояние — по ключу type, ошибка 400 показывается под строкой
+    /// и автоматически убирается через ~15 с
     func retry(carrier type: String?) {
         let key = type ?? ""
         guard !retryingCarriers.contains(key) else { return }
         retryingCarriers.insert(key)
-        retryErrors[key] = nil
+        clearErrors(key)
         Task { [weak self] in
             let result = await OpenFluxStatusClient.retry(carrier: type)
             self?.retryingCarriers.remove(key)
             if let error = result?.error, !error.isEmpty {
-                self?.retryErrors[key] = error
+                self?.setAutoClearingError(error, key: key, path: \.retryErrors)
             } else if result == nil {
-                self?.retryErrors[key] = "Расширение не отвечает"
+                self?.setAutoClearingError("Расширение не отвечает", key: key, path: \.retryErrors)
             }
         }
     }
 
     /// POST /openflux/activate — асинхронное переключение на носитель;
-    /// успех виден по статусу, ошибка 400 — под строкой носителя
+    /// успех виден по статусу (session.manualCarrier), ошибка 400 — под
+    /// строкой носителя и убирается через ~15 с
     func activate(carrier type: String) {
         guard !activatingCarriers.contains(type), !retryingCarriers.contains(type) else { return }
         activatingCarriers.insert(type)
-        activateErrors[type] = nil
+        clearErrors(type)
         Task { [weak self] in
             let result = await OpenFluxStatusClient.activate(carrier: type)
             self?.activatingCarriers.remove(type)
             if let error = result?.error, !error.isEmpty {
-                self?.activateErrors[type] = error
+                self?.setAutoClearingError(error, key: type, path: \.activateErrors)
             } else if result == nil {
-                self?.activateErrors[type] = "Расширение не отвечает"
-            } else {
-                self?.manuallyActivated = type
+                self?.setAutoClearingError("Расширение не отвечает", key: type, path: \.activateErrors)
             }
+        }
+    }
+
+    /// Устойчивый ключ носителя: type, иначе name; nil — оба пусты
+    static func carrierKey(_ carrier: OpenFluxCarrier) -> String? {
+        if let type = carrier.type, !type.isEmpty { return type }
+        if let name = carrier.name, !name.isEmpty { return name }
+        return nil
+    }
+
+    /// POST /openflux/retry — по носителю (type или name; оба пусты —
+    /// ошибка под строкой, не молчим)
+    func retry(carrier: OpenFluxCarrier) {
+        guard let key = Self.carrierKey(carrier) else {
+            setAutoClearingError(
+                "Не удалось определить носитель", key: carrier.id, path: \.retryErrors
+            )
+            return
+        }
+        retry(carrier: key)
+    }
+
+    /// POST /openflux/activate — по носителю (type или name; оба пусты —
+    /// ошибка под строкой, не молчим)
+    func activate(carrier: OpenFluxCarrier) {
+        guard let key = Self.carrierKey(carrier) else {
+            setAutoClearingError(
+                "Не удалось определить носитель", key: carrier.id, path: \.activateErrors
+            )
+            return
+        }
+        activate(carrier: key)
+    }
+
+    /// Ошибки носителя гаснут при следующем действии по нему
+    private func clearErrors(_ key: String) {
+        retryErrors[key] = nil
+        activateErrors[key] = nil
+    }
+
+    /// Записать ошибку с авто-очисткой через ~15 с (если не заменена новой)
+    private func setAutoClearingError(
+        _ message: String,
+        key: String,
+        path: ReferenceWritableKeyPath<OpenFluxDetailModel, [String: String]>
+    ) {
+        self[keyPath: path][key] = message
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard let self, self[keyPath: path][key] == message else { return }
+            self[keyPath: path][key] = nil
         }
     }
 
@@ -258,7 +307,7 @@ struct OpenFluxDetailView: View {
     }
 
     private func retryCarrier(_ carrier: OpenFluxCarrier) {
-        model.retry(carrier: carrier.type)
+        model.retry(carrier: carrier)
     }
 
     private func retryAll() {
@@ -276,8 +325,7 @@ struct OpenFluxDetailView: View {
     }
 
     private func activateCarrier(_ carrier: OpenFluxCarrier) {
-        guard let type = carrier.type, !type.isEmpty else { return }
-        model.activate(carrier: type)
+        model.activate(carrier: carrier)
     }
 
     private var liveContent: some View {
@@ -395,7 +443,10 @@ struct OpenFluxDetailView: View {
     }
 
     private var carriersSection: some View {
-        Section("Носители") {
+        Section {
+            Text("⇄ — сделать активным · ⟳ — разбудить резерв")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
             if let carriers = model.status?.carriers, !carriers.isEmpty {
                 ForEach(carriers) { carrier in
                     CarrierRow(model: model, carrier: carrier)
@@ -406,27 +457,27 @@ struct OpenFluxDetailView: View {
                                 } label: {
                                     Label("Переключиться", systemImage: "arrow.left.arrow.right")
                                 }
-                                .tint(.mint)
+                                .tint(theme.accentColor)
                             }
                             Button {
                                 retryCarrier(carrier)
                             } label: {
                                 Label("Повторить", systemImage: "arrow.clockwise")
                             }
-                            .tint(.blue)
+                            .tint(.gray)
                         }
                         .contextMenu {
                             if canActivate(carrier) {
                                 Button {
                                     activateCarrier(carrier)
                                 } label: {
-                                    Label("Переключиться", systemImage: "arrow.left.arrow.right")
+                                    Label("Переключиться на этот носитель", systemImage: "arrow.left.arrow.right")
                                 }
                             }
                             Button {
                                 retryCarrier(carrier)
                             } label: {
-                                Label("Повторить", systemImage: "arrow.clockwise")
+                                Label("Разбудить (не переключая)", systemImage: "arrow.clockwise")
                             }
                         }
                 }
@@ -438,6 +489,8 @@ struct OpenFluxDetailView: View {
                 Text("…")
                     .foregroundStyle(.tertiary)
             }
+        } header: {
+            Text("Носители")
         }
     }
 
@@ -672,18 +725,16 @@ private struct CarrierRow: View {
     @EnvironmentObject private var theme: ThemeSettings
     let carrier: OpenFluxCarrier
 
-    private var retryKey: String { carrier.type ?? "" }
+    private var retryKey: String {
+        OpenFluxDetailModel.carrierKey(carrier) ?? carrier.id
+    }
 
-    /// «выбран вручную»: последний успешный activate этой сессии страницы,
-    /// либо активный транспорт статуса совпал с носителем
+    /// «выбран вручную»: session.manualCarrier ядра совпал с носителем
     private var manuallyChosen: Bool {
-        if let chosen = model.manuallyActivated, chosen == carrier.type {
-            return true
+        guard let manual = model.status?.session?.manualCarrier, !manual.isEmpty else {
+            return false
         }
-        if let transport = model.status?.session?.activeTransport {
-            return transport == carrier.type || transport == carrier.name
-        }
-        return false
+        return manual == carrier.name || manual == carrier.type
     }
 
     var body: some View {
@@ -753,12 +804,10 @@ private struct CarrierRow: View {
         .padding(.vertical, 2)
     }
 
-    /// Видимое ручное переключение (первое действие строки, перед ⟳)
+    /// Видимое ручное переключение (первое действие строки): ⇄ акцентом
     private var switchButton: some View {
         Button {
-            if let type = carrier.type {
-                model.activate(carrier: type)
-            }
+            model.activate(carrier: carrier)
         } label: {
             if model.activatingCarriers.contains(retryKey) {
                 ProgressView()
@@ -766,17 +815,17 @@ private struct CarrierRow: View {
             } else {
                 Image(systemName: "arrow.left.arrow.right")
                     .font(.caption)
-                    .foregroundStyle(.mint)
+                    .foregroundStyle(theme.accentColor)
             }
         }
         .buttonStyle(.borderless)
         .disabled(model.activatingCarriers.contains(retryKey) || model.retryingCarriers.contains(retryKey))
-        .accessibilityLabel("Переключиться на носитель")
+        .accessibilityLabel("Переключиться на этот носитель")
     }
 
     private var retryButton: some View {
         Button {
-            model.retry(carrier: carrier.type)
+            model.retry(carrier: carrier)
         } label: {
             if model.retryingCarriers.contains(retryKey) {
                 ProgressView()
@@ -784,11 +833,11 @@ private struct CarrierRow: View {
             } else {
                 Image(systemName: "arrow.clockwise")
                     .font(.caption)
-                    .foregroundStyle(theme.accentColor)
+                    .foregroundStyle(.secondary)
             }
         }
         .buttonStyle(.borderless)
-        .disabled(model.retryingCarriers.contains(retryKey))
-        .accessibilityLabel("Перезапустить носитель")
+        .disabled(model.retryingCarriers.contains(retryKey) || model.activatingCarriers.contains(retryKey))
+        .accessibilityLabel("Разбудить (не переключая)")
     }
 }
