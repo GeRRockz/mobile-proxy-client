@@ -739,7 +739,7 @@ private struct CarrierRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Circle()
                     .fill(OpenFluxDetailView.carrierStateColor(carrier.state))
                     .frame(width: 8, height: 8)
@@ -804,7 +804,8 @@ private struct CarrierRow: View {
         .padding(.vertical, 2)
     }
 
-    /// Видимое ручное переключение (первое действие строки): ⇄ акцентом
+    /// Видимое ручное переключение (первое действие строки): ⇄ акцентом.
+    /// Хит-зона 32×32 с contentShape: без неё тап по ⇄ попадает в соседний ⟳
     private var switchButton: some View {
         Button {
             model.activate(carrier: carrier)
@@ -812,10 +813,13 @@ private struct CarrierRow: View {
             if model.activatingCarriers.contains(retryKey) {
                 ProgressView()
                     .controlSize(.mini)
+                    .frame(width: 32, height: 32)
             } else {
                 Image(systemName: "arrow.left.arrow.right")
                     .font(.caption)
                     .foregroundStyle(theme.accentColor)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
             }
         }
         .buttonStyle(.borderless)
@@ -830,10 +834,13 @@ private struct CarrierRow: View {
             if model.retryingCarriers.contains(retryKey) {
                 ProgressView()
                     .controlSize(.mini)
+                    .frame(width: 32, height: 32)
             } else {
                 Image(systemName: "arrow.clockwise")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
             }
         }
         .buttonStyle(.borderless)

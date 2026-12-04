@@ -28,75 +28,6 @@ func statusText(_ s: NEVPNStatus) -> String {
     }
 }
 
-struct Subscription: Identifiable, Codable {
-    let id: UUID
-    var url: String
-    /// profile-title из заголовков ответа
-    var title: String
-    /// Готовая строка из subscription-userinfo
-    var info: String
-    /// Заголовок-описание из заголовка announce
-    var announce: String
-    /// URL проверки из заголовка check-url-via-proxy ("" — не задан)
-    var checkURL: String
-    /// Когда подписка успешно загрузилась в последний раз (автообновление)
-    var lastUpdated: Date?
-    /// Интервал автообновления в часах (0 — дефолт 24)
-    var updateIntervalHours: Int
-    /// Использовано трафика из subscription-userinfo (байты; nil — не задано)
-    var trafficUsed: Int64?
-    /// Лимит трафика из subscription-userinfo (байты; 0/nil — безлимит)
-    var trafficTotal: Int64?
-    /// Срок действия из subscription-userinfo (nil — не задано)
-    var expireAt: Date?
-    var servers: [SavedServer]
-
-    init(
-        id: UUID,
-        url: String,
-        title: String,
-        info: String,
-        announce: String,
-        checkURL: String,
-        lastUpdated: Date? = nil,
-        updateIntervalHours: Int = 0,
-        trafficUsed: Int64? = nil,
-        trafficTotal: Int64? = nil,
-        expireAt: Date? = nil,
-        servers: [SavedServer]
-    ) {
-        self.id = id
-        self.url = url
-        self.title = title
-        self.info = info
-        self.announce = announce
-        self.checkURL = checkURL
-        self.lastUpdated = lastUpdated
-        self.updateIntervalHours = updateIntervalHours
-        self.trafficUsed = trafficUsed
-        self.trafficTotal = trafficTotal
-        self.expireAt = expireAt
-        self.servers = servers
-    }
-
-    /// Совместимость со старыми данными без checkURL/lastUpdated/updateIntervalHours
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UUID.self, forKey: .id)
-        url = try c.decode(String.self, forKey: .url)
-        title = try c.decode(String.self, forKey: .title)
-        info = try c.decode(String.self, forKey: .info)
-        announce = try c.decode(String.self, forKey: .announce)
-        checkURL = try c.decodeIfPresent(String.self, forKey: .checkURL) ?? ""
-        lastUpdated = try c.decodeIfPresent(Date.self, forKey: .lastUpdated)
-        updateIntervalHours = try c.decodeIfPresent(Int.self, forKey: .updateIntervalHours) ?? 0
-        trafficUsed = try c.decodeIfPresent(Int64.self, forKey: .trafficUsed)
-        trafficTotal = try c.decodeIfPresent(Int64.self, forKey: .trafficTotal)
-        expireAt = try c.decodeIfPresent(Date.self, forKey: .expireAt)
-        servers = try c.decode([SavedServer].self, forKey: .servers)
-    }
-}
-
 struct ServerItem: Identifiable {
     let id: UUID
     let subID: UUID
@@ -134,21 +65,6 @@ private final class TcpPingState: @unchecked Sendable {
     var resumed = false
     let start = Date()
     var continuation: CheckedContinuation<(Int, String?), Never>?
-}
-
-/// Заголовки подписки, извлечённые из ответа сервера
-struct SubscriptionHeaders {
-    let title: String
-    let info: String
-    let announce: String
-    let checkURL: String
-    /// profile-update-interval (часы); 0 — не задан (дефолт 24)
-    let updateIntervalHours: Int
-    /// subscription-userinfo числами: использовано (upload+download, байты),
-    /// лимит (байты, 0 — безлимит), срок (unix-секунды, 0 — не задан)
-    let trafficUsed: Int64
-    let trafficTotal: Int64
-    let trafficExpire: Int64
 }
 
 /// Ошибка загрузки подписки
