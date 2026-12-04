@@ -3520,13 +3520,18 @@ func TestOpenFluxAddIfAbsent(t *testing.T) {
 // TestOpenFluxActivateEndpoint: успех (переключение на резервного с
 // loopback-выходом, прежний — в резерв), таймаут (мёртвая цель — остаёмся),
 // запаркованная цель — 400.
+// TestOpenFluxActivateEndpoint: успех — активация резервного = ручной
+// РЕСТАРТ сессии на цели (build с линком ТОЛЬКО цели, manualSwitch
+// сохранён, событие established); запаркованная/неизвестная цель — 400;
+// цель уже активна — no-op без рестарта; прежний активный — ленивый
+// резерв.
 func TestOpenFluxActivateEndpoint(t *testing.T) {
 	prev := openfluxActivateTimeout
 	defer func() { openfluxActivateTimeout = prev }()
-	openfluxActivateTimeout = 5 * time.Second
+	openfluxActivateTimeout = 15 * time.Second
 
 	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
-	// оба direct на живой exit: активация direct-2 реально поднимает его
+	// оба direct на живой exit: рестарт на direct-2 реально поднимает его
 	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
 	defer stopExit()
 	link, err := share.Encode(share.Config{
@@ -3560,35 +3565,65 @@ func TestOpenFluxActivateEndpoint(t *testing.T) {
 		t.Fatalf("activate parked = %v, want parked error", err)
 	}
 	inst.findCarrier("direct-2").unpark()
-	wrap2 := inst.findCarrier("direct-2")
-	wrap2.unreserve() // вернуть из резерва вручную (парковка снята)
 
 	// несуществующий носитель → ошибка
 	if err := openfluxActivate("nope"); err == nil {
 		t.Fatal("activate unknown carrier accepted")
 	}
 
-	// успех: активация direct-2 → live → переключение, прежний в резерв
+	// цель уже активна — no-op: без рестарта (адаптер тот же)
+	openfluxMu.Lock()
+	aBefore := openfluxA
+	openfluxMu.Unlock()
+	if err := openfluxActivate("direct"); err != nil {
+		t.Fatalf("openfluxActivate no-op: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	openfluxMu.Lock()
+	aAfter := openfluxA
+	openfluxMu.Unlock()
+	if aBefore != aAfter {
+		t.Fatal("no-op activate restarted the adapter")
+	}
+	if !strings.Contains(string(openfluxLogJSON(0)), "manual activate no-op: direct already active") {
+		t.Fatalf("log has no no-op event: %s", openfluxLogJSON(0))
+	}
+
+	// успех: активация direct-2 — рестарт сессии НА ЦЕЛИ
 	if err := openfluxActivate("direct-2"); err != nil {
 		t.Fatalf("openfluxActivate: %v", err)
 	}
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
+		openfluxMu.Lock()
+		a = openfluxA
+		openfluxMu.Unlock()
 		a.mu.Lock()
 		active, manual := a.activeCarrier, a.manualSwitch
 		a.mu.Unlock()
-		if active == "direct-2" && manual == "direct-2" {
+		inst = a.instSnapshot()
+		onlyTarget := inst != nil && len(inst.sess.Transports()) == 1 && inst.sess.Transports()[0] == "direct-2"
+		if active == "direct-2" && manual == "direct-2" && onlyTarget {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("activate did not switch: active=%q manual=%q\nlog: %s", active, manual, openfluxLogJSON(0))
+			t.Fatalf("activate did not restart on target: active=%q manual=%q transports=%v\nlog: %s",
+				active, manual, inst.sess.Transports(), openfluxLogJSON(0))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if b := string(openfluxLogJSON(0)); !strings.Contains(b, "switched active: direct ") || !strings.Contains(b, "direct-2") {
-		t.Fatalf("log has no switch event: %s", b)
+	// событие established — watchdog-поллом (поля опережают его на тик)
+	deadline = time.Now().Add(15 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch established: direct-2") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log has no manual-switch event: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	// прежний активный — в резерве (live не-активный)
+	// прежний активный — ленивый резерв (линк не поднимался)
 	deadline = time.Now().Add(5 * time.Second)
 	for {
 		a.mu.Lock()
@@ -3598,21 +3633,16 @@ func TestOpenFluxActivateEndpoint(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("old active not reserved after switch: %q", st)
+			t.Fatalf("old active not in lazy reserve after restart: %q", st)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-
-	// таймаут: цель — мёртвый dial (после переключения direct-2 активен;
-	// будим direct — его dial ЖИВОЙ... используем третий носитель)
-	// (проверено выше, что не-поднимающаяся цель возвращает адаптер к
-	// прежнему активному — см. TestOpenFluxActivateTimeout ниже)
 }
 
-// TestOpenFluxActivateTimeout: цель не поднимается — остаёмся на прежнем
-// активном; ЛИПКИЙ выбор НЕ снимается таймаутом (не парковка — снимется
-// только парковкой цели, сменой выбора или рестартом), событие о неудаче
-// в логе.
+// TestOpenFluxActivateTimeout: цель мёртвая — ручной рестарт не строит
+// сессию на ней: откат к авто с событием «manual switch failed»
+// (с причиной), выбор снят, интернет на резерве (bring-up), НЕ тихий
+// переезд.
 func TestOpenFluxActivateTimeout(t *testing.T) {
 	prev := openfluxActivateTimeout
 	defer func() { openfluxActivateTimeout = prev }()
@@ -3646,29 +3676,35 @@ func TestOpenFluxActivateTimeout(t *testing.T) {
 	if err := openfluxActivate("direct-2"); err != nil {
 		t.Fatalf("openfluxActivate: %v", err)
 	}
-	// цель мёртвая: таймаут → событие о неудаче, активный не сменился
-	deadline := time.Now().Add(10 * time.Second)
+	// цель мёртвая: событие неудачи РУЧНОГО ПЕРЕКЛЮЧЕНИЯ (цель названа;
+	// либо «not up within» с причиной, либо «target unavailable» — путь
+	// зависит от того, падает ли build на мёртвом диале)
+	deadline := time.Now().Add(15 * time.Second)
 	for {
-		if strings.Contains(string(openfluxLogJSON(0)), "manual activate failed") {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch failed: direct-2") {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("log has no activate-failure event: %s", openfluxLogJSON(0))
+			t.Fatalf("log has no manual-switch-failure event: %s", openfluxLogJSON(0))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	var a *openfluxAdapter
-	openfluxMu.Lock()
-	a = openfluxA
-	openfluxMu.Unlock()
-	a.mu.Lock()
-	manual, active := a.manualSwitch, a.activeCarrier
-	a.mu.Unlock()
-	if manual != "direct-2" {
-		t.Fatalf("manualSwitch = %q, want sticky direct-2 (timeout must not clear)", manual)
-	}
-	if active != "direct" {
-		t.Fatalf("active switched to dead carrier: %q", active)
+	// выбор снят (откат к авто), интернет — на резерве (direct)
+	deadline = time.Now().Add(15 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a := openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		manual, active := a.manualSwitch, a.activeCarrier
+		a.mu.Unlock()
+		if manual == "" && active == "direct" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no rollback to auto: manual=%q active=%q\nlog: %s", manual, active, openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -4337,33 +4373,135 @@ func TestOpenFluxUpCarrierErrorCleared(t *testing.T) {
 	}
 }
 
-// TestOpenFluxActivateTimeoutReason: таймаут /activate — в events-логе
-// ПРИЧИНА последней ошибки цели («не поднялся: …»), не просто «not live».
-// Липкий выбор таймаутом не снимается.
-func TestOpenFluxActivateTimeoutReason(t *testing.T) {
-	prev := openfluxActivateTimeout
-	defer func() { openfluxActivateTimeout = prev }()
-	openfluxActivateTimeout = 300 * time.Millisecond
+// TestOpenFluxManualSwitchDegradedRollback: страховка «нет интернета» —
+// после ручного переключения (рестарт на цели, established) цель умирает
+// (гасим exit), состояние degraded держится дольше
+// openfluxManualNoTrafficTimeout — автоматический откат: выбор снят,
+// рестарт в авто-режиме, событие «manual switch rolled back: no traffic».
+func TestOpenFluxManualSwitchDegradedRollback(t *testing.T) {
+	prevTimeout := openfluxActivateTimeout
+	defer func() { openfluxActivateTimeout = prevTimeout }()
+	openfluxActivateTimeout = 15 * time.Second
+	prevNoTraffic := openfluxManualNoTrafficTimeout
+	defer func() { openfluxManualNoTrafficTimeout = prevNoTraffic }()
+	openfluxManualNoTrafficTimeout = 1 * time.Second
 
-	env := openfluxNewStickyEnv(t)
-	defer env.stop()
-	// цель никогда не поднимется: её Start стаб-ошибки — HTTP 404
-	env.spare.err = errors.New("auth: yandex docs: HTTP 404 board gone")
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: dial, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
 
-	if err := openfluxActivate("spare"); err != nil {
+	// ручное переключение на direct-2 — сессия поднята на цели
+	if err := openfluxActivate("direct-2"); err != nil {
 		t.Fatalf("openfluxActivate: %v", err)
 	}
-	env.waitLog(t, "manual activate failed: not up within 300ms: ", 10*time.Second)
-	env.waitLog(t, "HTTP 404 board gone", 10*time.Second)
-	env.waitCarrier(t, 5*time.Second, func(a *openfluxAdapter) string {
-		if a.manualSwitch != "spare" {
-			return "manualSwitch = " + a.manualSwitch + ", want sticky spare"
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a := openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		manual, handshakeOK := a.manualSwitch, a.handshakeOK
+		a.mu.Unlock()
+		if manual == "direct-2" && handshakeOK {
+			break
 		}
-		if a.activeCarrier != "direct" {
-			return "active = " + a.activeCarrier + ", want direct"
+		if time.Now().After(deadline) {
+			t.Fatalf("manual switch not established: manual=%q\nlog: %s", manual, openfluxLogJSON(0))
 		}
-		return ""
-	})
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// гасим exit: цель умирает, сессия без live → degraded → откат
+	// (после established — фаза 2 watchdog'а активна)
+	deadline = time.Now().Add(15 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch established: direct-2") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manual switch not established (log): %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	stopExit()
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch rolled back: no traffic") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no rollback event: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// выбор снят (в текущем или откатном адаптере — глобально)
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a := openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		manual := a.manualSwitch
+		a.mu.Unlock()
+		if manual == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manualSwitch not rolled back: %q\nlog: %s", manual, openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// дренаж отката-рестарта (exit мёртв: откатный адаптер строится/
+	// падает асинхронно — не должен дособраться после стопа теста и
+	// утечь «already running»): дождаться завершения рестарта
+	// (openfluxRestartInFlight держится гороутиной весь build), погасить
+	// всё и убедиться, что сессии нет
+	time.Sleep(300 * time.Millisecond)
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		openfluxRestartMu.Lock()
+		inFlight := openfluxRestartInFlight
+		openfluxRestartMu.Unlock()
+		if !inFlight {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	openfluxStop()
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	if a != nil {
+		a.mu.Lock()
+		inst := a.inst
+		a.mu.Unlock()
+		if inst != nil {
+			t.Fatalf("session still up after rollback drain: state=%s", openfluxAdapterState())
+		}
+	}
 }
 
 // statusCarrierEntry — запись носителя из openfluxStatusJSON.
@@ -4443,12 +4581,36 @@ func TestOpenFluxStatusUpMasksError(t *testing.T) {
 }
 
 // TestOpenFluxStatusManualCarrier: session.manualCarrier — липкий ручной
-// выбор (/openflux/activate): пусто до выбора, имя после, снова пусто
-// после отката (парковка цели).
+// выбор (/openflux/activate = рестарт сессии на цели): пусто до выбора,
+// имя после рестарта, снова пусто после отката (парковка цели).
 func TestOpenFluxStatusManualCarrier(t *testing.T) {
-	env := openfluxNewStickyEnv(t)
-	defer env.stop()
-	openfluxParkWrap(env.inst.findCarrier("spare"), "parked for test")
+	prev := openfluxActivateTimeout
+	defer func() { openfluxActivateTimeout = prev }()
+	openfluxActivateTimeout = 15 * time.Second
+
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: dial, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
 
 	statusManual := func() string {
 		t.Helper()
@@ -4468,31 +4630,38 @@ func TestOpenFluxStatusManualCarrier(t *testing.T) {
 		t.Fatalf("manualCarrier before activate = %q, want empty", got)
 	}
 
-	// /openflux/activate — выбор виден в статусе сразу
-	env.boards.setConnected(true)
-	if err := openfluxActivate("boards"); err != nil {
+	// /openflux/activate — рестарт на цели, выбор восстановлен в новом
+	// адаптере и виден в статусе
+	if err := openfluxActivate("direct-2"); err != nil {
 		t.Fatalf("openfluxActivate: %v", err)
 	}
-	if got := statusManual(); got != "boards" {
-		t.Fatalf("manualCarrier after activate = %q, want boards", got)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if got := statusManual(); got == "direct-2" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manualCarrier after activate = %q, want direct-2\nlog: %s", statusManual(), openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
-	// парковка цели (она активна — sync-переключение activate) → откат к
-	// авто + failover на direct
-	openfluxParkWrap(env.inst.findCarrier("boards"), "auth: yandex docs: captcha required")
-	env.startWatch()
-	env.waitLog(t, "failover: boards parked, activating direct", 5*time.Second)
-	deadline := time.Now().Add(5 * time.Second)
+	// парковка цели (она активна) → откат к авто (failover на direct),
+	// manualCarrier снова пуст
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	openfluxParkWrap(a.instSnapshot().findCarrier("direct-2"), "auth: yandex docs: captcha required")
+	deadline = time.Now().Add(10 * time.Second)
 	for {
 		if got := statusManual(); got == "" {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("manualCarrier not cleared after abort: %q", statusManual())
+			t.Fatalf("manualCarrier not cleared after abort: %q\nlog: %s", statusManual(), openfluxLogJSON(0))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	// (waiter активации завершится сам: manualSwitch снят)
 }
 
 // TestOpenFluxActivateRetryRejectedLog: отказы POST /openflux/activate и
@@ -4521,74 +4690,6 @@ func TestOpenFluxActivateRetryRejectedLog(t *testing.T) {
 		t.Fatal("retry unknown carrier accepted")
 	}
 	env.waitLog(t, `retry rejected: carrier \"nope\" not found`, 5*time.Second)
-}
-
-// TestOpenFluxActivateUpReserveImmediate: активация уже-подключённого
-// (up) резервного носителя переключает НЕМЕДЛЕННО — без ожидания тика
-// экономики и без «слышимости» (live): пин в сессии + смена активного
-// сразу в вызове activate.
-func TestOpenFluxActivateUpReserveImmediate(t *testing.T) {
-	env := openfluxNewStickyEnv(t)
-	defer env.stop()
-	// watchLoop НЕ запускаем: переключение делает сам activate; линк
-	// boards уже в сессии (сценарий «поднят ранее warm-retry»)
-	env.boards.setConnected(true)
-	if err := openfluxAddIfAbsent(env.inst, env.inst.findCarrier("boards")); err != nil {
-		t.Fatalf("add boards: %v", err)
-	}
-
-	if err := openfluxActivate("boards"); err != nil {
-		t.Fatalf("openfluxActivate: %v", err)
-	}
-	env.a.mu.Lock()
-	active, manual, wasActive := env.a.activeCarrier, env.a.manualSwitch, env.a.manualSwitchWasActive
-	env.a.mu.Unlock()
-	if active != "boards" || manual != "boards" || !wasActive {
-		t.Fatalf("immediate switch failed: active=%q manual=%q wasActive=%v", active, manual, wasActive)
-	}
-	// трафик реально уходит только в цель: пин сессии
-	if pinned := env.inst.sess.PinnedCarrier(); pinned != "boards" {
-		t.Fatalf("session pinned carrier = %q, want boards", pinned)
-	}
-	env.waitLog(t, "switched active: direct ", 5*time.Second)
-	env.waitLog(t, "manual carrier pinned: boards", 5*time.Second)
-}
-
-// TestOpenFluxActivateTimeoutStaleLastError: текст таймаута не подставляет
-// протухший LastError: ошибка ДО активации + успешная попытка старта
-// (Start=nil) чистят её — событие без причины; свежая ошибка (после
-// начала активации) — с причиной.
-func TestOpenFluxActivateTimeoutStaleLastError(t *testing.T) {
-	prev := openfluxActivateTimeout
-	defer func() { openfluxActivateTimeout = prev }()
-	openfluxActivateTimeout = 300 * time.Millisecond
-
-	env := openfluxNewStickyEnv(t)
-	defer env.stop()
-
-	// протухшая ошибка ДО активации; Start стаба успешен (err=nil) —
-	// recordCarrierStart(nil) чистит LastError
-	env.a.recordCarrierStart("spare", errors.New("auth: yandex docs: HTTP 404 board gone"))
-	if err := openfluxActivate("spare"); err != nil {
-		t.Fatalf("openfluxActivate: %v", err)
-	}
-	env.waitLog(t, "manual activate failed: not up within 300ms", 10*time.Second)
-	// сообщение таймаута БЕЗ причины (протухший LastError не подставлен;
-	// отдельное событие «start failed: …» — легитимная история попыток)
-	if !strings.Contains(string(openfluxLogJSON(0)), `manual activate failed: not up within 300ms"`) {
-		t.Fatalf("timeout message has stale reason: %s", openfluxLogJSON(0))
-	}
-
-	// свежая ошибка (перехват Start) ВО ВРЕМЯ активации — с причиной
-	env.a.mu.Lock()
-	env.a.manualSwitch = "" // снимаем липкий выбор первой активации
-	env.a.mu.Unlock()
-	if err := openfluxActivate("spare"); err != nil {
-		t.Fatalf("openfluxActivate (fresh): %v", err)
-	}
-	time.Sleep(100 * time.Millisecond) // активация ещё ждёт
-	env.a.recordCarrierStart("spare", errors.New("auth: yandex docs: HTTP 404 fresh failure"))
-	env.waitLog(t, "manual activate failed: not up within 300ms: auth: yandex docs: HTTP 404 fresh failure", 10*time.Second)
 }
 
 // TestOpenFluxRetryHandlerFastUnderHeavyBuild: POST-хендлеры не блокируются
@@ -4908,26 +5009,36 @@ func TestOpenFluxRetryWarmNoSwitch(t *testing.T) {
 		t.Fatalf("log has no grace-expired event: %s", openfluxLogJSON(0))
 	}
 
-	// activate — по-прежнему ЯВНОЕ переключение (c.up уже true после
-	// будильника; повторный wake идемпотентен)
+	// activate — ручное переключение = рестарт сессии на цели: выбор
+	// восстановлен, цель активна
 	if err := openfluxActivate("direct-2"); err != nil {
 		t.Fatalf("openfluxActivate: %v", err)
 	}
-	deadline = time.Now().Add(10 * time.Second)
+	deadline = time.Now().Add(30 * time.Second)
 	for {
-		a.mu.Lock()
-		active = a.activeCarrier
-		a.mu.Unlock()
-		if active == "direct-2" {
+		openfluxMu.Lock()
+		na := openfluxA
+		openfluxMu.Unlock()
+		na.mu.Lock()
+		active, manual := na.activeCarrier, na.manualSwitch
+		na.mu.Unlock()
+		if active == "direct-2" && manual == "direct-2" {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("activate did not switch: %q\nlog: %s", active, openfluxLogJSON(0))
+			t.Fatalf("activate did not restart on target: active=%q manual=%q\nlog: %s", active, manual, openfluxLogJSON(0))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !strings.Contains(string(openfluxLogJSON(0)), "switched active") {
-		t.Fatalf("log has no switch event after activate: %s", openfluxLogJSON(0))
+	deadline = time.Now().Add(15 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch established: direct-2") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log has no manual-switch event after activate: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

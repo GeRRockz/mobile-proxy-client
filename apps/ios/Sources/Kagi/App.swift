@@ -132,6 +132,11 @@ struct FetchError: Error {
     @Published var sendHWID: Bool {
         didSet { UserDefaults.standard.set(sendHWID, forKey: "sendHWID") }
     }
+    /// User-Agent запроса подписки: панели отдают формат по UA (Happ —
+    /// полный XRAY_JSON с описаниями). Дефолт «Happ/1.0»
+    @Published var subUserAgent: String {
+        didSet { UserDefaults.standard.set(subUserAgent, forKey: "subUserAgent") }
+    }
     /// Маршрутизация/DNS (panel | globalProxy | ruDirect | ruProxy)
     @Published var routingDNS: RoutingDNSSettings {
         didSet { routingDNS.save() }
@@ -219,6 +224,7 @@ struct FetchError: Error {
         autoReconnect = UserDefaults.standard.bool(forKey: "autoReconnect")
         autoUpdateSubs = UserDefaults.standard.object(forKey: "autoUpdateSubs") as? Bool ?? true
         sendHWID = UserDefaults.standard.bool(forKey: "sendHWID")
+        subUserAgent = UserDefaults.standard.string(forKey: "subUserAgent") ?? "Happ/1.0"
         routingDNS = RoutingDNSSettings.load()
         let legacyKeys = ["servers", "subURL", "subTitle", "subInfo"]
         var legacyMigrated = false
@@ -704,8 +710,10 @@ struct FetchError: Error {
             return .failure(FetchError(message: "Некорректный URL подписки"))
         }
         var request = URLRequest(url: url)
-        // UA, при котором сервер подписок отдаёт формат XRAY_JSON
-        request.setValue("Kagi/1.0", forHTTPHeaderField: "User-Agent")
+        // UA, при котором панель отдаёт нужный формат подписки (настраивается;
+        // Happ обычно даёт полный XRAY_JSON с описаниями хостов)
+        let ua = subUserAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        request.setValue(ua.isEmpty ? "Happ/1.0" : ua, forHTTPHeaderField: "User-Agent")
         // X-HWID/X-Device-* — только по настройке: панелям с лимитом устройств
         // нужен HWID, но с ним они могут отдавать конфиги без meta (описания)
         if sendHWID {
@@ -3279,6 +3287,12 @@ struct SettingsView: View {
         PingPreset(name: "AdGuard", url: "https://adguard.com/generate_204"),
     ]
 
+    /// Пресеты User-Agent запроса подписок
+    private static let subUAPresets = ["Happ/1.0", "v2rayNG/1.8.5", "Streisand", "Kagi/1.0"]
+
+    /// Пресет UA подписок; nil — «Свой вариант»
+    @State private var subUAPreset: String?
+
     /// URL выбранного пресета; nil — «Свой вариант» (произвольный URL)
     @State private var selectedPreset: String?
 
@@ -3455,6 +3469,32 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                     Toggle("Отправлять HWID панели", isOn: $vm.sendHWID)
                     Text("Идентификатор устройства нужен для лимита устройств на некоторых панелях; может скрывать описания хостов. Обновите подписку после изменения")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("User-Agent подписок", selection: $subUAPreset) {
+                        ForEach(Self.subUAPresets, id: \.self) { preset in
+                            Text(preset).tag(Optional(preset))
+                        }
+                        Text("Свой вариант").tag(String?.none)
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: subUAPreset) { _, newValue in
+                        if let newValue {
+                            vm.subUserAgent = newValue
+                        }
+                    }
+                    .onAppear {
+                        if subUAPreset == nil, Self.subUAPresets.contains(vm.subUserAgent) {
+                            subUAPreset = vm.subUserAgent
+                        }
+                    }
+                    if subUAPreset == nil {
+                        TextField("User-Agent", text: $vm.subUserAgent)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .font(.system(.footnote, design: .monospaced))
+                    }
+                    Text("Панели отдают формат подписки по UA; Happ обычно даёт полный формат с описаниями. Обновите подписку после изменения")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

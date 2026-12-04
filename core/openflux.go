@@ -729,10 +729,31 @@ func (b openfluxBackend) DialUDP(ctx context.Context, host string, port int) (ne
 // capability IPv4/TCP/UDP + ICMP-ошибки, контекст шифрования и
 // альтернативы — по их правилу transport.KDFContexts. НЕ запускает
 // Session.Start. Ошибка любого этапа гасит частично поднятое.
-func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance, error) {
+// openfluxBuild собирает инстанс из share-конфига. firstCarrier — имя
+// носителя, который единственный получает линк с build'а (ручной выбор:
+// сессия устанавливается ТОЛЬКО на нём; "" — лучший по приоритету).
+func openfluxBuild(c share.Config, hooks *openfluxBuildHooks, firstCarrier string) (*openfluxInstance, error) {
 	specs := openfluxSpecsOf(c)
 	if len(specs) == 0 {
 		return nil, errors.New("link has no transports")
+	}
+	// единственный носитель с линком с build'а: ручной выбор (если задан
+	// и существует) — иначе лучший по приоритету
+	firstSpec := -1
+	if firstCarrier != "" {
+		for i, spec := range specs {
+			if spec.Name == firstCarrier {
+				firstSpec = i
+				break
+			}
+		}
+	}
+	if firstSpec < 0 {
+		for i, spec := range specs {
+			if firstSpec < 0 || spec.Priority > specs[firstSpec].Priority {
+				firstSpec = i
+			}
+		}
 	}
 
 	sources := make([]transport.ContextSource, len(specs))
@@ -792,8 +813,7 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance
 	// носитель, остальные — «резерв без линка» (reserved, scrypt не
 	// потрачен, статус reserve). Bring-up/failover/retry/activate
 	// добавляют лениво — один scrypt на активацию.
-	firstSpec := -1 // индекс лучшего по приоритету носителя (единственный с линком)
-	for i, spec := range specs {
+	for _, spec := range specs {
 		raw, err := openfluxRegistryNewFn(spec.Type, spec.URL, spec.Params, registry.Options{
 			Base:         transport.DefaultConfig(),
 			LowMemory:    true,
@@ -806,9 +826,6 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks) (*openfluxInstance
 		wrap := &openfluxCarrierWrap{
 			Transport: raw, name: spec.Name, typ: spec.Type, url: spec.URL,
 			params: spec.Params, priority: spec.Priority, secret: c.Secret, hooks: hooks,
-		}
-		if firstSpec < 0 || spec.Priority > specs[firstSpec].Priority {
-			firstSpec = i
 		}
 		// cookie-provider — сама обёртка (делегирует текущему raw: свайп
 		// при пересоздании меняет транспорт, провайдер остаётся актуален)
@@ -974,7 +991,7 @@ func openfluxStartXrayWhenConnected(a *openfluxAdapter, socksAddr string) {
 // openfluxUp — build + синхронный Session.Start (ждёт хендшейк до 20 с):
 // путь пинга и изолированных тестов, где нужен ГОТОВЫЙ туннель.
 func openfluxUp(c share.Config) (*openfluxInstance, error) {
-	inst, err := openfluxBuild(c, nil)
+	inst, err := openfluxBuild(c, nil, "")
 	if err != nil {
 		return nil, err
 	}
@@ -1222,16 +1239,18 @@ var (
 	openfluxRestarts uint64
 )
 
-// openfluxActivate — ручное переключение активного носителя (POST
-// /openflux/activate): валидация синхронно (запаркованный ошибкой — 400),
-// дальше: цель уже подключена (wrap up) — переключаем НЕМЕДЛЕННО: пин
-// носителя в сессии (SetPinnedCarrier — весь исходящий трафик идёт ТОЛЬКО
-// в него, слышимость подтянется keepalive'ами пина) + смена активного;
-// цель не подключена — будим и ждём до openfluxActivateTimeout именно UP
-// (не «live»/слышимость: неслышимый резерв без трафика не оживает сам,
-// а после пина трафик его разбудит). Не поднялся — остаёмся на прежнем,
-// липкий выбор НЕ снимаем, событие с причиной только СВЕЖЕЙ ошибки
-// (после начала активации), протухший LastError не подставляем.
+// openfluxActivate — ручное переключение носителя (POST
+// /openflux/activate): валидация синхронно (не найден/запаркован/
+// не запущен — 400 с событием «activate rejected»), цель уже активна —
+// no-op. Иначе — КОНТРОЛИРУЕМЫЙ РЕСТАРТ сессии на выбранном носителе:
+// их pin не переносит установленную сессию на другую линию надёжно
+// (end-to-end трафик по новой линии не течёт), поэтому строим сессию
+// заново: build стартует линк ТОЛЬКО цели (остальные — ленивый резерв),
+// manualSwitch=цель липко переживает рестарт. Дальше — страховка
+// manualSwitchWatchdog: цель не поднялась за openfluxActivateTimeout —
+// откат к авто с событием (не молчаливый переезд на резерв); после
+// connected состояние degraded дольше openfluxManualNoTrafficTimeout —
+// рестарт в авто-режиме с событием «manual switch rolled back».
 func openfluxActivate(carrier string) error {
 	openfluxMu.Lock()
 	a := openfluxA
@@ -1242,6 +1261,7 @@ func openfluxActivate(carrier string) error {
 	a.mu.Lock()
 	cs := a.carriers[carrier]
 	inst := a.inst
+	active := a.activeCarrier
 	a.mu.Unlock()
 	if cs == nil {
 		err := fmt.Errorf("carrier %q not found", carrier)
@@ -1253,6 +1273,11 @@ func openfluxActivate(carrier string) error {
 		a.logf("carrier", carrier, "activate rejected: %s", err)
 		return err
 	}
+	// цель уже активна — no-op (200)
+	if active == carrier {
+		a.logf("carrier", carrier, "manual activate no-op: %s already active", carrier)
+		return nil
+	}
 	// парковку проверяем по ГЕЙТУ обёртки (безопасно без ожидания тика
 	// синхронизации статусов)
 	if w := inst.findCarrier(carrier); w != nil {
@@ -1262,102 +1287,141 @@ func openfluxActivate(carrier string) error {
 			return err
 		}
 	}
-	a.mu.Lock()
-	a.setManualSwitchLocked(carrier)
-	a.mu.Unlock()
-
-	a.logf("carrier", carrier, "manual activate: %s", carrier)
-	// цель уже подключена — переключение немедленно, без тика/слышимости
-	if w := inst.findCarrier(carrier); w != nil && w.raw().IsConnected() {
-		openfluxManualSwitchNow(a, inst, carrier)
-	}
-	go func() {
-		started := time.Now()
-		// ленивый будильник: линк мог быть снят (резерв) или ещё не
-		// создан (ленивый резерв) — вернуть/создать (идемпотентно)
-		if w := inst.findCarrier(carrier); w != nil {
-			w.unreserve()
-			if err := openfluxAddIfAbsent(inst, w); err != nil {
-				a.logf("carrier", carrier, "activate failed: %s", openfluxSanitize(err.Error(), a.secret))
-			}
-		}
-		// ждём UP цели (не live: пин + трафик сами сделают линк
-		// услышанным); переключаем как только подключилась
-		deadline := started.Add(openfluxActivateTimeout)
-		for {
-			if w := inst.findCarrier(carrier); w != nil && w.raw().IsConnected() {
-				openfluxManualSwitchNow(a, inst, carrier)
-				return
-			}
-			a.mu.Lock()
-			manual := a.manualSwitch
-			a.mu.Unlock()
-			if manual != carrier {
-				// выбор снят (парковка/другой выбор) — события отката
-				// уже в логе (watchLoop), дубль не нужен
-				return
-			}
-			if time.Now().After(deadline) {
-				// таймаут: липкий выбор НЕ снимаем (смерть-не-парковка не
-				// откатывает). Причина — только СВЕЖАЯ ошибка (после
-				// начала активации); успешная/давняя попытка — без причины
-				a.mu.Lock()
-				reason := ""
-				if c := a.carriers[carrier]; c != nil && c.LastErrorAt.After(started) {
-					reason = c.LastError
-				}
-				a.mu.Unlock()
-				if reason != "" {
-					a.logf("carrier", carrier, "manual activate failed: not up within %s: %s", openfluxActivateTimeout, reason)
-				} else {
-					a.logf("carrier", carrier, "manual activate failed: not up within %s", openfluxActivateTimeout)
-				}
-				return
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}()
+	// липкий выбор + рестарт сессии на цели
+	openfluxMu.Lock()
+	openfluxManualChoice = carrier
+	openfluxMu.Unlock()
+	a.logf("carrier", carrier, "manual activate: %s (session restart on target)", carrier)
+	go a.restartAdapterManual(carrier)
 	return nil
 }
 
-// openfluxManualSwitchNow — немедленное ручное переключение на
-// ПОДКЛЮЧЁННЫЙ (up) носитель: пин в сессии (их SetPinnedCarrier — исходящий
-// трафик только в него, приоритеты игнорируются, пир сам уходит с прочих
-// линков) + смена активного + событие. Прежний активный зарезервирует
-// экономный цикл ближайшим тиком. Идемпотентна.
-func openfluxManualSwitchNow(a *openfluxAdapter, inst *openfluxInstance, carrier string) {
-	if inst.sess.SetPinnedCarrier(carrier) {
-		a.logf("carrier", carrier, "manual carrier pinned: %s", carrier)
+// openfluxManualChoice — ручной выбор носителя, переживающий рестарт
+// адаптера (⇄ /openflux/activate): по имени, применяется в openfluxStartEx
+// (build с линком ТОЛЬКО цели + manualSwitch). Чистится: watchdog-откат,
+// openfluxStop (стоп пользователем — следующий старт авто). Cookies-restart
+// сохраняет выбор (липкость).
+var openfluxManualChoice string
+
+// openfluxManualNoTrafficTimeout — страховка «нет интернета» после
+// ручного переключения: состояние degraded (no live carrier) дольше
+// этого после connected на цели — автоматический откат в авто-режим.
+var openfluxManualNoTrafficTimeout = 20 * time.Second
+
+// restartAdapterManual — рестарт сессии на ручном носителе. Если рестарт
+// не удался (цель недоступна уже на build/гонка поколений) — выбор снят и
+// ОДИН откат-рестарт в авто: пользователь не остаётся офлайн.
+func (a *openfluxAdapter) restartAdapterManual(carrier string) {
+	if a.restartAdapterEx("manual switch: restarting session on " + carrier) {
+		return
 	}
-	// линка ещё нет в сессии — пин невозможен; экономный цикл
-	// добавит и запинит (watchLoop)
-	a.mu.Lock()
-	prev := a.activeCarrier
-	wasActive := a.manualSwitchWasActive
-	if prev != carrier {
-		a.activeCarrier = carrier
-		a.activeDeadSince = time.Time{}
-	}
-	a.manualSwitchWasActive = true
-	a.mu.Unlock()
-	if prev != carrier {
-		if wasActive {
-			a.logf("carrier", carrier, "switched back to manual choice %s", carrier)
-		} else {
-			a.logf("carrier", carrier, "switched active: %s -> %s", prev, carrier)
+	openfluxMu.Lock()
+	openfluxManualChoice = ""
+	openfluxMu.Unlock()
+	a.logf("carrier", carrier, "manual switch failed: target unavailable, rolling back to auto")
+	a.restartAdapterEx("manual switch rollback: restarting in auto mode")
+}
+
+// manualSwitchWatchdog — страховка ручного переключения (запускается в
+// openfluxStartEx, когда выбор восстановлен):
+//   - фаза 1: цель должна подняться (up) за openfluxActivateTimeout —
+//     не поднялась → откат к авто БЕЗ рестарта (bring-up мог поднять
+//     резерв — интернет жив), событие «manual switch failed» с причиной
+//     (свежей, после начала активации);
+//   - фаза 2: после поднятия цели состояние degraded дольше
+//     openfluxManualNoTrafficTimeout → снять выбор, рестарт в авто-режим
+//     («manual switch rolled back: no traffic»).
+//
+// Гоношенная гороутина поколения: выходит при stopped/смене выбора.
+func (a *openfluxAdapter) manualSwitchWatchdog(inst *openfluxInstance, choice string) {
+	started := time.Now()
+	deadline := started.Add(openfluxActivateTimeout)
+	for {
+		a.mu.Lock()
+		stopped, manual, handshakeOK := a.stopped, a.manualSwitch, a.handshakeOK
+		a.mu.Unlock()
+		if stopped || manual != choice {
+			return
 		}
+		if w := inst.findCarrier(choice); handshakeOK && w != nil && w.raw().IsConnected() {
+			a.logf("carrier", choice, "manual switch established: %s", choice)
+			break
+		}
+		if time.Now().After(deadline) {
+			a.mu.Lock()
+			if a.manualSwitch == choice {
+				a.manualSwitch = ""
+				a.manualSwitchWasActive = false
+			}
+			reason := ""
+			if c := a.carriers[choice]; c != nil && c.LastErrorAt.After(started) {
+				reason = c.LastError
+			}
+			a.mu.Unlock()
+			openfluxMu.Lock()
+			openfluxManualChoice = ""
+			openfluxMu.Unlock()
+			if reason != "" {
+				a.logf("carrier", choice, "manual switch failed: %s not up within %s: %s", choice, openfluxActivateTimeout, reason)
+			} else {
+				a.logf("carrier", choice, "manual switch failed: %s not up within %s", choice, openfluxActivateTimeout)
+			}
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	// фаза 2: «нет интернета» после ручного переключения
+	degradedSince := time.Time{}
+	for {
+		a.mu.Lock()
+		stopped, manual, state := a.stopped, a.manualSwitch, a.state
+		a.mu.Unlock()
+		if stopped || manual != choice {
+			return
+		}
+		if state == ofStateDegraded {
+			if degradedSince.IsZero() {
+				degradedSince = time.Now()
+			}
+			if time.Since(degradedSince) >= openfluxManualNoTrafficTimeout {
+				a.logf("carrier", choice, "manual switch rolled back: no traffic")
+				a.mu.Lock()
+				if a.manualSwitch == choice {
+					a.manualSwitch = ""
+					a.manualSwitchWasActive = false
+				}
+				a.mu.Unlock()
+				openfluxMu.Lock()
+				openfluxManualChoice = ""
+				openfluxMu.Unlock()
+				go a.restartAdapterEx("manual switch rollback: restarting in auto mode")
+				return
+			}
+		} else {
+			degradedSince = time.Time{}
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 
 // restartAdapter — полный рестарт адаптера с тем же конфигом (cookies
 // подхватятся из store при build). Вызывается из cookies/retry-flow на
-// parked-адаптере (сессия мертва). Останавливает только СВОЁ поколение.
+// parked-адаптере (сессия мертва) и watchdog-откатом ручного выбора.
+// Останавливает только СВОЁ поколение.
 func (a *openfluxAdapter) restartAdapter() {
+	a.restartAdapterEx("restarting adapter (cookies/parked)")
+}
+
+// restartAdapterEx — общий путь рестарта (сериализация openfluxRestartMu,
+// поколенческая защита, ужатый лимит памяти на connect-фазу). reason —
+// текст события. Возвращает true, если рестарт выполнен (новый адаптер
+// поднят); false — коалесцирован/поколение сменилось/не удался.
+func (a *openfluxAdapter) restartAdapterEx(reason string) bool {
 	openfluxRestartMu.Lock()
 	if openfluxRestartInFlight {
 		openfluxRestartMu.Unlock()
 		a.logf("restart", "", "restart already in flight: coalesced")
-		return
+		return false
 	}
 	openfluxRestartInFlight = true
 	openfluxRestartMu.Unlock()
@@ -1371,22 +1435,23 @@ func (a *openfluxAdapter) restartAdapter() {
 	cfg, onFail, onConnectedCB := a.cfgJSON, a.onFail, a.onConnectedCB
 	a.mu.Unlock()
 	if cfg == "" {
-		return
+		return false
 	}
-	a.logf("restart", "", "restarting adapter (cookies/parked)")
+	a.logf("restart", "", "%s", reason)
 	if !openfluxStopIfCurrent(a) {
 		// поколение уже сменилось (внешний stop/start) — не трогаем новое
 		a.logf("restart", "", "restart skipped: adapter replaced")
-		return
+		return false
 	}
 	// рестарт = connect-фаза: ужатый лимит (scrypt-пики build'а)
 	openfluxTightMemLimit()
 	if _, err := openfluxStartEx(cfg, onFail, onConnectedCB); err != nil {
 		// новый адаптер не создан — логируем в старый (жив как объект статуса)
 		a.logf("restart", "", "restart failed: %s", openfluxSanitize(err.Error(), a.secret))
-		return
+		return false
 	}
 	atomic.AddUint64(&openfluxRestarts, 1)
+	return true
 }
 
 // ---- адаптер: состояния, per-carrier, лог, exit-ip ----
@@ -1923,7 +1988,6 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 
 		var fireConnected func()
 		var restartCarriers []string
-		var pinWant string // желаемый пин ручного выбора (применяется вне a.mu)
 		firstConnected := false
 		a.mu.Lock()
 		if a.gen != gen || a.stopped || a.inst != inst {
@@ -2158,33 +2222,8 @@ func (a *openfluxAdapter) watchLoop(inst *openfluxInstance) {
 					reserveNames = append(reserveNames, c.name)
 				}
 			}
-			// пин ручного выбора в сессии: пока цель подключена и не
-			// запаркована — весь исходящий трафик ТОЛЬКО в неё (их
-			// SetPinnedCarrier; приоритеты/слышимость игнорируются, пир
-			// сам уходит с прочих линков). Цель умерла/запаркована — пин
-			// снимаем, иначе сессия откажется слать вообще («этот
-			// носитель или ничего»). Применение — вне a.mu (порядок
-			// блокировок: sess.mu без a.mu).
-			pinWant = ""
-			if a.manualSwitch != "" {
-				for _, c := range cl {
-					if c.name == a.manualSwitch && c.up && !c.parked {
-						pinWant = a.manualSwitch
-					}
-				}
-			}
 		}
 		a.mu.Unlock()
-		// поддержание пина ручного выбора (только на изменение)
-		if pinned := inst.sess.PinnedCarrier(); pinned != pinWant {
-			if inst.sess.SetPinnedCarrier(pinWant) {
-				if pinWant != "" {
-					a.logf("carrier", pinWant, "manual carrier pinned: %s", pinWant)
-				} else {
-					a.logf("carrier", pinned, "manual carrier unpinned: %s (was manual choice)", pinned)
-				}
-			}
-		}
 		if firstConnected {
 			// хендшейк пройден: scrypt-пиков больше не будет — рабочий
 			// лимит возвращаем ДО старта Xray (он тоже аллоцирует)
@@ -2301,6 +2340,9 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 		openfluxMu.Unlock()
 		return "", errors.New("openflux already running")
 	}
+	// ручной выбор (⇄ /openflux/activate), переживающий рестарт: build
+	// стартует линк ТОЛЬКО цели, manualSwitch восстановлен ниже
+	manualChoice := openfluxManualChoice
 	openfluxMu.Unlock()
 	// build — ДОЛГО (scrypt + GC-очистки, секунды) и БЕЗ openfluxMu:
 	// POST-хендлеры (retry/activate/cookies/status) берут его на входе —
@@ -2365,7 +2407,7 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	// ДО build: иначе его heap ложится под scrypt-пиками нового
 	openfluxMemCleanup()
 	a.logMem("before build")
-	inst, err := openfluxBuild(link, hooks)
+	inst, err := openfluxBuild(link, hooks, manualChoice)
 	if err != nil {
 		return "", err
 	}
@@ -2380,6 +2422,7 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	a.srv = srv
 	a.socksAddr = srv.addr()
 	a.mu.Lock()
+	manualApplied := false
 	for _, w := range inst.carriers {
 		a.carrierOrder = append(a.carrierOrder, w.name)
 		a.carrierKeys[w.name] = openfluxCarrierKey(w.typ, w.url)
@@ -2389,8 +2432,19 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 		if cookieStore != nil && len(cookieStore.Load(a.carrierKeys[w.name])) > 0 {
 			c.HasCookies = true
 		}
+		// липкий ручной выбор восстановлен (цель существует)
+		if w.name == manualChoice {
+			a.manualSwitch = manualChoice
+			manualApplied = true
+		}
 	}
 	a.mu.Unlock()
+	if manualChoice != "" && !manualApplied {
+		// выбор протух (носителя нет в конфиге) — чистим
+		openfluxMu.Lock()
+		openfluxManualChoice = ""
+		openfluxMu.Unlock()
+	}
 	a.logf("start", "", "adapter built: %d carriers, socks %s", len(inst.carriers), a.socksAddr)
 
 	if onConnected != nil {
@@ -2410,6 +2464,10 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	go a.connectLoop(inst)
 	go a.watchLoop(inst)
 	go a.bringupLoop(inst)
+	if manualApplied {
+		// страховка ручного переключения (не поднялся / нет трафика)
+		go a.manualSwitchWatchdog(inst, manualChoice)
+	}
 
 	return a.socksAddr, nil
 }
@@ -2421,6 +2479,9 @@ func openfluxStart(cfgJSON string) (string, error) {
 func openfluxStop() {
 	openfluxMu.Lock()
 	a := openfluxA
+	// стоп пользователем: ручной выбор (если остался) не тянем в
+	// следующий старт — он авто
+	openfluxManualChoice = ""
 	openfluxMu.Unlock()
 	if a == nil {
 		return
