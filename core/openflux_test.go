@@ -5247,3 +5247,239 @@ func TestOpenFluxAuthProxyNotReady(t *testing.T) {
 		t.Fatalf("auth proxy addr without session: %v", err)
 	}
 }
+
+// TestOpenFluxRestartRestartsXray: рестарт openflux-адаптера при
+// РАБОТАЮЩЕМ Xray гасит инстанс ДО старта нового (SOCKS-порт адаптера
+// меняется) — иначе отложенный старт падает «xray is already running» и
+// VPN останавливается. Швы openfluxXrayStartFn/openfluxXrayStopInstanceFn
+// пишут порядок вызовов; инстанс — настоящий (xrayRunning). Покрыто и
+// ручное переключение, и откат-рестарт degraded-страховки.
+func TestOpenFluxRestartRestartsXray(t *testing.T) {
+	prevTimeout := openfluxActivateTimeout
+	defer func() { openfluxActivateTimeout = prevTimeout }()
+	openfluxActivateTimeout = 15 * time.Second
+	prevStart, prevStop := openfluxXrayStartFn, openfluxXrayStopInstanceFn
+	defer func() { openfluxXrayStartFn, openfluxXrayStopInstanceFn = prevStart, prevStop }()
+
+	var mu sync.Mutex
+	var order []string // stop-instance | start-xray — хронология
+	openfluxXrayStartFn = func(cfg string) error {
+		mu.Lock()
+		order = append(order, "start-xray")
+		n := len(order)
+		mu.Unlock()
+		// настоящий старт не делаем (tun-инбаунд недоступен в тесте) —
+		// вместо него симулируем живой инстанс при ПЕРВОМ старте
+		if n == 1 {
+			return startXrayInternal(xrayLoopbackTestConfig(t))
+		}
+		return nil
+	}
+	openfluxXrayStopInstanceFn = func() {
+		mu.Lock()
+		order = append(order, "stop-instance")
+		mu.Unlock()
+		stopXrayInstanceOnly()
+	}
+
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: dial, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStartEx(string(cfgJSON), nil, openfluxStartXrayWhenConnected); err != nil {
+		t.Fatalf("openfluxStartEx: %v", err)
+	}
+	defer openfluxStop()
+	defer stopXray()
+
+	// первый старт Xray: настоящий инстанс работает (как на устройстве)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		mu.Lock()
+		starts := countCalls(order, "start-xray")
+		mu.Unlock()
+		if starts == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("first xray start not observed: %v", order)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if xrayRunning() != 1 {
+		t.Fatalf("xrayRunning = %d, want 1 (инстанс должен реально работать)", xrayRunning())
+	}
+
+	// ручное переключение: рестарт адаптера при работающем Xray.
+	// Таймаут degraded-страховки — ДО рестарта (watchdog нового адаптера
+	// фиксирует его на входе)
+	prevNoTraffic := openfluxManualNoTrafficTimeout
+	defer func() { openfluxManualNoTrafficTimeout = prevNoTraffic }()
+	openfluxManualNoTrafficTimeout = 500 * time.Millisecond
+	if err := openfluxActivate("direct-2"); err != nil {
+		t.Fatalf("openfluxActivate: %v", err)
+	}
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a := openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		manual, state := a.manualSwitch, a.state
+		a.mu.Unlock()
+		if manual == "direct-2" && state == ofStateConnected {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manual restart failed: manual=%q state=%s\nlog: %s", manual, openfluxAdapterState(), openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// порядок: stop-instance ПОСЛЕ activate и ДО второго start-xray;
+	// двойного старта нет
+	deadline = time.Now().Add(15 * time.Second)
+	for {
+		mu.Lock()
+		starts := countCalls(order, "start-xray")
+		mu.Unlock()
+		if starts == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("second xray start not observed: %v", order)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	snapshot := append([]string(nil), order...)
+	mu.Unlock()
+	stopIdx := indexCall(snapshot, "stop-instance")
+	if stopIdx < 0 {
+		t.Fatalf("xray instance not stopped on adapter restart: %v", snapshot)
+	}
+	if stopIdx < 1 || snapshot[stopIdx-1] != "start-xray" || stopIdx+1 >= len(snapshot) || snapshot[stopIdx+1] != "start-xray" {
+		t.Fatalf("call order wrong (want start,stop,start): %v", snapshot)
+	}
+	if st := openfluxAdapterState(); st != ofStateConnected {
+		t.Fatalf("adapter state = %q, want connected (без «already running»)", st)
+	}
+	if n := countCalls(snapshot, "stop-instance"); n != 1 {
+		t.Fatalf("stop-instance calls = %d, want 1: %v", n, snapshot)
+	}
+
+	// откат-рестарт degraded-страховки: тот же порядок — гасим инстанс
+	// ДО возможного старта нового. Цель умирает (гасим exit) → degraded →
+	// watchdog откатывает с рестартом в авто. Сначала established
+	// (фаза 2 активна только после него)
+	deadline = time.Now().Add(15 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch established: direct-2") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manual switch not established: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	stopExit()
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		mu.Lock()
+		stops := countCalls(order, "stop-instance")
+		mu.Unlock()
+		if stops == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("rollback restart did not stop xray: %v\nlog: %s", order, openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// откатный рестарт (exit мёртв — адаптер не поднимется, Xray не
+	// стартует): ключевой инвариант — стоп был, двойного инстанса нет
+	if xrayRunning() != 0 {
+		t.Fatalf("xrayRunning = %d, want 0 (двойной инстанс недопустим)", xrayRunning())
+	}
+
+	// дренаж откат-рестарта (строится асинхронно на мёртвом exit — не
+	// должен дособраться после стопа теста): ждать завершения, погасить
+	time.Sleep(300 * time.Millisecond)
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		openfluxRestartMu.Lock()
+		inFlight := openfluxRestartInFlight
+		openfluxRestartMu.Unlock()
+		if !inFlight {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	openfluxStop()
+	stopXrayInstanceOnly()
+}
+
+// xrayLoopbackTestConfig — конфиг реального инстанса Xray для тестов
+// рестарта (loopback-эхо; без tun-инбаунда).
+func xrayLoopbackTestConfig(t *testing.T) string {
+	t.Helper()
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("echo listen: %v", err)
+	}
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(c, c); c.Close() }()
+		}
+	}()
+	dok, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("dokodemo port probe: %v", err)
+	}
+	dokPort := dok.Addr().(*net.TCPAddr).Port
+	dok.Close()
+	return fmt.Sprintf(`{
+		"inbounds": [{"tag": "loop", "protocol": "dokodemo-door", "listen": "127.0.0.1", "port": %d, "settings": {"address": "127.0.0.1", "port": %d}}],
+		"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}]
+	}`, dokPort, echo.Addr().(*net.TCPAddr).Port)
+}
+
+func countCalls(order []string, kind string) int {
+	n := 0
+	for _, s := range order {
+		if s == kind {
+			n++
+		}
+	}
+	return n
+}
+
+func indexCall(order []string, kind string) int {
+	for i, s := range order {
+		if s == kind {
+			return i
+		}
+	}
+	return -1
+}

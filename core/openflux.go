@@ -949,6 +949,11 @@ func (a *openfluxAdapter) failNow(reason string) {
 // openfluxXrayStartFn — шов старта Xray для тестов (startXrayInternal в бою).
 var openfluxXrayStartFn = startXrayInternal
 
+// openfluxXrayStopInstanceFn — шов остановки ИНСТАНСА Xray для тестов
+// (stopXrayInstanceOnly в бою): рестарт-пути openflux гасят Xray перед
+// стартом нового поколения адаптера (SOCKS-порт меняется).
+var openfluxXrayStopInstanceFn = stopXrayInstanceOnly
+
 // openfluxStartXrayWhenConnected — отложенный старт Xray (onConnected
 // адаптера): вызывается ИЗ watchLoop после первого connected, но поколение
 // и состояние могли смениться в окне между — перепроверяем. TUN-fd
@@ -1371,6 +1376,8 @@ func (a *openfluxAdapter) manualSwitchWatchdog(inst *openfluxInstance, choice st
 		time.Sleep(200 * time.Millisecond)
 	}
 	// фаза 2: «нет интернета» после ручного переключения
+	// (таймаут фиксируем на входе: гонок с тестовым override'ом нет)
+	noTrafficTimeout := openfluxManualNoTrafficTimeout
 	degradedSince := time.Time{}
 	for {
 		a.mu.Lock()
@@ -1383,7 +1390,7 @@ func (a *openfluxAdapter) manualSwitchWatchdog(inst *openfluxInstance, choice st
 			if degradedSince.IsZero() {
 				degradedSince = time.Now()
 			}
-			if time.Since(degradedSince) >= openfluxManualNoTrafficTimeout {
+			if time.Since(degradedSince) >= noTrafficTimeout {
 				a.logf("carrier", choice, "manual switch rolled back: no traffic")
 				a.mu.Lock()
 				if a.manualSwitch == choice {
@@ -1443,6 +1450,12 @@ func (a *openfluxAdapter) restartAdapterEx(reason string) bool {
 		a.logf("restart", "", "restart skipped: adapter replaced")
 		return false
 	}
+	// Xray работал поверх SOCKS старого адаптера — порт нового другой:
+	// гасим ТОЛЬКО инстанс Xray (адаптер уже остановлен), новое поколение
+	// стартует его в onConnected. Иначе отложенный старт падает
+	// «xray is already running» → failed → VPN остановлен. Окно без
+	// трафика до connected — ожидаемое переподключение.
+	openfluxXrayStopInstanceFn()
 	// рестарт = connect-фаза: ужатый лимит (scrypt-пики build'а)
 	openfluxTightMemLimit()
 	if _, err := openfluxStartEx(cfg, onFail, onConnectedCB); err != nil {

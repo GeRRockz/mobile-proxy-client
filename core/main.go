@@ -604,6 +604,21 @@ func xrayRunning() (ret C.int) {
 	return 0
 }
 
+// stopXrayInstanceOnly гасит ТОЛЬКО инстанс Xray — без адаптеров
+// (naive/mieru/awg/openflux). Нужен рестарт-путям openflux: SOCKS-порт
+// адаптера при рестарте меняется, Xray обязан перезапуститься — его
+// стартует onConnected нового поколения. Окно между стопом и стартом —
+// ожидаемое переподключение (трафика нет). Вызывающие рестарт-пути
+// сериализованы openfluxRestartMu и поколенчески защищены.
+func stopXrayInstanceOnly() {
+	mu.Lock()
+	defer mu.Unlock()
+	if instance != nil {
+		_ = instance.Close()
+		instance = nil
+	}
+}
+
 // xrayVersion возвращает версию ядра (строка, освобождается через freeString).
 //
 //export xrayVersion
