@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // TestStartDiagServerImpl: сервер на свободном порту (port 0), GET /log с
@@ -118,5 +122,136 @@ func TestStartDiagServerImpl(t *testing.T) {
 	}
 	if port2 != port {
 		t.Fatalf("second call port = %d, want %d", port2, port)
+	}
+}
+
+// TestDiagTrafficEndpoint: GET /traffic?token=... — та же семантика, что
+// coreTrafficStats, но через diag-сервер (процесс приложения опрашивает
+// расширение по HTTP). Без инстанса Xray — нули (200); после трафика
+// через реальный инстанс — растущие значения; неверный токен — 403;
+// после stopXray — снова нули.
+func TestDiagTrafficEndpoint(t *testing.T) {
+	// сервер глобальный — гасим возможный чужой инстанс (порядок тестов
+	// при -shuffle произвольный) и поднимаем свой
+	stopDiagServerImpl()
+	port, err := startDiagServerImpl(0, "traffic-token", "")
+	if err != nil {
+		t.Fatalf("startDiagServerImpl: %v", err)
+	}
+	defer stopDiagServerImpl()
+	base := "http://127.0.0.1:" + strconv.Itoa(port)
+
+	getTraffic := func() (int, map[string]int64) {
+		t.Helper()
+		resp, err := http.Get(base + "/traffic?token=traffic-token")
+		if err != nil {
+			t.Fatalf("get /traffic: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		var m map[string]int64
+		if err := json.Unmarshal(body, &m); err != nil {
+			t.Fatalf("unmarshal %q: %v", body, err)
+		}
+		if _, ok := m["uplink"]; !ok {
+			t.Fatalf("missing uplink in %q", body)
+		}
+		if _, ok := m["downlink"]; !ok {
+			t.Fatalf("missing downlink in %q", body)
+		}
+		return resp.StatusCode, m
+	}
+
+	// неверный токен — 403
+	resp, err := http.Get(base + "/traffic?token=wrong")
+	if err != nil {
+		t.Fatalf("get /traffic wrong token: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong token status = %d, want 403", resp.StatusCode)
+	}
+
+	// без инстанса — нули, 200
+	code, m := getTraffic()
+	if code != 200 || m["uplink"] != 0 || m["downlink"] != 0 {
+		t.Fatalf("no instance: code=%d %v, want 200 zeros", code, m)
+	}
+
+	// реальный инстанс (по образцу TestTrafficStatsEndToEnd): dokodemo-инбаунд
+	// с тегом tun + freedom → echo-сервер
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("echo listen: %v", err)
+	}
+	defer echo.Close()
+	echoPort := echo.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(c, c)
+				c.Close()
+			}()
+		}
+	}()
+	dok, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("dokodemo port probe: %v", err)
+	}
+	dokPort := dok.Addr().(*net.TCPAddr).Port
+	dok.Close()
+
+	cfg := fmt.Sprintf(`{
+		"inbounds": [{"tag": "tun", "protocol": "dokodemo-door", "listen": "127.0.0.1", "port": %d, "settings": {"address": "127.0.0.1", "port": %d}}],
+		"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}]
+	}`, dokPort, echoPort)
+	if err := startXrayInternal(cfg); err != nil {
+		t.Fatalf("startXrayInternal: %v", err)
+	}
+	defer stopXray()
+
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", dokPort))
+	if err != nil {
+		t.Fatalf("dial inbound: %v", err)
+	}
+	payload := make([]byte, 2048)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	echoBuf := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, echoBuf); err != nil {
+		t.Fatalf("read echo: %v", err)
+	}
+	conn.Close()
+
+	// endpoint отдаёт растущие значения (обновление может добежать
+	// асинхронно — поллим)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		code, m = getTraffic()
+		if m["uplink"] > 0 && m["downlink"] > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("counters not grown via endpoint: code=%d %v", code, m)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if m["uplink"] < int64(len(payload)) || m["downlink"] < int64(len(payload)) {
+		t.Errorf("endpoint counters less than payload: %v (payload %d)", m, len(payload))
+	}
+
+	// после стопа инстанса — нули
+	stopXray()
+	code, m = getTraffic()
+	if code != 200 || m["uplink"] != 0 || m["downlink"] != 0 {
+		t.Fatalf("after stop: code=%d %v, want 200 zeros", code, m)
 	}
 }

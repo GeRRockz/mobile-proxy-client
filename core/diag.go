@@ -30,6 +30,7 @@ var (
 	diagPort    int
 	diagToken   string
 	diagLogPath string
+	diagSrv     *http.Server
 )
 
 // diagServeHTTP — единственный хендлер диагностического сервера:
@@ -50,6 +51,11 @@ var (
 // GET  /openflux/auth-proxy — remote-auth прокси {addr} (лениво поднимает;
 //
 //	404, если нет адаптера/сессии).
+//
+// GET  /traffic — {"uplink":N,"downlink":N} накопительный трафик Xray
+// работающего инстанса (байты, с TUN-инбаунда; инстанс не запущен — нули).
+// Приложение опрашивает из своего процесса (cgo-экспорт coreTrafficStats
+// видит только память своего процесса).
 //
 // Прочее — 404.
 func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -77,6 +83,12 @@ func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var path string
 	switch r.URL.Path {
+	case "/traffic":
+		// та же семантика, что coreTrafficStats: накопительные байты
+		// TUN-инбаунда работающего инстанса; хендлер неблокирующий
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(trafficStatsJSON()))
+		return
 	case "/log":
 		path = logPath
 	case "/log.old":
@@ -287,11 +299,29 @@ func startDiagServerImpl(port int, token, logPath string) (int, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", diagServeHTTP)
 	srv := &http.Server{Handler: mux}
+	diagSrv = srv
 	go func() {
 		_ = srv.Serve(ln)
 	}()
 
 	return diagPort, nil
+}
+
+// stopDiagServerImpl — гасит диагностический сервер и сбрасывает его
+// параметры. В бою не вызывается (сервер живёт с процессом расширения);
+// нужен тестам — сервер глобальный, чужие токен/пути не должны протекать
+// между тестами. Идемпотентен.
+func stopDiagServerImpl() {
+	diagMu.Lock()
+	defer diagMu.Unlock()
+	if diagSrv == nil {
+		return
+	}
+	_ = diagSrv.Close()
+	diagSrv = nil
+	diagPort = 0
+	diagToken = ""
+	diagLogPath = ""
 }
 
 // startDiagServer поднимает диагностический HTTP-сервер на 127.0.0.1:port —
