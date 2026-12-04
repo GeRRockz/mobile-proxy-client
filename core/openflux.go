@@ -1313,6 +1313,18 @@ var openfluxManualChoice string
 // этого после connected на цели — автоматический откат в авто-режим.
 var openfluxManualNoTrafficTimeout = 20 * time.Second
 
+// openfluxManualNoDownloadTimeout — страховка асимметрии up/down после
+// ручного переключения: принятые байты сессии (bytesReceived) не растут
+// дольше этого с последнего роста при живой цели — откат в авто-режим
+// («manual switch rolled back: no download»).
+var openfluxManualNoDownloadTimeout = 30 * time.Second
+
+// openfluxManualRollbackNote — текст события отката ручного выбора,
+// переносимый через рестарт: событие пишется в лог уходящего адаптера
+// (виден до завершения рестарта) И подхватывается новым (openfluxStartEx)
+// — иначе после рестарта в events-логе его бы не было.
+var openfluxManualRollbackNote string
+
 // restartAdapterManual — рестарт сессии на ручном носителе. Если рестарт
 // не удался (цель недоступна уже на build/гонка поколений) — выбор снят и
 // ОДИН откат-рестарт в авто: пользователь не остаётся офлайн.
@@ -1375,10 +1387,33 @@ func (a *openfluxAdapter) manualSwitchWatchdog(inst *openfluxInstance, choice st
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	// фаза 2: «нет интернета» после ручного переключения
-	// (таймаут фиксируем на входе: гонок с тестовым override'ом нет)
+	// фаза 2: страховки ручного режима (пока manualSwitch == choice).
+	// degraded (no live carrier) дольше noTrafficTimeout — откат; и
+	// «нет скачивания»: bytesReceived сессии не растёт дольше
+	// noDownloadTimeout с последнего роста (асимметрия up/down —
+	// нода приняла другой линк, а наш думает, что цель live: live-проверка
+	// этого не видит). Обе — снять выбор + рестарт в авто + событие.
+	// Таймауты фиксируем на входе (гонок с тестовым override'ом нет).
 	noTrafficTimeout := openfluxManualNoTrafficTimeout
+	noDownloadTimeout := openfluxManualNoDownloadTimeout
+	rollback := func(event string) {
+		a.logf("carrier", choice, "%s", event)
+		a.mu.Lock()
+		if a.manualSwitch == choice {
+			a.manualSwitch = ""
+			a.manualSwitchWasActive = false
+		}
+		a.mu.Unlock()
+		openfluxMu.Lock()
+		openfluxManualChoice = ""
+		// событие переживёт рестарт (новый адаптер залогирует)
+		openfluxManualRollbackNote = event
+		openfluxMu.Unlock()
+		go a.restartAdapterEx("manual switch rollback: restarting in auto mode")
+	}
 	degradedSince := time.Time{}
+	st := inst.sess.Stats()
+	lastRx, lastRxGrowth := st.BytesReceived, time.Now()
 	for {
 		a.mu.Lock()
 		stopped, manual, state := a.stopped, a.manualSwitch, a.state
@@ -1391,21 +1426,17 @@ func (a *openfluxAdapter) manualSwitchWatchdog(inst *openfluxInstance, choice st
 				degradedSince = time.Now()
 			}
 			if time.Since(degradedSince) >= noTrafficTimeout {
-				a.logf("carrier", choice, "manual switch rolled back: no traffic")
-				a.mu.Lock()
-				if a.manualSwitch == choice {
-					a.manualSwitch = ""
-					a.manualSwitchWasActive = false
-				}
-				a.mu.Unlock()
-				openfluxMu.Lock()
-				openfluxManualChoice = ""
-				openfluxMu.Unlock()
-				go a.restartAdapterEx("manual switch rollback: restarting in auto mode")
+				rollback("manual switch rolled back: no traffic")
 				return
 			}
 		} else {
 			degradedSince = time.Time{}
+		}
+		if rx := inst.sess.Stats().BytesReceived; rx > lastRx {
+			lastRx, lastRxGrowth = rx, time.Now()
+		} else if time.Since(lastRxGrowth) >= noDownloadTimeout {
+			rollback("manual switch rolled back: no download")
+			return
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
@@ -1916,6 +1947,19 @@ func (a *openfluxAdapter) bringupLoop(inst *openfluxInstance) {
 		}
 		if st := openfluxAdapterState(); st == ofStateFailed || st == ofStateStopped || st == ofStateParked {
 			return
+		}
+		// РУЧНОЙ режим (manualSwitch задан): bring-up НЕ добавляет другие
+		// носители, пока сессия устанавливается на цели — иначе нода
+		// принимает fallback (takeover), а клиент считает активной цель:
+		// асимметрия up/down без интернета. Ждём цель до конца (их
+		// waitReady ~20с): не поднялась — watchdog-откат снимет выбор и
+		// bring-up продолжится (не тихо: событие уже в логе). Авто-режим —
+		// как обычно.
+		a.mu.Lock()
+		manual := a.manualSwitch
+		a.mu.Unlock()
+		if manual != "" {
+			continue
 		}
 		// следующий по приоритету: не добавлен (резерв), не запаркован
 		var next *openfluxCarrierWrap
@@ -2473,6 +2517,16 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 	}
 	openfluxA = a
 	openfluxMu.Unlock()
+
+	// событие отката ручного выбора, пережившее рестарт (см.
+	// manualSwitchWatchdog): логируем в живой лог нового адаптера
+	openfluxMu.Lock()
+	note := openfluxManualRollbackNote
+	openfluxManualRollbackNote = ""
+	openfluxMu.Unlock()
+	if note != "" {
+		a.logf("carrier", "", "%s", note)
+	}
 
 	go a.connectLoop(inst)
 	go a.watchLoop(inst)

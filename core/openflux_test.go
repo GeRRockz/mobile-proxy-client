@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -5482,4 +5483,371 @@ func indexCall(order []string, kind string) int {
 		}
 	}
 	return -1
+}
+
+// TestOpenFluxManualBringupNoFallback: при ручном выборе bring-up НЕ
+// добавляет другие носители, пока сессия устанавливается на цели — иначе
+// нода принимает fallback (takeover), а клиент считает активной цель:
+// асимметрия up/down. Цель мертва → watchdog-откат снимает выбор
+// (событие), и ТОЛЬКО тогда bring-up поднимает резерв.
+func TestOpenFluxManualBringupNoFallback(t *testing.T) {
+	prevTimeout := openfluxActivateTimeout
+	defer func() { openfluxActivateTimeout = prevTimeout }()
+	openfluxActivateTimeout = 2 * time.Second
+	prevFallback := openfluxHandshakeFallbackTimeout
+	defer func() { openfluxHandshakeFallbackTimeout = prevFallback }()
+	openfluxHandshakeFallbackTimeout = 300 * time.Millisecond
+
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	// цель — мёртвый dial, резерв — живой
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: "127.0.0.1:1", Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	if err := openfluxActivate("direct-2"); err != nil {
+		t.Fatalf("openfluxActivate: %v", err)
+	}
+	// рестарт на цели: в окне ручного выбора (цель мертва, fallback-тик
+	// ужат до 300мс) bring-up НЕ добавляет резерв — сессия только на цели
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a := openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		manual := a.manualSwitch
+		a.mu.Unlock()
+		inst := a.instSnapshot()
+		transports := inst.sess.Transports()
+		if manual == "direct-2" {
+			if len(transports) != 1 || transports[0] != "direct-2" {
+				t.Fatalf("bring-up added fallback during manual choice: %v", transports)
+			}
+			break
+		}
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch failed: direct-2") {
+			// watchdog уже откатил — окно прошло; проверка окна выше
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manual restart not observed: manual=%q transports=%v\nlog: %s", manual, transports, openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// ждать fallback-тик с запасом: резерв всё ещё не добавлен, пока
+	// выбор жив
+	time.Sleep(600 * time.Millisecond)
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	manual := a.manualSwitch
+	a.mu.Unlock()
+	if manual == "direct-2" {
+		inst := a.instSnapshot()
+		if transports := inst.sess.Transports(); len(transports) != 1 || transports[0] != "direct-2" {
+			t.Fatalf("fallback added while manual choice alive: %v", transports)
+		}
+	}
+	// watchdog-откат (не тихий): событие, выбор снят, bring-up поднял
+	// резерв → connected
+	deadline = time.Now().Add(20 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch failed: direct-2") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no manual-switch-failed event: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	deadline = time.Now().Add(20 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a = openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		manual, active := a.manualSwitch, a.activeCarrier
+		a.mu.Unlock()
+		if manual == "" && active == "direct" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no recovery on reserve after rollback: manual=%q active=%q\nlog: %s", manual, active, openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestOpenFluxManualNoDownloadRollback: страховка асимметрии up/down —
+// после established при ручном выборе принятые байты сессии не растут
+// дольше openfluxManualNoDownloadTimeout → снять выбор + рестарт в авто
+// («manual switch rolled back: no download»).
+func TestOpenFluxManualNoDownloadRollback(t *testing.T) {
+	prevTimeout := openfluxActivateTimeout
+	defer func() { openfluxActivateTimeout = prevTimeout }()
+	openfluxActivateTimeout = 15 * time.Second
+	prevNoDL := openfluxManualNoDownloadTimeout
+	defer func() { openfluxManualNoDownloadTimeout = prevNoDL }()
+	openfluxManualNoDownloadTimeout = 1 * time.Second
+
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	dial, stopExit := openfluxTestExit(t, openfluxTestSecret)
+	defer stopExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: dial, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	if err := openfluxActivate("direct-2"); err != nil {
+		t.Fatalf("openfluxActivate: %v", err)
+	}
+	// established (без пользовательского трафика — только keepalive,
+	// между пингами окно > таймаута)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch established: direct-2") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manual switch not established: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// откат: нет скачивания (событие переживает рестарт — логируется
+	// и уходящим, и новым адаптером)
+	deadline = time.Now().Add(20 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch rolled back: no download") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no no-download rollback event: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// выбор снят, рестарт в авто
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		openfluxMu.Lock()
+		a := openfluxA
+		openfluxMu.Unlock()
+		a.mu.Lock()
+		manual := a.manualSwitch
+		a.mu.Unlock()
+		if manual == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manualSwitch not cleared by no-download rollback: %q", manual)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// дренаж откат-рестарта
+	time.Sleep(300 * time.Millisecond)
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		openfluxRestartMu.Lock()
+		inFlight := openfluxRestartInFlight
+		openfluxRestartMu.Unlock()
+		if !inFlight {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	openfluxStop()
+}
+
+// TestOpenFluxManualNoDownloadKeptAlive: скачивание идёт (непрерывный
+// поток через туннель) — no-download-страховка НЕ откатывает ручной выбор.
+func TestOpenFluxManualNoDownloadKeptAlive(t *testing.T) {
+	prevTimeout := openfluxActivateTimeout
+	defer func() { openfluxActivateTimeout = prevTimeout }()
+	openfluxActivateTimeout = 15 * time.Second
+	prevNoDL := openfluxManualNoDownloadTimeout
+	defer func() { openfluxManualNoDownloadTimeout = prevNoDL }()
+	openfluxManualNoDownloadTimeout = 1 * time.Second
+
+	openfluxCookieStorePathOverride = filepath.Join(t.TempDir(), "cookies.json")
+	// тикер-сервер на LAN-IP (gVisor side-стек: 127.0.0.1 — loopback,
+	// exit диалит dst буквально): пишет 64 байта каждые 150 мс
+	lanIP := openfluxTestLANIP(t)
+	tickLn, err := net.Listen("tcp", net.JoinHostPort(lanIP, "0"))
+	if err != nil {
+		t.Fatalf("ticker listen: %v", err)
+	}
+	defer tickLn.Close()
+	go func() {
+		for {
+			c, err := tickLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				t := time.NewTicker(150 * time.Millisecond)
+				defer t.Stop()
+				for range t.C {
+					if _, err := c.Write(make([]byte, 64)); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	dial, stopExit := openfluxTestExitFull(t, openfluxTestSecret)
+	defer stopExit()
+	link, err := share.Encode(share.Config{
+		Negotiate: true,
+		Secret:    openfluxTestSecret,
+		Transports: []share.Transport{
+			{Type: "direct", Dial: dial, Priority: 100},
+			{Type: "direct", Dial: dial, Priority: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("share.Encode: %v", err)
+	}
+	cfgJSON, err := json.Marshal(OpenFluxConfig{URL: link})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := openfluxStart(string(cfgJSON)); err != nil {
+		t.Fatalf("openfluxStart: %v", err)
+	}
+	defer openfluxStop()
+	openfluxWaitState(t, ofStateConnected, 15*time.Second)
+
+	if err := openfluxActivate("direct-2"); err != nil {
+		t.Fatalf("openfluxActivate: %v", err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if strings.Contains(string(openfluxLogJSON(0)), "manual switch established: direct-2") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manual switch not established: %s", openfluxLogJSON(0))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// непрерывное скачивание через туннель: SOCKS CONNECT к тикеру
+	// (SOCKS-порт нового поколения — после рестарта)
+	openfluxMu.Lock()
+	a := openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	socks := a.socksAddr
+	a.mu.Unlock()
+	conn, err := net.Dial("tcp", socks)
+	if err != nil {
+		t.Fatalf("dial socks: %v", err)
+	}
+	defer conn.Close()
+	targetPort := tickLn.Addr().(*net.TCPAddr).Port
+	// цель — LAN-IP: gVisor side-стек считает 127.0.0.1 loopback'ом,
+	// exit диалит dst буквально
+	if err := socks5ConnectThrough(t, conn, lanIP, targetPort); err != nil {
+		t.Fatalf("socks connect: %v", err)
+	}
+	// дренаж скачивания (после рукопожатия: конкурентное чтение
+	// конкурировало бы с socks5ConnectThrough)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	// 3 окна таймаута без отката: выбор жив, событие нет
+	time.Sleep(3 * time.Second)
+	if strings.Contains(string(openfluxLogJSON(0)), "no download") {
+		t.Fatalf("no-download rollback fired with live download: %s", openfluxLogJSON(0))
+	}
+	openfluxMu.Lock()
+	a = openfluxA
+	openfluxMu.Unlock()
+	a.mu.Lock()
+	manual, state := a.manualSwitch, a.state
+	a.mu.Unlock()
+	if manual != "direct-2" {
+		t.Fatalf("manualSwitch = %q, want direct-2 (живой скачивание держит выбор)", manual)
+	}
+	if state != ofStateConnected {
+		t.Fatalf("state = %q, want connected", state)
+	}
+}
+
+// socks5ConnectThrough — SOCKS5-рукопожатие + CONNECT (IPv4) через conn.
+func socks5ConnectThrough(t *testing.T, conn net.Conn, host string, port int) error {
+	t.Helper()
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		return err
+	}
+	resp := make([]byte, 2)
+	if _, err := io.ReadFull(conn, resp); err != nil || resp[0] != 0x05 || resp[1] != 0x00 {
+		return fmt.Errorf("greeting: %v %v", err, resp)
+	}
+	ip := net.ParseIP(host).To4()
+	if ip == nil {
+		return fmt.Errorf("host %q is not IPv4", host)
+	}
+	req := []byte{0x05, 0x01, 0x00, 0x01}
+	req = append(req, ip...)
+	var pb [2]byte
+	binary.BigEndian.PutUint16(pb[:], uint16(port))
+	req = append(req, pb[:]...)
+	if _, err := conn.Write(req); err != nil {
+		return err
+	}
+	rep := make([]byte, 10)
+	if _, err := io.ReadFull(conn, rep); err != nil {
+		return fmt.Errorf("connect reply: %v", err)
+	}
+	if rep[1] != 0x00 {
+		return fmt.Errorf("socks CONNECT failed, rep=%d", rep[1])
+	}
+	return nil
 }
