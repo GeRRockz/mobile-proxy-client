@@ -68,6 +68,12 @@ struct Subscription: Identifiable, Codable {
     var lastUpdated: Date?
     /// Интервал автообновления в часах (0 — дефолт 24)
     var updateIntervalHours: Int
+    /// Использовано трафика из subscription-userinfo (байты; nil — не задано)
+    var trafficUsed: Int64?
+    /// Лимит трафика из subscription-userinfo (байты; 0/nil — безлимит)
+    var trafficTotal: Int64?
+    /// Срок действия из subscription-userinfo (nil — не задано)
+    var expireAt: Date?
     var servers: [SavedServer]
 
     init(
@@ -79,6 +85,9 @@ struct Subscription: Identifiable, Codable {
         checkURL: String,
         lastUpdated: Date? = nil,
         updateIntervalHours: Int = 0,
+        trafficUsed: Int64? = nil,
+        trafficTotal: Int64? = nil,
+        expireAt: Date? = nil,
         servers: [SavedServer]
     ) {
         self.id = id
@@ -89,6 +98,9 @@ struct Subscription: Identifiable, Codable {
         self.checkURL = checkURL
         self.lastUpdated = lastUpdated
         self.updateIntervalHours = updateIntervalHours
+        self.trafficUsed = trafficUsed
+        self.trafficTotal = trafficTotal
+        self.expireAt = expireAt
         self.servers = servers
     }
 
@@ -103,6 +115,9 @@ struct Subscription: Identifiable, Codable {
         checkURL = try c.decodeIfPresent(String.self, forKey: .checkURL) ?? ""
         lastUpdated = try c.decodeIfPresent(Date.self, forKey: .lastUpdated)
         updateIntervalHours = try c.decodeIfPresent(Int.self, forKey: .updateIntervalHours) ?? 0
+        trafficUsed = try c.decodeIfPresent(Int64.self, forKey: .trafficUsed)
+        trafficTotal = try c.decodeIfPresent(Int64.self, forKey: .trafficTotal)
+        expireAt = try c.decodeIfPresent(Date.self, forKey: .expireAt)
         servers = try c.decode([SavedServer].self, forKey: .servers)
     }
 }
@@ -154,6 +169,11 @@ struct SubscriptionHeaders {
     let checkURL: String
     /// profile-update-interval (часы); 0 — не задан (дефолт 24)
     let updateIntervalHours: Int
+    /// subscription-userinfo числами: использовано (upload+download, байты),
+    /// лимит (байты, 0 — безлимит), срок (unix-секунды, 0 — не задан)
+    let trafficUsed: Int64
+    let trafficTotal: Int64
+    let trafficExpire: Int64
 }
 
 /// Ошибка загрузки подписки
@@ -169,6 +189,11 @@ struct FetchError: Error {
     static let manualSubID = UUID(uuidString: "00000000-0000-0000-0000-0000000000B0")!
 
     @Published var vpnStatus: NEVPNStatus = .invalid
+    /// Момент последнего перехода в .connected (таймер сессии на главной;
+    /// при запуске приложения с уже поднятым туннелем — приблизительно)
+    @Published private(set) var connectedAt: Date?
+    /// Выбранная вкладка TabView (RootView) — свитч из карточек Home
+    @Published var selectedTab = 0
     /// Баннер «конфиг изменился при работающем туннеле» (смена сервера на лету)
     @Published var pendingReconnect = false
     /// id сервера, чей конфиг реально работает в туннеле; nil — туннель не поднят/не наш
@@ -368,6 +393,11 @@ struct FetchError: Error {
         if let mgr = manager {
             vpnStatus = mgr.connection.status
         }
+        if vpnStatus == .connected {
+            if connectedAt == nil { connectedAt = Date() }
+        } else if vpnStatus == .invalid || vpnStatus == .disconnected {
+            connectedAt = nil
+        }
         if vpnStatus == .disconnected, restartAfterStop {
             restartAfterStop = false
             start()
@@ -488,6 +518,9 @@ struct FetchError: Error {
                     checkURL: headers.checkURL,
                     lastUpdated: Date(),
                     updateIntervalHours: headers.updateIntervalHours > 0 ? headers.updateIntervalHours : 24,
+                    trafficUsed: Self.trafficField(headers.trafficUsed),
+                    trafficTotal: Self.trafficField(headers.trafficTotal),
+                    expireAt: Self.expireField(headers.trafficExpire),
                     servers: items
                 )
                 self.subs.append(sub)
@@ -700,6 +733,9 @@ struct FetchError: Error {
             sub.checkURL = headers.checkURL
             sub.lastUpdated = Date()
             sub.updateIntervalHours = headers.updateIntervalHours > 0 ? headers.updateIntervalHours : 24
+            sub.trafficUsed = Self.trafficField(headers.trafficUsed)
+            sub.trafficTotal = Self.trafficField(headers.trafficTotal)
+            sub.expireAt = Self.expireField(headers.trafficExpire)
             sub.servers = newItems
             subs[index] = sub
             // Пинги сохранившихся id (reconcile выше) актуальны — чистим только исчезнувшие.
@@ -778,7 +814,10 @@ struct FetchError: Error {
     /// profile-update-interval из ответа сервера подписок
     private static func parseSubscriptionHeaders(_ response: HTTPURLResponse?) -> SubscriptionHeaders {
         guard let fields = response?.allHeaderFields else {
-            return SubscriptionHeaders(title: "", info: "", announce: "", checkURL: "", updateIntervalHours: 0)
+            return SubscriptionHeaders(
+                title: "", info: "", announce: "", checkURL: "", updateIntervalHours: 0,
+                trafficUsed: 0, trafficTotal: 0, trafficExpire: 0
+            )
         }
         var headers: [String: String] = [:]
         for (k, v) in fields {
@@ -788,13 +827,45 @@ struct FetchError: Error {
         }
         // profile-update-interval: часы (int); 0/не задан — дефолт 24 при сохранении
         let interval = Int((headers["profile-update-interval"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
+        let numbers = userInfoNumbers(headers["subscription-userinfo"]) ?? (0, 0, 0)
         return SubscriptionHeaders(
             title: decodeTitle(headers["profile-title"]),
             info: userInfoLine(headers["subscription-userinfo"]),
             announce: decodeTitle(headers["announce"]),
             checkURL: headers["check-url-via-proxy"] ?? "",
-            updateIntervalHours: interval
+            updateIntervalHours: interval,
+            trafficUsed: numbers.0,
+            trafficTotal: numbers.1,
+            trafficExpire: numbers.2
         )
+    }
+
+    /// subscription-userinfo -> (used=upload+download, total, expire) в
+    /// байтах/unix-секундах; nil — заголовка нет или нет upload/download
+    static func userInfoNumbers(_ raw: String?) -> (Int64, Int64, Int64)? {
+        guard let raw else { return nil }
+        var params: [String: String] = [:]
+        for part in raw.split(separator: ";") {
+            guard let eq = part.firstIndex(of: "=") else { continue }
+            let key = String(part[part.startIndex..<eq]).trimmingCharacters(in: .whitespaces)
+            let value = String(part[part.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            params[key] = value
+        }
+        guard params["upload"] != nil || params["download"] != nil else { return nil }
+        let upload = params["upload"].flatMap { Int64($0) } ?? 0
+        let download = params["download"].flatMap { Int64($0) } ?? 0
+        let total = params["total"].flatMap { Int64($0) } ?? 0
+        let expire = params["expire"].flatMap { Int64($0) } ?? 0
+        return (upload + download, total, expire)
+    }
+
+    /// 0 из заголовка = поле не задано -> nil (omitempty-семантика модели)
+    static func trafficField(_ value: Int64) -> Int64? {
+        value > 0 ? value : nil
+    }
+
+    static func expireField(_ unix: Int64) -> Date? {
+        unix > 0 ? Date(timeIntervalSince1970: TimeInterval(unix)) : nil
     }
 
     static func decodeTitle(_ raw: String?) -> String {
@@ -1874,30 +1945,153 @@ struct FetchError: Error {
 
 // MARK: - Дизайн-токены
 
+/// RGB-компоненты 0-255 с Color/hex-конверсией
+struct ColorRGB: Equatable {
+    var r: Int
+    var g: Int
+    var b: Int
+
+    var color: Color {
+        Color(red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255)
+    }
+
+    var hex: String {
+        String(format: "#%02X%02X%02X", r, g, b)
+    }
+
+    /// "#RRGGBB" или "RRGGBB" (регистр неважен); nil — невалиден
+    static func parse(hex raw: String) -> ColorRGB? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("#") { text = String(text.dropFirst()) }
+        guard text.count == 6, text.allSatisfy({ $0.isHexDigit }) else { return nil }
+        let value = UInt64(text, radix: 16) ?? 0
+        return ColorRGB(
+            r: Int((value >> 16) & 0xFF),
+            g: Int((value >> 8) & 0xFF),
+            b: Int(value & 0xFF)
+        )
+    }
+}
+
+/// Настройки оформления: акцент и цвет кольца подключения в RGB,
+/// хранятся в UserDefaults (ключ — наличие = «изменён пользователем»).
+/// Семантические цвета состояний (transitioning/disconnected/ошибки) не
+/// настраиваются. Инжектится из RootView как environmentObject.
+@MainActor
+final class ThemeSettings: ObservableObject {
+    /// Нежный персиковый #FFBE98: читается и на тёмном, и на светлом
+    static let peach = ColorRGB(r: 0xFF, g: 0xBE, b: 0x98)
+    static let defaultAccent = ColorRGB(r: 0xFF, g: 0xBE, b: 0x98)
+    static let defaultRing = ColorRGB(r: 0xFF, g: 0xBE, b: 0x98)
+
+    private static let accentKey = "theme.accent.rgb"
+    private static let ringKey = "theme.ring.rgb"
+
+    @Published var accent: ColorRGB {
+        didSet {
+            guard oldValue != accent else { return }
+            UserDefaults.standard.set("\(accent.r),\(accent.g),\(accent.b)", forKey: Self.accentKey)
+        }
+    }
+
+    @Published var ring: ColorRGB {
+        didSet {
+            guard oldValue != ring else { return }
+            UserDefaults.standard.set("\(ring.r),\(ring.g),\(ring.b)", forKey: Self.ringKey)
+        }
+    }
+
+    /// Изменён ли пользователем (есть сохранённое значение)
+    var accentCustom: Bool { UserDefaults.standard.string(forKey: Self.accentKey) != nil }
+    var ringCustom: Bool { UserDefaults.standard.string(forKey: Self.ringKey) != nil }
+
+    var accentColor: Color { accent.color }
+    var ringColor: Color { ring.color }
+
+    init() {
+        accent = Self.load(Self.accentKey) ?? Self.defaultAccent
+        ring = Self.load(Self.ringKey) ?? Self.defaultRing
+    }
+
+    private static func load(_ key: String) -> ColorRGB? {
+        guard let raw = UserDefaults.standard.string(forKey: key) else { return nil }
+        let parts = raw.split(separator: ",").compactMap { Int($0) }
+        guard parts.count == 3,
+              parts.allSatisfy({ (0...255).contains($0) })
+        else { return nil }
+        return ColorRGB(r: parts[0], g: parts[1], b: parts[2])
+    }
+
+    func reset() {
+        UserDefaults.standard.removeObject(forKey: Self.accentKey)
+        UserDefaults.standard.removeObject(forKey: Self.ringKey)
+        accent = Self.defaultAccent
+        ring = Self.defaultRing
+    }
+}
+
 enum Theme {
-    static let accent = Color(red: 0.42, green: 0.55, blue: 0.96)
+    /// Дефолтный фирменный акцент (персиковый); настраиваемый — ThemeSettings
+    static let accent = Color(red: 1.0, green: 190.0 / 255, blue: 152.0 / 255)
     static let connected = Color(red: 0.25, green: 0.82, blue: 0.45)
     static let disconnected = Color.gray
     static let transitioning = Color.orange
+    /// Фон карточек-метрик (главный экран)
+    static let cardBackground = Color(.secondarySystemBackground)
+
+    /// Длительность сессии: мм:сс / ч:мм:сс
+    static func sessionDuration(_ interval: TimeInterval) -> String {
+        let total = max(0, Int(interval))
+        let hours = total / 3600
+        let minutes = total % 3600 / 60
+        let seconds = total % 60
+        return hours > 0
+            ? String(format: "%d:%02d:%02d", hours, minutes, seconds)
+            : String(format: "%02d:%02d", minutes, seconds)
+    }
+
+    /// Скорость: байты/с -> «КБ/с»/«МБ/с»; nil — «—»
+    static func speedText(_ bytesPerSec: Int?) -> String {
+        guard let bytes = bytesPerSec, bytes >= 0 else { return "—" }
+        if bytes >= 1_048_576 {
+            return String(format: "%.1f МБ/с", Double(bytes) / 1_048_576)
+        }
+        if bytes >= 1024 {
+            return String(format: "%.0f КБ/с", Double(bytes) / 1024)
+        }
+        return "\(bytes) Б/с"
+    }
+
+    /// Байты -> «1,2 ГБ» (memory-style: КБ/МБ/ГБ по 1024)
+    static func bytesText(_ value: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .memory
+        return formatter.string(fromByteCount: value)
+    }
 }
 
 // MARK: - Корень
 
 struct RootView: View {
     @StateObject private var vm = VM()
+    @StateObject private var theme = ThemeSettings()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        TabView {
+        TabView(selection: $vm.selectedTab) {
             HomeView()
                 .tabItem { Label("Главная", systemImage: "power") }
+                .tag(0)
             ServersView()
                 .tabItem { Label("Серверы", systemImage: "server.rack") }
+                .tag(1)
             SettingsView(geo: vm.geo)
                 .tabItem { Label("Настройки", systemImage: "gearshape") }
+                .tag(2)
         }
-        .tint(Theme.accent)
+        .tint(theme.accentColor)
         .environmentObject(vm)
+        .environmentObject(theme)
         .onAppear {
             // Автообновление подписок при первом открытии
             if vm.autoUpdateSubs {
@@ -1963,118 +2157,382 @@ struct ProtocolBadge: View {
     }
 }
 
+/// Счётчики трафика из ядра (coreTrafficStats: {"uplink","downlink"} байтов
+/// накопительно с старта туннеля): опрос раз в 1 с, дельта -> скорость.
+/// Живёт, пока главный экран видим и VPN connected (start/stop из HomeView);
+/// значения нигде не логируются.
+@MainActor
+final class TrafficStatsModel: ObservableObject {
+    @Published private(set) var uplinkPerSec: Int?
+    @Published private(set) var downlinkPerSec: Int?
+    @Published private(set) var sessionUplink: Int?
+    @Published private(set) var sessionDownlink: Int?
+
+    private var pollTask: Task<Void, Never>?
+    private var lastSample: (up: Int, down: Int, at: Date)?
+
+    func start() {
+        guard pollTask == nil else { return }
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.sample()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    func stop() {
+        pollTask?.cancel()
+        pollTask = nil
+        lastSample = nil
+        uplinkPerSec = nil
+        downlinkPerSec = nil
+    }
+
+    private func sample() async {
+        guard let counters = await Self.readCounters() else { return }
+        sessionUplink = counters.up
+        sessionDownlink = counters.down
+        if let last = lastSample {
+            let seconds = max(0.25, Date().timeIntervalSince(last.at))
+            uplinkPerSec = Int(Double(counters.up - last.up) / seconds)
+            downlinkPerSec = Int(Double(counters.down - last.down) / seconds)
+        }
+        lastSample = (counters.up, counters.down, Date())
+    }
+
+    /// cgo-вызов — вне main actor; строку освобождаем сразу (freeString)
+    nonisolated private static func readCounters() async -> (up: Int, down: Int)? {
+        await Task.detached {
+            guard let ptr = coreTrafficStats() else { return nil }
+            defer { freeString(ptr) }
+            guard let data = String(cString: ptr).data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let up = (obj["uplink"] as? NSNumber)?.intValue,
+                  let down = (obj["downlink"] as? NSNumber)?.intValue
+            else { return nil }
+            return (up, down)
+        }.value
+    }
+}
+
+/// Карточка-метрика главного экрана: заголовок с иконкой + контент,
+/// единый стиль (скругление 16, фон Theme.cardBackground, padding 12)
+struct MetricCard<Content: View>: View {
+    private let title: String
+    private let icon: String
+    private let content: Content
+
+    init(title: String, icon: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.icon = icon
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: icon)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(12)
+        .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
 struct HomeView: View {
     @EnvironmentObject private var vm: VM
+    @EnvironmentObject private var theme: ThemeSettings
+    @StateObject private var traffic = TrafficStatsModel()
     @State private var showServerPicker = false
 
     private var ringColor: Color {
-        if vm.isConnected { return Theme.connected }
+        if vm.isConnected { return theme.ringColor }
         if vm.isTransitioning { return Theme.transitioning }
         return Theme.disconnected
     }
 
+    private var hasServers: Bool {
+        vm.selectedServer != nil || vm.isAutoSelected
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 32) {
-                Spacer()
-
-                Button { vm.toggle() } label: {
-                    ZStack {
-                        Circle()
-                            .stroke(ringColor.opacity(0.25), lineWidth: 14)
-                            .frame(width: 210, height: 210)
-                        Circle()
-                            .stroke(ringColor, lineWidth: 14)
-                            .frame(width: 210, height: 210)
-                            .scaleEffect(vm.isTransitioning ? 1.04 : 1.0)
-                            .animation(
-                                vm.isTransitioning
-                                ? .easeInOut(duration: 0.8).repeatForever(autoreverses: true)
-                                : .default,
-                                value: vm.isTransitioning
-                            )
-                        Image(systemName: "power")
-                            .font(.system(size: 64, weight: .medium))
-                            .foregroundStyle(ringColor)
+            ScrollView {
+                VStack(spacing: 16) {
+                    heroRing
+                    Text(statusText(vm.vpnStatus))
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(ringColor)
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                        speedCard
+                        sessionCard
+                        serverCard
+                        subscriptionCard
                     }
+                    banners
                 }
-                .buttonStyle(.plain)
-                .disabled((vm.selectedServer == nil && !vm.isAutoSelected) && !vm.isConnected)
-
-                Text(statusText(vm.vpnStatus))
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(ringColor)
-
-                if vm.isAutoSelected, let auto = vm.autoServer {
-                    Button {
-                        showServerPicker = true
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text("🚀")
-                            Text(auto.name)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2)
-                        }
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(.quaternary, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                } else if let server = vm.selectedServer, !vm.activeServers.isEmpty {
-                    Button {
-                        showServerPicker = true
-                    } label: {
-                        HStack(spacing: 8) {
-                            ProtocolBadge(name: server.protocolName)
-                            Text(server.name)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2)
-                        }
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(.quaternary, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Text("Добавьте подписку на вкладке «Серверы»")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-
-                if let err = vm.errorText {
-                    Text(err)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
-                }
-
-                if vm.isConnected, vm.pendingReconnect {
-                    HStack {
-                        Text("Выбран другой сервер — туннель работает со старым конфигом")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Переподключить") {
-                            vm.reconnect()
-                        }
-                    }
-                    .padding(.horizontal)
-                }
-
-                Spacer()
-                Spacer()
+                .padding(.horizontal)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
             }
             .navigationTitle("Kagi")
             .sheet(isPresented: $showServerPicker) {
                 ServerPickerView()
                     .environmentObject(vm)
+                    .environmentObject(theme)
+            }
+            .onAppear { syncTraffic() }
+            .onDisappear { traffic.stop() }
+            .onChange(of: vm.vpnStatus) { _, _ in syncTraffic() }
+        }
+    }
+
+    private func syncTraffic() {
+        if vm.isConnected {
+            traffic.start()
+        } else {
+            traffic.stop()
+        }
+    }
+
+    // MARK: Hero-кольцо (toggle)
+
+    private var heroRing: some View {
+        Button { vm.toggle() } label: {
+            ZStack {
+                Circle()
+                    .stroke(ringColor.opacity(0.15), lineWidth: 14)
+                    .frame(width: 210, height: 210)
+                Circle()
+                    .stroke(
+                        AngularGradient(
+                            colors: [
+                                ringColor,
+                                ringColor.opacity(0.55),
+                                ringColor.opacity(0.12),
+                                ringColor,
+                            ],
+                            center: .center
+                        ),
+                        lineWidth: 14
+                    )
+                    .frame(width: 210, height: 210)
+                    .scaleEffect(vm.isTransitioning ? 1.04 : 1.0)
+                    .animation(
+                        vm.isTransitioning
+                            ? .easeInOut(duration: 0.8).repeatForever(autoreverses: true)
+                            : .default,
+                        value: vm.isTransitioning
+                    )
+                VStack(spacing: 6) {
+                    Image(systemName: "power")
+                        .font(.system(size: 44, weight: .medium))
+                        .foregroundStyle(ringColor)
+                    if vm.isConnected, let since = vm.connectedAt {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(Theme.sessionDuration(context.date.timeIntervalSince(since)))
+                                .font(.system(.footnote, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .shadow(color: vm.isConnected ? theme.ringColor.opacity(0.45) : .clear, radius: 18)
+        }
+        .buttonStyle(.plain)
+        .disabled((vm.selectedServer == nil && !vm.isAutoSelected) && !vm.isConnected)
+    }
+
+    // MARK: Карточки-метрики
+
+    private var speedCard: some View {
+        MetricCard(title: "Скорость", icon: "arrow.up.arrow.down") {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("↑ \(Theme.speedText(traffic.uplinkPerSec))")
+                Text("↓ \(Theme.speedText(traffic.downlinkPerSec))")
+            }
+            .font(.system(.title3, design: .monospaced).weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(vm.isConnected ? .primary : .secondary)
+        }
+    }
+
+    private var sessionCard: some View {
+        MetricCard(title: "Сессия", icon: "clock") {
+            VStack(alignment: .leading, spacing: 4) {
+                if vm.isConnected, let since = vm.connectedAt {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(Theme.sessionDuration(context.date.timeIntervalSince(since)))
+                            .font(.system(.title3, design: .monospaced).weight(.semibold))
+                            .monospacedDigit()
+                    }
+                } else {
+                    Text("—")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                if let up = traffic.sessionUplink, let down = traffic.sessionDownlink {
+                    Text("↑ \(Theme.bytesText(Int64(up))) · ↓ \(Theme.bytesText(Int64(down)))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Трафик считается при подключении")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
             }
         }
+    }
+
+    private var serverCard: some View {
+        Button {
+            if hasServers {
+                showServerPicker = true
+            } else {
+                vm.selectedTab = 1
+            }
+        } label: {
+            MetricCard(title: "Сервер", icon: "server.rack") {
+                if vm.isAutoSelected, let auto = vm.autoServer {
+                    HStack(spacing: 6) {
+                        Text("🚀")
+                        Text(auto.name)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    Text(auto.desc ?? "")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if let server = vm.selectedServer {
+                    HStack(spacing: 6) {
+                        ProtocolBadge(name: server.protocolName)
+                        Text(server.name)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    PingBadge(
+                        ms: vm.pings[server.id],
+                        pinging: vm.pingingIDs.contains(server.id)
+                            || (vm.pinging && vm.pings[server.id] == nil)
+                    )
+                } else {
+                    Label("Добавьте подписку", systemImage: "plus.circle")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(theme.accentColor)
+                    Text("Или одиночную ссылку на вкладке «Серверы»")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var subscriptionCard: some View {
+        if let sub = vm.subs.first(where: { $0.id == vm.activeSubID }) {
+            MetricCard(title: "Подписка", icon: "tray.full") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(sub.title.isEmpty ? hostOf(sub.url) : sub.title)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                    if let total = sub.trafficTotal, total > 0, let used = sub.trafficUsed {
+                        ProgressView(value: Double(used), total: Double(total))
+                            .tint(theme.accentColor)
+                        Text("\(Theme.bytesText(used)) из \(Theme.bytesText(total))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if !sub.info.isEmpty {
+                        Text(sub.info)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    if let expire = sub.expireAt {
+                        let days = max(0, Int(ceil(expire.timeIntervalSinceNow / 86400)))
+                        Text(days > 0 ? "до \(days) дн." : "истекла")
+                            .font(.caption)
+                            .foregroundStyle(days > 0 ? Color.secondary : Color.red)
+                    }
+                }
+            }
+        } else {
+            MetricCard(title: "Режим", icon: "route") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(routingModeName)
+                        .font(.subheadline.weight(.medium))
+                    Text("DNS: \(dnsPresetName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private var routingModeName: String {
+        switch vm.routingDNS.mode {
+        case "globalProxy": return "Всё через VPN"
+        case "ruDirect": return "RU напрямую, остальное через VPN"
+        case "ruProxy": return "RU через VPN, остальное напрямую"
+        default: return "Как в конфиге панели"
+        }
+    }
+
+    private var dnsPresetName: String {
+        RoutingDNSPreset(rawValue: vm.routingDNS.remoteDNSPreset)?.displayName ?? vm.routingDNS.remoteDNSPreset
+    }
+
+    // MARK: Баннеры
+
+    @ViewBuilder
+    private var banners: some View {
+        if let err = vm.errorText {
+            bannerCard(tint: .red, icon: "exclamationmark.triangle.fill") {
+                Text(err)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+        if vm.isConnected, vm.pendingReconnect {
+            bannerCard(tint: .orange, icon: "arrow.triangle.2.circlepath") {
+                HStack {
+                    Text("Выбран другой сервер — туннель работает со старым конфигом")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Переподключить") {
+                        vm.reconnect()
+                    }
+                    .font(.footnote)
+                }
+            }
+        }
+    }
+
+    private func bannerCard<Content: View>(
+        tint: Color,
+        icon: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+            content()
+        }
+        .padding(12)
+        .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func hostOf(_ url: String) -> String {
+        URL(string: url)?.host ?? url
     }
 }
 
@@ -2082,6 +2540,7 @@ struct HomeView: View {
 
 struct ServerPickerView: View {
     @EnvironmentObject private var vm: VM
+    @EnvironmentObject private var theme: ThemeSettings
     @Environment(\.dismiss) private var dismiss
     @State private var openFluxDetail: ServerItem?
 
@@ -2117,7 +2576,7 @@ struct ServerPickerView: View {
                                 Spacer()
                                 if vm.isAutoSelected {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(Theme.accent)
+                                        .foregroundStyle(theme.accentColor)
                                 }
                             }
                         }
@@ -2155,7 +2614,7 @@ struct ServerPickerView: View {
                                 )
                                 if server.id == vm.selectedID {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(Theme.accent)
+                                        .foregroundStyle(theme.accentColor)
                                 }
                             }
                         }
@@ -2210,6 +2669,7 @@ struct ServerPickerView: View {
             .sheet(item: $openFluxDetail) { server in
                 OpenFluxDetailView(server: server)
                     .environmentObject(vm)
+                    .environmentObject(theme)
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -2236,6 +2696,7 @@ struct ServerPickerView: View {
 
 struct ServersView: View {
     @EnvironmentObject private var vm: VM
+    @EnvironmentObject private var theme: ThemeSettings
     @State private var newSubURL = ""
     @State private var showJSONImport = false
     @State private var showQRScan = false
@@ -2391,7 +2852,7 @@ struct ServersView: View {
                                             )
                                             if item.id == vm.selectedID {
                                                 Image(systemName: "checkmark.circle.fill")
-                                                    .foregroundStyle(Theme.accent)
+                                                    .foregroundStyle(theme.accentColor)
                                             }
                                         }
                                     }
@@ -2457,7 +2918,7 @@ struct ServersView: View {
                                         ? "checkmark.circle.fill" : "circle")
                                         .font(.caption)
                                         .foregroundStyle(vm.activeSubID == sub.id
-                                            ? Theme.accent : .secondary)
+                                            ? theme.accentColor : .secondary)
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Активная подписка")
@@ -2535,6 +2996,7 @@ struct ServersView: View {
             .sheet(item: $openFluxDetail) { server in
                 OpenFluxDetailView(server: server)
                     .environmentObject(vm)
+                    .environmentObject(theme)
             }
         }
     }
@@ -2773,6 +3235,7 @@ private struct QRScannerSheet: View {
 
 struct SettingsView: View {
     @EnvironmentObject private var vm: VM
+    @EnvironmentObject private var theme: ThemeSettings
     @ObservedObject var geo: GeoDataManager
     
     private struct PingPreset: Identifiable {
@@ -2891,9 +3354,84 @@ struct SettingsView: View {
         }
     }
 
+    /// Секция «Оформление»: акцент и цвет кольца подключения — пресеты,
+    /// RGB-слайдеры, HEX-поле, live-превью и сброс
+    private var appearanceSection: some View {
+        Section("Оформление") {
+            appearancePreview
+            ColorEditor(
+                title: "Акцентный цвет",
+                presets: [
+                    ColorPreset(name: "Персиковый", rgb: ThemeSettings.defaultAccent),
+                    ColorPreset(name: "Мятный", rgb: ColorRGB(r: 0x63, g: 0xE6, b: 0xC2)),
+                    ColorPreset(name: "Лавандовый", rgb: ColorRGB(r: 0xC3, g: 0xA6, b: 0xFF)),
+                    ColorPreset(name: "Голубой", rgb: ColorRGB(r: 0x6B, g: 0x8C, b: 0xF5)),
+                    ColorPreset(name: "Коралловый", rgb: ColorRGB(r: 0xFF, g: 0x8A, b: 0x80)),
+                ],
+                isCustom: theme.accentCustom,
+                rgb: $theme.accent
+            )
+            ColorEditor(
+                title: "Цвет кольца",
+                presets: [
+                    ColorPreset(name: "Персиковый", rgb: ThemeSettings.defaultRing),
+                    ColorPreset(name: "Зелёный классический", rgb: ColorRGB(r: 0x40, g: 0xD1, b: 0x73)),
+                    ColorPreset(name: "Голубой", rgb: ColorRGB(r: 0x6B, g: 0x8C, b: 0xF5)),
+                    ColorPreset(name: "Коралловый", rgb: ColorRGB(r: 0xFF, g: 0x8A, b: 0x80)),
+                    ColorPreset(name: "Лавандовый", rgb: ColorRGB(r: 0xC3, g: 0xA6, b: 0xFF)),
+                ],
+                isCustom: theme.ringCustom,
+                rgb: $theme.ring
+            )
+            Button(role: .destructive) {
+                theme.reset()
+            } label: {
+                Label("Сбросить по умолчанию", systemImage: "arrow.counterclockwise")
+            }
+            Text("Акцент красит кнопки, табы и выделение; кольцо — индикатор подключения. Цвета состояний (подключение, ошибки) не меняются")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// Live-превью: мини-кольцо с тем же градиентом, кнопка, бейдж протокола
+    private var appearancePreview: some View {
+        HStack(spacing: 20) {
+            ZStack {
+                Circle()
+                    .stroke(theme.ringColor.opacity(0.15), lineWidth: 6)
+                    .frame(width: 56, height: 56)
+                Circle()
+                    .stroke(
+                        AngularGradient(
+                            colors: [
+                                theme.ringColor,
+                                theme.ringColor.opacity(0.55),
+                                theme.ringColor.opacity(0.12),
+                                theme.ringColor,
+                            ],
+                            center: .center
+                        ),
+                        lineWidth: 6
+                    )
+                    .frame(width: 56, height: 56)
+                Image(systemName: "power")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(theme.ringColor)
+            }
+            .shadow(color: theme.ringColor.opacity(0.45), radius: 8)
+            Button("Кнопка") {}
+                .buttonStyle(.borderedProminent)
+            ProtocolBadge(name: "vless")
+            Spacer()
+        }
+        .padding(.vertical, 2)
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                appearanceSection
                 Section("Проверка серверов") {
                     Picker("Режим проверки", selection: $vm.pingMode) {
                         Text("Через ядро (точный)").tag("core")
@@ -2993,17 +3531,130 @@ struct SettingsView: View {
                     LabeledContent("Версия", value: "0.1 (прототип)")
                     LabeledContent("Ядро", value: "Xray-core")
                 }
-                Section("Скоро") {
-                    Text("Правила маршрутизации")
-                        .foregroundStyle(.secondary)
-                    Text("Автовыбор сервера")
-                        .foregroundStyle(.secondary)
-                }
             }
             .navigationTitle("Настройки")
             .sheet(item: $tunnelLog) { payload in
                 TunnelLogSheet(payload: payload)
             }
+        }
+    }
+}
+
+/// Пресет цвета для секции «Оформление»
+private struct ColorPreset: Identifiable {
+    let name: String
+    let rgb: ColorRGB
+    var id: String { name }
+}
+
+/// Редактор одного цвета: кружки-пресеты, HEX-поле с валидацией,
+/// раскрываемые RGB-слайдеры (0-255). Изменения применяются мгновенно.
+private struct ColorEditor: View {
+    let title: String
+    let presets: [ColorPreset]
+    let isCustom: Bool
+    @Binding var rgb: ColorRGB
+
+    @State private var hexText = ""
+    @State private var showRGB = false
+
+    private var hexValid: Bool {
+        ColorRGB.parse(hex: hexText) != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                if isCustom {
+                    Text("изменён")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Circle()
+                    .fill(rgb.color)
+                    .frame(width: 22, height: 22)
+                    .overlay(Circle().stroke(.secondary.opacity(0.35), lineWidth: 1))
+            }
+            HStack(spacing: 12) {
+                ForEach(presets) { preset in
+                    Button {
+                        rgb = preset.rgb
+                        hexText = preset.rgb.hex
+                    } label: {
+                        Circle()
+                            .fill(preset.rgb.color)
+                            .frame(width: 30, height: 30)
+                            .overlay(
+                                Circle()
+                                    .stroke(
+                                        rgb == preset.rgb ? Color.primary : Color.clear,
+                                        lineWidth: 2
+                                    )
+                                    .padding(-3)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(preset.name)
+                }
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                Text("HEX")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("#RRGGBB", text: $hexText)
+                    .font(.system(.footnote, design: .monospaced))
+                    .autocorrectionDisabled(true)
+                    .textInputAutocapitalization(.characters)
+                    .foregroundStyle(hexValid ? Color.primary : Color.red)
+                    .onChange(of: hexText) { _, new in
+                        if let parsed = ColorRGB.parse(hex: new) {
+                            rgb = parsed
+                        }
+                    }
+                    .onAppear { hexText = rgb.hex }
+            }
+            DisclosureGroup("RGB-компоненты", isExpanded: $showRGB) {
+                VStack(spacing: 6) {
+                    rgbSlider("R", value: Binding(
+                        get: { Double(rgb.r) },
+                        set: { rgb.r = Int($0.rounded()) }
+                    ))
+                    rgbSlider("G", value: Binding(
+                        get: { Double(rgb.g) },
+                        set: { rgb.g = Int($0.rounded()) }
+                    ))
+                    rgbSlider("B", value: Binding(
+                        get: { Double(rgb.b) },
+                        set: { rgb.b = Int($0.rounded()) }
+                    ))
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .padding(.vertical, 2)
+        .onChange(of: rgb) { _, new in
+            if ColorRGB.parse(hex: hexText) != new {
+                hexText = new.hex
+            }
+        }
+    }
+
+    private func rgbSlider(_ label: String, value: Binding<Double>) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .frame(width: 14, alignment: .leading)
+            Slider(value: value, in: 0...255, step: 1)
+            Text("\(Int(value.wrappedValue))")
+                .font(.system(.caption, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .trailing)
         }
     }
 }

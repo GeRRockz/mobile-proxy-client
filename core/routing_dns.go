@@ -302,6 +302,75 @@ func marshalCfg(cfg map[string]any) (string, error) {
 	return string(raw), nil
 }
 
+// statsSystemFlags — флаги policy.system, включающие счётчики трафика
+// (infra/conf: SystemPolicy → app/policy SystemPolicy_Stats).
+var statsSystemFlags = []string{
+	"statsInboundUplink",
+	"statsInboundDownlink",
+	"statsOutboundUplink",
+	"statsOutboundDownlink",
+}
+
+// injectStatsConfig — включает счётчики трафика Xray в конфиге (JSON):
+// "stats": {} + флаги policy.system. Мердж аккуратный: существующие
+// stats/policy пользователя НЕ затираются — добавляется только
+// отсутствующее (явный false — осознанный выбор пользователя, уважаем);
+// не-объектные stats/policy/system не трогаем вовсе. Если менять нечего —
+// исходный JSON возвращается байт-в-байт. Невалидный JSON — как есть
+// (внятную ошибку даст LoadConfig). Вызывается startXrayInternal для ВСЕХ
+// режимов (панель, сгенерированные, обёртки naive/mieru/awg/openflux, auto).
+func injectStatsConfig(cfgJSON string) string {
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil || cfg == nil {
+		return cfgJSON
+	}
+	if injectStatsMap(cfg) {
+		if out, err := json.Marshal(cfg); err == nil {
+			return string(out)
+		}
+	}
+	return cfgJSON
+}
+
+// injectStatsMap — map-вариант injectStatsConfig (мутация на месте);
+// возвращает true, если конфиг изменён. Вызывающий определяет тег
+// TUN-инбаунда ДО вызова (порядок ключей не важен, разбор один).
+func injectStatsMap(cfg map[string]any) bool {
+	changed := false
+	// "stats": {} — сам факт секции создаёт stats-менеджер (app/stats)
+	if v, present := cfg["stats"]; !present || v == nil {
+		cfg["stats"] = map[string]any{}
+		changed = true
+	} else if _, ok := v.(map[string]any); !ok {
+		return false // не объект — чужой конфиг, не трогаем
+	}
+	policy, _ := cfg["policy"].(map[string]any)
+	if v, present := cfg["policy"]; present && v != nil && policy == nil {
+		return changed // policy есть, но не объект — дополнить нельзя
+	}
+	if policy == nil {
+		policy = map[string]any{}
+		cfg["policy"] = policy
+		changed = true
+	}
+	system, _ := policy["system"].(map[string]any)
+	if v, present := policy["system"]; present && v != nil && system == nil {
+		return changed // system есть, но не объект — дополнить нельзя
+	}
+	if system == nil {
+		system = map[string]any{}
+		policy["system"] = system
+		changed = true
+	}
+	for _, flag := range statsSystemFlags {
+		if v, present := system[flag]; !present || v == nil {
+			system[flag] = true
+			changed = true
+		}
+	}
+	return changed
+}
+
 // findTunInboundTag — тег TUN-инбаунда (protocol "tun"/"dokodemo-door").
 // Если неоднозначно/не найдено — первый inbound, добавленный приложением.
 func findTunInboundTag(cfg map[string]any) string {

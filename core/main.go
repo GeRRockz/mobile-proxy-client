@@ -25,13 +25,16 @@ import (
 	"unsafe"
 
 	"github.com/enfein/mieru/v3/apis/client"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/core"
+	featurestats "github.com/xtls/xray-core/features/stats"
 	_ "github.com/xtls/xray-core/main/distro/all"
 )
 
 var (
-	mu       sync.Mutex
-	instance *core.Instance
+	mu            sync.Mutex
+	instance      *core.Instance
+	tunInboundTag string // тег инбаунда TUN текущего инстанса (для trafficTotals)
 )
 
 // setTunFd передаёт Xray файловый дескриптор utun-интерфейса.
@@ -486,12 +489,22 @@ func startXray(configJSON *C.char) (ret *C.char) {
 // startXrayInternal запускает экземпляр Xray из JSON-конфига cfg
 // (cfg должен быть уже нормализован через normalizeXHTTP).
 // startXray и startNaiveTunnel / startMieruTunnel (naive.go / mieru.go)
-// пользуются одной точкой входа.
+// пользуются одной точкой входа. Перед загрузкой включает счётчики
+// трафика (injectStatsConfig) для coreTrafficStats — для всех режимов.
 func startXrayInternal(cfg string) error {
 	mu.Lock()
 	defer mu.Unlock()
 	if instance != nil {
 		return errors.New("xray is already running")
+	}
+	tunTag := ""
+	if parsed := map[string]any{}; json.Unmarshal([]byte(cfg), &parsed) == nil && parsed != nil {
+		tunTag = findTunInboundTag(parsed)
+		if injectStatsMap(parsed) {
+			if raw, err := json.Marshal(parsed); err == nil {
+				cfg = string(raw)
+			}
+		}
 	}
 	config, err := core.LoadConfig("json", strings.NewReader(cfg))
 	if err != nil {
@@ -506,6 +519,7 @@ func startXrayInternal(cfg string) error {
 		return fmt.Errorf("start: %w", err)
 	}
 	instance = server
+	tunInboundTag = tunTag
 	return nil
 }
 
@@ -524,6 +538,7 @@ func stopXray() {
 		_ = instance.Close()
 		instance = nil
 	}
+	tunInboundTag = ""
 }
 
 // xrayRunning возвращает 1, если экземпляр запущен.
@@ -572,6 +587,116 @@ func coreMemStats() (ret *C.char) {
 		}
 	}()
 	return C.CString(memStatsJSON())
+}
+
+// coreTrafficStats возвращает JSON {"uplink":N,"downlink":N} — накопительный
+// трафик работающего туннеля в БАЙТАХ с момента старта (приложение само
+// считает дельту для скорости). Uplink — от устройства в сеть, downlink —
+// к устройству: считаем на TUN-инбаунде (единая точка входа всего
+// VPN-трафика, не зависит от outbound-структуры: балансиры/observatory/
+// direct-правила). Нет tun-инбаунда — сумма по всем inbound-счётчикам,
+// нет инбаундов — по outbound'ам. Инстанс не запущен / stats недоступны —
+// {"uplink":0,"downlink":0} без ошибки. Освобождается через freeString.
+//
+//export coreTrafficStats
+func coreTrafficStats() (ret *C.char) {
+	ret = nil
+	defer func() {
+		if r := recover(); r != nil {
+			logPanic("coreTrafficStats", r)
+			ret = nil
+		}
+	}()
+	return C.CString(trafficStatsJSON())
+}
+
+// trafficStatsJSON — {"uplink":N,"downlink":N} для coreTrafficStats.
+func trafficStatsJSON() string {
+	up, down := trafficTotals()
+	out, _ := json.Marshal(map[string]int64{"uplink": up, "downlink": down})
+	return string(out)
+}
+
+// trafficTotals — накопительные байты (uplink, downlink) работающего
+// инстанса Xray через stats-менеджер. Приоритет: счётчики TUN-инбаунда →
+// все inbound-счётчики → все outbound-счётчики.
+func trafficTotals() (uplink, downlink int64) {
+	mu.Lock()
+	inst, tunTag := instance, tunInboundTag
+	mu.Unlock()
+	if inst == nil {
+		return 0, 0
+	}
+	sm, ok := inst.GetFeature(featurestats.ManagerType()).(featurestats.Manager)
+	if !ok || sm == nil {
+		return 0, 0
+	}
+	if tunTag != "" {
+		upC := sm.GetCounter("inbound>>>" + tunTag + ">>>traffic>>>uplink")
+		downC := sm.GetCounter("inbound>>>" + tunTag + ">>>traffic>>>downlink")
+		if upC != nil || downC != nil {
+			// счётчики TUN-инбаунда живут с момента старта (ноль до
+			// первого трафика — это честный ноль, не «нет данных»)
+			if upC != nil {
+				uplink = upC.Value()
+			}
+			if downC != nil {
+				downlink = downC.Value()
+			}
+			return uplink, downlink
+		}
+		// счётчиков TUN-инбаунда нет (тег не совпал) — падаем в общий обход
+	}
+	// VisitCounters есть только у конкретного app/stats.Manager (в
+	// features-интерфейсе его нет)
+	mgr, ok := sm.(*stats.Manager)
+	if !ok {
+		return 0, 0
+	}
+	var inUp, inDown, outUp, outDown int64
+	haveInbound := false
+	const (
+		pfxInbound  = "inbound>>>"
+		pfxOutbound = "outbound>>>"
+		sfxUplink   = ">>>traffic>>>uplink"
+		sfxDownlink = ">>>traffic>>>downlink"
+	)
+	mgr.VisitCounters(func(name string, c featurestats.Counter) bool {
+		switch {
+		case strings.HasPrefix(name, pfxInbound):
+			if _, dir, ok := splitCounterTag(name[len(pfxInbound):]); ok {
+				haveInbound = true
+				if dir == "uplink" {
+					inUp += c.Value()
+				} else {
+					inDown += c.Value()
+				}
+			}
+		case strings.HasPrefix(name, pfxOutbound):
+			if _, dir, ok := splitCounterTag(name[len(pfxOutbound):]); ok {
+				if dir == "uplink" {
+					outUp += c.Value()
+				} else {
+					outDown += c.Value()
+				}
+			}
+		}
+		return true
+	})
+	if haveInbound {
+		return inUp, inDown
+	}
+	return outUp, outDown
+}
+
+// splitCounterTag — «tag>>>traffic>>>uplink|downlink» → (tag, направление).
+func splitCounterTag(s string) (tag, dir string, ok bool) {
+	const mid = ">>>traffic>>>"
+	i := strings.LastIndex(s, mid)
+	if i <= 0 || i+len(mid) >= len(s) {
+		return "", "", false
+	}
+	return s[:i], s[i+len(mid):], true
 }
 
 // freeString освобождает строку, возвращённую из Go.

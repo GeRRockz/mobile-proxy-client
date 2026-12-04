@@ -130,6 +130,7 @@ final class OpenFluxDetailModel: ObservableObject {
 
 struct OpenFluxDetailView: View {
     @EnvironmentObject private var vm: VM
+    @EnvironmentObject private var theme: ThemeSettings
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = OpenFluxDetailModel()
     @State private var showAuth = false
@@ -178,6 +179,8 @@ struct OpenFluxDetailView: View {
                 proxy: authSheetProxy,
                 scope: model.status?.captcha?.scope
             )
+            .environmentObject(vm)
+            .environmentObject(theme)
         }
     }
 
@@ -666,6 +669,7 @@ struct OpenFluxDetailView: View {
 
 private struct CarrierRow: View {
     @ObservedObject var model: OpenFluxDetailModel
+    @EnvironmentObject private var theme: ThemeSettings
     let carrier: OpenFluxCarrier
 
     private var retryKey: String { carrier.type ?? "" }
@@ -700,7 +704,7 @@ private struct CarrierRow: View {
                 if manuallyChosen {
                     Text("выбран вручную")
                         .font(.caption2)
-                        .foregroundStyle(Theme.accent)
+                        .foregroundStyle(theme.accentColor)
                 }
                 Text(OpenFluxDetailView.shortTime(carrier.updated) ?? "")
                     .font(.caption2)
@@ -780,7 +784,7 @@ private struct CarrierRow: View {
             } else {
                 Image(systemName: "arrow.clockwise")
                     .font(.caption)
-                    .foregroundStyle(Theme.accent)
+                    .foregroundStyle(theme.accentColor)
             }
         }
         .buttonStyle(.borderless)

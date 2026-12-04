@@ -7,6 +7,7 @@ import WebKit
 /// cookie Session_id в store WKWebView. «Готово» собирает все cookies
 /// yandex-доменов и отправляет их в туннель (POST /openflux/cookies).
 struct OpenFluxAuthSheet: View {
+    @EnvironmentObject private var theme: ThemeSettings
     let carrier: String
     let startURL: URL
     /// User-Agent из status.captcha: SmartCaptcha-кука привязана к UA ядра —
@@ -197,7 +198,7 @@ struct OpenFluxAuthSheet: View {
         VStack(spacing: 16) {
             Image(systemName: "tray.and.arrow.down.fill")
                 .font(.system(size: 40))
-                .foregroundStyle(Theme.accent)
+                .foregroundStyle(theme.accentColor)
             Text("Cookies сохранены — они будут переданы туннелю при следующем подключении")
                 .font(.subheadline)
                 .multilineTextAlignment(.center)

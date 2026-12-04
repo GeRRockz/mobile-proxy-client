@@ -3,8 +3,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Тестовый конфиг: tun-инбаунд, proxy outbound (tag содержит "proxy"),
@@ -541,5 +545,205 @@ func TestPrepareRUBalancer(t *testing.T) {
 	ruIP := rules2[3].(map[string]any)
 	if ruIP["balancerTag"] != "balance" {
 		t.Fatalf("ruProxy rule4 must use balancerTag balance, got %v", ruIP)
+	}
+}
+
+// TestInjectStatsConfig: конфиг без stats получает "stats":{} + флаги
+// policy.system (счётчики трафика для coreTrafficStats); существующие
+// stats/policy пользователя не затираются — только дополняются (явный
+// false уважается), не-объектные секции не трогаются, «уже включено»
+// возвращает исходный JSON байт-в-байт. Панельные секции
+// (balancers/observatory/routing/dns) не меняются.
+func TestInjectStatsConfig(t *testing.T) {
+	// базовый: stats нет → добавлен, флаги включены
+	out := injectStatsConfig(testConfig)
+	got := mustParse(t, out)
+	if st, ok := got["stats"].(map[string]any); !ok || st == nil {
+		t.Fatalf("stats section not injected: %s", out)
+	}
+	system, _ := got["policy"].(map[string]any)["system"].(map[string]any)
+	for _, flag := range statsSystemFlags {
+		if v, ok := system[flag].(bool); !ok || !v {
+			t.Fatalf("flag %s = %v, want true\n%s", flag, system[flag], out)
+		}
+	}
+	// панельные секции не тронуты (testConfig содержит observatory и пр.)
+	orig := mustParse(t, testConfig)
+	for _, key := range []string{"inbounds", "outbounds", "routing", "dns", "observatory", "burstObservatory"} {
+		if !reflect.DeepEqual(got[key], orig[key]) {
+			t.Errorf("section %s modified by stats injection:\n got %v\nwant %v", key, got[key], orig[key])
+		}
+	}
+
+	// свой policy: явный false уважается, отсутствующие флаги добавлены,
+	// levels и прочие ключи сохранены
+	panel := `{
+		"inbounds": [{"tag": "tun", "port": 0, "protocol": "tun"}],
+		"outbounds": [{"tag": "proxy", "protocol": "vless"}, {"tag": "direct", "protocol": "freedom"}],
+		"routing": {"balancers": [{"tag": "balance", "selector": ["proxy"]}]},
+		"policy": {"levels": {"0": {"handshake": 4}}, "system": {"statsInboundUplink": false, "statsOutboundUplink": true}}
+	}`
+	out2 := injectStatsConfig(panel)
+	got2 := mustParse(t, out2)
+	system2, _ := got2["policy"].(map[string]any)["system"].(map[string]any)
+	if v, _ := system2["statsInboundUplink"].(bool); v {
+		t.Errorf("explicit statsInboundUplink=false overwritten:\n%s", out2)
+	}
+	if v, _ := system2["statsOutboundUplink"].(bool); !v {
+		t.Errorf("user statsOutboundUplink=true lost:\n%s", out2)
+	}
+	if v, _ := system2["statsInboundDownlink"].(bool); !v {
+		t.Errorf("statsInboundDownlink not added:\n%s", out2)
+	}
+	if v, _ := system2["statsOutboundDownlink"].(bool); !v {
+		t.Errorf("statsOutboundDownlink not added:\n%s", out2)
+	}
+	levels, ok := got2["policy"].(map[string]any)["levels"].(map[string]any)
+	if !ok || len(levels) == 0 {
+		t.Errorf("policy.levels lost:\n%s", out2)
+	}
+	if _, ok := mustParse(t, panel)["routing"].(map[string]any)["balancers"]; ok {
+		if _, ok2 := got2["routing"].(map[string]any)["balancers"]; !ok2 {
+			t.Errorf("routing.balancers lost:\n%s", out2)
+		}
+	}
+
+	// уже всё включено — байт-в-байт
+	done := `{"stats":{},"policy":{"system":{"statsInboundUplink":true,"statsInboundDownlink":true,"statsOutboundUplink":true,"statsOutboundDownlink":true}},"outbounds":[{"tag":"a","protocol":"freedom"}]}`
+	if out3 := injectStatsConfig(done); out3 != done {
+		t.Errorf("fully-enabled config modified:\n%s", out3)
+	}
+
+	// не-объектные stats/policy/system: сами секции не заменяются, флаги
+	// не добавляются (допустимо лишь появление "stats":{}); переформат
+	// JSON возможен — сравниваем семантику
+	for _, tt := range []struct{ name, in string }{
+		{"StatsString", `{"stats":"nope","outbounds":[{"tag":"a","protocol":"freedom"}]}`},
+		{"PolicyString", `{"policy":"nope","outbounds":[{"tag":"a","protocol":"freedom"}]}`},
+		{"SystemString", `{"policy":{"system":"nope"},"outbounds":[{"tag":"a","protocol":"freedom"}]}`},
+	} {
+		got := mustParse(t, injectStatsConfig(tt.in))
+		want := mustParse(t, tt.in)
+		if v, present := want["stats"]; present {
+			if !reflect.DeepEqual(got["stats"], v) {
+				t.Errorf("%s: stats modified: %v", tt.name, got["stats"])
+			}
+		} else if !reflect.DeepEqual(got["stats"], map[string]any{}) {
+			t.Errorf("%s: stats = %v, want injected {}", tt.name, got["stats"])
+		}
+		if pol, present := want["policy"]; present {
+			if !reflect.DeepEqual(got["policy"], pol) {
+				t.Errorf("%s: policy modified: %v", tt.name, got["policy"])
+			}
+		} else if _, present := got["policy"]; present {
+			t.Errorf("%s: policy unexpectedly added", tt.name)
+		}
+		if !reflect.DeepEqual(got["outbounds"], want["outbounds"]) {
+			t.Errorf("%s: outbounds modified", tt.name)
+		}
+	}
+
+	// невалидный JSON — как есть
+	bad := `{"outbounds":`
+	if out5 := injectStatsConfig(bad); out5 != bad {
+		t.Errorf("invalid JSON modified:\n%s", out5)
+	}
+}
+
+// TestTrafficStatsEndToEnd: реальный инстанс Xray (dokodemo-инбаунд с тегом
+// tun — findTunInboundTag принимает dokodemo-door) + freedom: старт через
+// startXrayInternal инжектит stats; трафик через инбаунд растит счётчики
+// uplink/downlink; после стопа — нули.
+func TestTrafficStatsEndToEnd(t *testing.T) {
+	// echo-сервер — цель freedom-маршрута
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("echo listen: %v", err)
+	}
+	defer echo.Close()
+	echoPort := echo.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(c, c)
+				c.Close()
+			}()
+		}
+	}()
+
+	// свободный порт под dokodemo-инбаунд
+	dok, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("dokodemo port probe: %v", err)
+	}
+	dokPort := dok.Addr().(*net.TCPAddr).Port
+	dok.Close()
+
+	cfg := fmt.Sprintf(`{
+		"inbounds": [{"tag": "tun", "protocol": "dokodemo-door", "listen": "127.0.0.1", "port": %d, "settings": {"address": "127.0.0.1", "port": %d}}],
+		"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}]
+	}`, dokPort, echoPort)
+	if err := startXrayInternal(cfg); err != nil {
+		t.Fatalf("startXrayInternal: %v", err)
+	}
+	defer stopXray()
+
+	// до трафика — нули (инстанс поднялся, счётчики на нуле)
+	if up, down := trafficTotals(); up != 0 || down != 0 {
+		t.Fatalf("pre-traffic counters = (%d, %d), want zeros", up, down)
+	}
+
+	// трафик через инбаунд: N байт туда и обратно
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", dokPort))
+	if err != nil {
+		t.Fatalf("dial inbound: %v", err)
+	}
+	payload := make([]byte, 2048)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	echoBuf := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, echoBuf); err != nil {
+		t.Fatalf("read echo: %v", err)
+	}
+	conn.Close()
+
+	// счётчики выросли (обновление может добежать асинхронно — поллим)
+	deadline := time.Now().Add(10 * time.Second)
+	var up, down int64
+	for {
+		up, down = trafficTotals()
+		if up > 0 && down > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("counters not grown: up=%d down=%d", up, down)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if up < int64(len(payload)) || down < int64(len(payload)) {
+		t.Errorf("counters less than payload: up=%d down=%d (payload %d)", up, down, len(payload))
+	}
+
+	// JSON-формат экспорта
+	var stats map[string]int64
+	if err := json.Unmarshal([]byte(trafficStatsJSON()), &stats); err != nil {
+		t.Fatalf("trafficStatsJSON: %v", err)
+	}
+	if stats["uplink"] != up || stats["downlink"] != down {
+		t.Errorf("json %v != totals (%d, %d)", stats, up, down)
+	}
+
+	// после стопа — нули без ошибки
+	stopXray()
+	if up, down := trafficTotals(); up != 0 || down != 0 {
+		t.Fatalf("post-stop counters = (%d, %d), want zeros", up, down)
 	}
 }
