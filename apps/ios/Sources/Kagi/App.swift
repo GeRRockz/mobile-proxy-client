@@ -2004,6 +2004,14 @@ enum Theme {
     }
 }
 
+extension View {
+    /// Строка-карточка (настройки/OpenFlux): фон карточки, без разделителя
+    func cardRow() -> some View {
+        listRowBackground(Theme.cardBackground)
+            .listRowSeparator(.hidden)
+    }
+}
+
 // MARK: - Корень
 
 struct RootView: View {
@@ -3280,7 +3288,7 @@ struct SettingsView: View {
     }
 
     private static let pingPresets: [PingPreset] = [
-        PingPreset(name: "Google (gstatic)", url: "https://www.gstatic.com/generate_204"),
+        PingPreset(name: "Google", url: "https://www.gstatic.com/generate_204"),
         PingPreset(name: "Cloudflare", url: "https://cp.cloudflare.com/generate_204"),
         PingPreset(name: "Apple", url: "https://captive.apple.com/hotspot-detect.html"),
         PingPreset(name: "Microsoft", url: "http://www.msftconnecttest.com/connecttest.txt"),
@@ -3321,41 +3329,53 @@ struct SettingsView: View {
 
     /// Секция «Геобазы»: версия/дата/размеры, обновление, автообновление
     @ViewBuilder
-    private var geoSection: some View {        Section("Геобазы") {
+    private var geoSection: some View {
+        Section("Геобазы") {
             if !geo.appGroupAvailable {
-                Text("App Group недоступна при текущей подписи — списки загрузятся автоматически при подключении VPN")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                hint("App Group недоступна при текущей подписи — списки загрузятся автоматически при подключении VPN")
+                    .cardRow()
             } else {
                 let m = vm.geo.current
                 if let m {
                     LabeledContent("Версия", value: m.releaseTag)
+                        .cardRow()
                     LabeledContent("Обновлено", value: m.downloadedAt.formatted(date: .abbreviated, time: .shortened))
+                        .cardRow()
                     ForEach(m.files.sorted(by: { $0.key < $1.key }), id: \.key) { name, meta in
                         LabeledContent(name, value: "\(meta.size) байт")
+                            .cardRow()
                     }
                 } else if vm.routingDNS.needsGeoData {
                     Text("Списки не загружены")
                         .foregroundStyle(.red)
+                        .cardRow()
                 } else {
                     Text("Геобазы не загружены")
                         .foregroundStyle(.secondary)
+                        .cardRow()
                 }
                 if case .downloading = vm.geo.state {
                     ProgressView("Загрузка списков…")
                         .progressViewStyle(.linear)
+                        .cardRow()
                 } else {
                     Button("Обновить списки") { vm.geo.refresh() }
+                        .cardRow()
                 }
                 if case .error(let msg) = vm.geo.state {
                     Text(msg)
                         .font(.caption)
                         .foregroundStyle(.red)
+                        .cardRow()
                 }
-                Toggle("Автообновление", isOn: $vm.routingDNS.geoAutoUpdate)
+                settingRow("globe.desk") {
+                    Toggle("Автообновление", isOn: $vm.routingDNS.geoAutoUpdate)
+                }
+                .cardRow()
                 if vm.routingDNS.geoAutoUpdate {
                     Stepper("Интервал: \(vm.routingDNS.geoUpdateIntervalDays) дн.",
                             value: $vm.routingDNS.geoUpdateIntervalDays, in: 1...90)
+                        .cardRow()
                 }
             }
         }
@@ -3370,15 +3390,20 @@ struct SettingsView: View {
     /// расширения (обход без App Group; VPN должен быть активен).
     private var diagnosticsSection: some View {
         Section("Диагностика") {
-            Button("Журнал туннеля") {
-                showTunnelLog(title: "Журнал туннеля", kind: .current)
+            settingRow("doc.text") {
+                Button("Журнал туннеля") {
+                    showTunnelLog(title: "Журнал туннеля", kind: .current)
+                }
             }
-            Button("Журнал туннеля (предыдущий запуск)") {
-                showTunnelLog(title: "Журнал (предыдущий запуск)", kind: .previous)
+            .cardRow()
+            settingRow("clock.arrow.circlepath") {
+                Button("Журнал (предыдущий запуск)") {
+                    showTunnelLog(title: "Журнал (предыдущий запуск)", kind: .previous)
+                }
             }
-            Text("Stderr процесса расширения: паники ядра со стеком и маркеры запуска/перезапуска. Доступен при включённом VPN или из App Group")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            .cardRow()
+            hint("Stderr процесса расширения: паники ядра со стеком и маркеры запуска/перезапуска. Доступен при включённом VPN или из App Group")
+                .cardRow()
         }
     }
 
@@ -3393,6 +3418,27 @@ struct SettingsView: View {
                 text: text ?? "Журнал недоступен: VPN не запущен"
             )
         }
+    }
+
+    /// Строка-карточка настроек: иконка в акценте + контент
+    private func settingRow<Content: View>(
+        _ icon: String,
+        @ViewBuilder _ content: () -> Content
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.caption)
+                .foregroundStyle(theme.accentColor)
+                .frame(width: 24)
+            content()
+        }
+    }
+
+    /// Серые пояснения внутри карточек
+    private func hint(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
     }
 
     var body: some View {
@@ -3416,30 +3462,91 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    .cardRow()
+                }
+                Section("Подписки") {
+                    settingRow("arrow.clockwise") {
+                        Toggle("Обновлять подписки при открытии", isOn: $vm.autoUpdateSubs)
+                    }
+                    .cardRow()
+                    hint("Устаревшие подписки (старше интервала из profile-update-interval) обновляются автоматически")
+                        .cardRow()
+                    settingRow("iphone.and.arrow.forward") {
+                        Toggle("Отправлять HWID панели", isOn: $vm.sendHWID)
+                    }
+                    .cardRow()
+                    hint("Идентификатор устройства нужен для лимита устройств на некоторых панелях; может скрывать описания хостов. Обновите подписку после изменения")
+                        .cardRow()
+                    settingRow("globe") {
+                        Picker("User-Agent подписок", selection: $subUAPreset) {
+                            ForEach(Self.subUAPresets, id: \.self) { preset in
+                                Text(preset).tag(Optional(preset))
+                            }
+                            Text("Свой вариант").tag(String?.none)
+                        }
+                        .pickerStyle(.menu)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .onChange(of: subUAPreset) { _, newValue in
+                            if let newValue {
+                                vm.subUserAgent = newValue
+                            }
+                        }
+                    }
+                    .cardRow()
+                    .onAppear {
+                        if subUAPreset == nil, Self.subUAPresets.contains(vm.subUserAgent) {
+                            subUAPreset = vm.subUserAgent
+                        }
+                    }
+                    if subUAPreset == nil {
+                        TextField("User-Agent", text: $vm.subUserAgent)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .font(.system(.footnote, design: .monospaced))
+                            .cardRow()
+                    }
+                    hint("Панели отдают формат подписки по UA; Happ обычно даёт полный формат с описаниями. Обновите подписку после изменения")
+                        .cardRow()
+                }
+                Section("Подключение") {
+                    settingRow("arrow.triangle.2.circlepath") {
+                        Toggle("Автопереподключение", isOn: $vm.autoReconnect)
+                    }
+                    .cardRow()
+                    hint("Система будет автоматически поднимать VPN при обрыве")
+                        .cardRow()
                 }
                 Section("Проверка серверов") {
-                    Picker("Режим проверки", selection: $vm.pingMode) {
-                        Text("Через ядро (точный)").tag("core")
-                        Text("TCPing (быстрый)").tag("tcp")
-                    }
-                    .pickerStyle(.menu)
-                    if vm.pingMode == "tcp" {
-                        Text("TCPing измеряет только время отклика порта; Hysteria2 всегда проверяется через ядро")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Picker("URL проверки", selection: $selectedPreset) {
-                        ForEach(presets) { preset in
-                            Text(preset.name).tag(Optional(preset.url))
+                    settingRow("antenna.radiowaves.left.and.right") {
+                        Picker("Режим проверки", selection: $vm.pingMode) {
+                            Text("Через ядро").tag("core")
+                            Text("TCPing").tag("tcp")
                         }
-                        Text("Свой вариант").tag(String?.none)
+                        .pickerStyle(.menu)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                     }
-                    .pickerStyle(.menu)
-                    .onChange(of: selectedPreset) { _, newValue in
-                        if let newValue {
-                            vm.pingTestURL = newValue
+                    .cardRow()
+                    hint("Через ядро — точный замер; TCPing — только отклик TCP-порта (Hysteria2 всегда через ядро)")
+                        .cardRow()
+                    settingRow("link") {
+                        Picker("URL проверки", selection: $selectedPreset) {
+                            ForEach(presets) { preset in
+                                Text(preset.name).tag(Optional(preset.url))
+                            }
+                            Text("Свой вариант").tag(String?.none)
+                        }
+                        .pickerStyle(.menu)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .onChange(of: selectedPreset) { _, newValue in
+                            if let newValue {
+                                vm.pingTestURL = newValue
+                            }
                         }
                     }
+                    .cardRow()
                     .onAppear {
                         // Пресет «Из подписки» недоступен в init() (нет vm) —
                         // синхронизируем выбор, если сохранённый URL совпал с ним
@@ -3453,100 +3560,77 @@ struct SettingsView: View {
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
                             .font(.system(.footnote, design: .monospaced))
+                            .cardRow()
                     }
-                    Text("Через этот URL измеряется задержка до серверов")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Section {
-                    Toggle("Автопереподключение", isOn: $vm.autoReconnect)
-                    Text("Система будет автоматически поднимать VPN при обрыве")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Toggle("Обновлять подписки при открытии", isOn: $vm.autoUpdateSubs)
-                    Text("Устаревшие подписки (старше интервала из profile-update-interval) обновляются автоматически")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Toggle("Отправлять HWID панели", isOn: $vm.sendHWID)
-                    Text("Идентификатор устройства нужен для лимита устройств на некоторых панелях; может скрывать описания хостов. Обновите подписку после изменения")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Picker("User-Agent подписок", selection: $subUAPreset) {
-                        ForEach(Self.subUAPresets, id: \.self) { preset in
-                            Text(preset).tag(Optional(preset))
-                        }
-                        Text("Свой вариант").tag(String?.none)
-                    }
-                    .pickerStyle(.menu)
-                    .onChange(of: subUAPreset) { _, newValue in
-                        if let newValue {
-                            vm.subUserAgent = newValue
-                        }
-                    }
-                    .onAppear {
-                        if subUAPreset == nil, Self.subUAPresets.contains(vm.subUserAgent) {
-                            subUAPreset = vm.subUserAgent
-                        }
-                    }
-                    if subUAPreset == nil {
-                        TextField("User-Agent", text: $vm.subUserAgent)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .font(.system(.footnote, design: .monospaced))
-                    }
-                    Text("Панели отдают формат подписки по UA; Happ обычно даёт полный формат с описаниями. Обновите подписку после изменения")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    hint("Через этот URL измеряется задержка до серверов")
+                        .cardRow()
                 }
                 Section("Маршрутизация") {
-                    Picker("Маршрутизация", selection: $vm.routingDNS.mode) {
-                        Text("Как в конфиге панели").tag("panel")
-                        Text("Всё через VPN").tag("globalProxy")
-                        Text("RU напрямую, остальное через VPN").tag("ruDirect")
-                        Text("RU через VPN, остальное напрямую").tag("ruProxy")
+                    settingRow("route") {
+                        Picker("Маршрутизация", selection: $vm.routingDNS.mode) {
+                            Text("Как в конфиге панели").tag("panel")
+                            Text("Всё через VPN").tag("globalProxy")
+                            Text("RU напрямую").tag("ruDirect")
+                            Text("RU через VPN").tag("ruProxy")
+                        }
+                        .pickerStyle(.menu)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                     }
-                    .pickerStyle(.menu)
-                    Text("Применяется при следующем подключении")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    .cardRow()
+                    hint("«RU напрямую» — российские ресурсы без VPN, остальное через VPN; «RU через VPN» — наоборот")
+                        .cardRow()
+                    hint("Применяется при следующем подключении")
+                        .cardRow()
                 }
                 if vm.routingDNS.mode != "panel" {
                     Section("DNS") {
-                        Picker("Сервер DNS", selection: $vm.routingDNS.remoteDNSPreset) {
-                            ForEach(RoutingDNSPreset.allCases, id: \.rawValue) { preset in
-                                Text(preset.displayName).tag(preset.rawValue)
+                        settingRow("dot.radiowaves.left.and.right") {
+                            Picker("Сервер DNS", selection: $vm.routingDNS.remoteDNSPreset) {
+                                ForEach(RoutingDNSPreset.allCases, id: \.rawValue) { preset in
+                                    Text(preset.displayName).tag(preset.rawValue)
+                                }
                             }
+                            .pickerStyle(.menu)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                         }
-                        .pickerStyle(.menu)
+                        .cardRow()
                         if vm.routingDNS.remoteDNSPreset == "custom" {
                             TextField("Адрес DNS", text: $vm.routingDNS.customDNSAddress)
                                 .keyboardType(.URL)
                                 .autocapitalization(.none)
                                 .disableAutocorrection(true)
                                 .font(.system(.footnote, design: .monospaced))
+                                .cardRow()
                             if vm.routingDNS.customDNSAddress.trimmingCharacters(in: .whitespaces).isEmpty {
                                 Text("Укажите адрес: IP (9.9.9.9) или DoH/DoT URL")
                                     .font(.caption)
                                     .foregroundStyle(.red)
+                                    .cardRow()
                             } else {
-                                Text("IP (9.9.9.9) или DoH/DoT URL")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                hint("IP (9.9.9.9) или DoH/DoT URL")
+                                    .cardRow()
                             }
                         }
-                        Toggle("Раздельный DNS (RU → Яндекс)", isOn: $vm.routingDNS.splitDNS)
-                        Text("RU-домены резолвятся через 77.88.8.8, остальные — через выбранный сервер")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        settingRow("arrow.l.r") {
+                            Toggle("Раздельный DNS (RU → Яндекс)", isOn: $vm.routingDNS.splitDNS)
+                        }
+                        .cardRow()
+                        hint("RU-домены резолвятся через 77.88.8.8, остальные — через выбранный сервер")
+                            .cardRow()
                     }
                 }
                 geoSection
                 diagnosticsSection
                 Section("О приложении") {
                     LabeledContent("Версия", value: "0.1 (прототип)")
+                        .cardRow()
                     LabeledContent("Ядро", value: "Xray-core")
+                        .cardRow()
                 }
             }
+            .listSectionSpacing(8)
             .navigationTitle("Настройки")
             .sheet(item: $tunnelLog) { payload in
                 TunnelLogSheet(payload: payload)

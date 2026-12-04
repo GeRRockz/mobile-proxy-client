@@ -341,6 +341,8 @@ struct OpenFluxDetailView: View {
             exitIPSection
             logSection
         }
+        .listRowBackground(Theme.cardBackground)
+        .listSectionSpacing(8)
     }
 
     private var parkedBanner: some View {
@@ -370,6 +372,8 @@ struct OpenFluxDetailView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+        .listRowBackground(Theme.transitioning.opacity(0.08))
+        .listRowSeparator(.hidden)
     }
 
     private var stateSection: some View {
@@ -447,6 +451,9 @@ struct OpenFluxDetailView: View {
             Text("⇄ — сделать активным · ⟳ — разбудить резерв")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 0, trailing: 16))
             if let carriers = model.status?.carriers, !carriers.isEmpty {
                 ForEach(carriers) { carrier in
                     CarrierRow(model: model, carrier: carrier)
@@ -551,6 +558,8 @@ struct OpenFluxDetailView: View {
         } header: {
             Text("Требуется проверка")
         }
+        .listRowBackground(Color.orange.opacity(0.08))
+        .listRowSeparator(.hidden)
     }
 
     private var exitIPValue: String {

@@ -9,8 +9,8 @@ enum RoutingDNSPreset: String, CaseIterable, Codable {
 
     var displayName: String {
         switch self {
-        case .cloudflare: return "Cloudflare (1.1.1.1)"
-        case .google: return "Google (dns.google)"
+        case .cloudflare: return "Cloudflare"
+        case .google: return "Google"
         case .adguard: return "AdGuard"
         case .custom: return "Свой сервер"
         }
