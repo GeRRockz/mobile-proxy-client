@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -143,6 +144,99 @@ func TestMaybeInjectIPv6BlockFlagGate(t *testing.T) {
 	}
 	if rules := cfg["routing"].(map[string]any)["rules"].([]any); len(rules) != 1 {
 		t.Fatalf("flag on: rule must be injected")
+	}
+}
+
+// TestMaybeAllowIPv6DNS: флаг блокировки ВЫКЛ (v6 разрешён) — queryStrategy
+// "UseIPv4" -> "UseIP" на верхнем уровне dns и в servers[]; другие значения
+// и отсутствия не тронуты; dns-секции нет — no-op.
+func TestMaybeAllowIPv6DNS(t *testing.T) {
+	resetIPv6BlockFlag(t)
+	setIPv6Block(0)
+
+	cfg := mustParse(t, `{
+  "dns": {"queryStrategy": "UseIPv4", "servers": [
+    {"address": "77.88.8.8", "queryStrategy": "UseIPv4", "skipFallback": true},
+    {"address": "https://1.1.1.1/dns-query", "queryStrategy": "UseIPv6"},
+    {"address": "9.9.9.9"},
+    "1.1.1.1"
+  ]}
+}`)
+	if !maybeAllowIPv6DNS(cfg) {
+		t.Fatalf("flag off: UseIPv4 must be replaced")
+	}
+	dns := cfg["dns"].(map[string]any)
+	if dns["queryStrategy"] != "UseIP" {
+		t.Fatalf("top queryStrategy must be UseIP, got %v", dns["queryStrategy"])
+	}
+	servers := dns["servers"].([]any)
+	if s := servers[0].(map[string]any); s["queryStrategy"] != "UseIP" || s["skipFallback"] != true {
+		t.Fatalf("server[0] must be UseIP, skipFallback kept: %v", s)
+	}
+	if s := servers[1].(map[string]any); s["queryStrategy"] != "UseIPv6" {
+		t.Fatalf("server[1] UseIPv6 must stay: %v", s)
+	}
+	s2 := servers[2].(map[string]any)
+	if _, ok := s2["queryStrategy"]; ok {
+		t.Fatalf("server[2] without queryStrategy must stay without: %v", s2)
+	}
+	// идемпотентность
+	if maybeAllowIPv6DNS(cfg) {
+		t.Fatalf("second call must be a no-op")
+	}
+
+	// dns-секции нет — no-op
+	noDNS := mustParse(t, `{"outbounds": [{"tag": "proxy", "protocol": "freedom"}]}`)
+	if maybeAllowIPv6DNS(noDNS) {
+		t.Fatalf("config without dns must not change")
+	}
+}
+
+// TestMaybeAllowIPv6DNSFlagOn: флаг блокировки ВКЛ (v6 блокируется) —
+// конфиг не меняется (UseIPv4 остаётся: часть режима «всё в IPv4»).
+func TestMaybeAllowIPv6DNSFlagOn(t *testing.T) {
+	resetIPv6BlockFlag(t)
+	setIPv6Block(1)
+
+	in := `{"dns": {"queryStrategy": "UseIPv4", "servers": [{"address": "1.1.1.1", "queryStrategy": "UseIPv4"}]}}`
+	cfg := mustParse(t, in)
+	if maybeAllowIPv6DNS(cfg) {
+		t.Fatalf("flag on: config must not change")
+	}
+	// семантика не изменилась
+	again := mustParse(t, in)
+	if !reflect.DeepEqual(cfg["dns"], again["dns"]) {
+		t.Fatalf("dns must be untouched:\n got %v\nwant %v", cfg["dns"], again["dns"])
+	}
+}
+
+// TestMaybeAllowIPv6DNSLoadable: конфиг с UseIP (top + servers) принимается
+// реальным ядром (LoadConfig + core.New).
+func TestMaybeAllowIPv6DNSLoadable(t *testing.T) {
+	resetIPv6BlockFlag(t)
+	setIPv6Block(0)
+
+	base := `{
+  "inbounds": [{"tag": "tun", "port": 0, "protocol": "tun", "settings": {"mtu": 1500}}],
+  "outbounds": [{"tag": "proxy", "protocol": "freedom"}, {"tag": "direct", "protocol": "freedom"}],
+  "dns": {"queryStrategy": "UseIPv4", "servers": [
+    {"address": "77.88.8.8", "queryStrategy": "UseIPv4", "skipFallback": true},
+    {"address": "https://1.1.1.1/dns-query"}
+  ]},
+  "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}]}
+}`
+	cfg := mustParse(t, base)
+	if !maybeAllowIPv6DNS(cfg) {
+		t.Fatalf("UseIPv4 must be replaced")
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if inst, err := loadXrayInstance(string(raw)); err != nil {
+		t.Fatalf("config with UseIP must load on 26.9.9: %v", err)
+	} else {
+		_ = inst.Close()
 	}
 }
 

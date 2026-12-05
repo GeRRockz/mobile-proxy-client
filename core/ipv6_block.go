@@ -79,6 +79,45 @@ func injectIPv6BlockRule(cfg map[string]any) bool {
 	return changed
 }
 
+// maybeAllowIPv6DNS — DNS-часть режима IPv6: при ВЫКЛЮЧЕННОЙ блокировке
+// (v6 разрешён) заменяет queryStrategy "UseIPv4" -> "UseIP" в cfg["dns"] —
+// на верхнем уровне dns-секции и в каждом элементе dns.servers[] (только
+// значение ровно "UseIPv4"; "UseIPv6"/отсутствие — не трогаем). Без AAAA
+// (UseIPv4 фильтрует их) браузер не пытается v6 и транспорт простаивает —
+// test-ipv6.com не видел v6 через туннель именно из-за этого. Работает по
+// финальному конфигу (после prepareXrayConfig/normalizeConfig): покрывает
+// queryStrategy из managedDNS (transformXrayConfig) и dns-секции панелей,
+// включая fedarisha-passthrough. При ВКЛЮЧЁННОЙ блокировке — no-op: там
+// UseIPv4 как раз желателен, это часть режима «всё в IPv4» (v6 не
+// резолвится вовсе, blackhole-правило туннеля не нужно). Вызывается в
+// startXrayInternal в changed-цепочке инъекций. Возвращает true, если
+// конфиг изменён.
+func maybeAllowIPv6DNS(cfg map[string]any) bool {
+	if ipv6BlockFlag.Load() {
+		return false
+	}
+	dns, _ := cfg["dns"].(map[string]any)
+	if dns == nil {
+		return false
+	}
+	changed := false
+	if dns["queryStrategy"] == "UseIPv4" {
+		dns["queryStrategy"] = "UseIP"
+		changed = true
+	}
+	if servers, ok := dns["servers"].([]any); ok {
+		for _, sAny := range servers {
+			if s, ok := sAny.(map[string]any); ok {
+				if s["queryStrategy"] == "UseIPv4" {
+					s["queryStrategy"] = "UseIP"
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
 // hasIPv6BlockRule — есть ли уже наше правило (ip ::/0 -> kagi-v6-block).
 func hasIPv6BlockRule(rules []any) bool {
 	for _, rAny := range rules {

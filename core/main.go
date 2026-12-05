@@ -545,6 +545,9 @@ func startXrayInternal(cfg string) error {
 		if maybeInjectIPv6Block(parsed) {
 			changed = true
 		}
+		if maybeAllowIPv6DNS(parsed) {
+			changed = true
+		}
 		if changed {
 			if raw, err := json.Marshal(parsed); err == nil {
 				cfg = string(raw)
