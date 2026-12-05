@@ -195,7 +195,7 @@ func pingOne(configJSON, testURL string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	config, err := core.LoadConfig("json", strings.NewReader(normalizeXHTTP(string(raw))))
+	config, err := core.LoadConfig("json", strings.NewReader(normalizeConfig(string(raw))))
 	if err != nil {
 		return 0, err
 	}
@@ -482,7 +482,7 @@ func startXray(configJSON *C.char) (ret *C.char) {
 	// Мягкий лимит памяти (см. applyCoreMemLimits)
 	applyCoreMemLimits()
 
-	if err := startXrayInternal(normalizeXHTTP(C.GoString(configJSON))); err != nil {
+	if err := startXrayInternal(normalizeConfig(C.GoString(configJSON))); err != nil {
 		return C.CString(err.Error())
 	}
 	return nil
@@ -505,7 +505,7 @@ func redirectStdoutToStderr() {
 }
 
 // startXrayInternal запускает экземпляр Xray из JSON-конфига cfg
-// (cfg должен быть уже нормализован через normalizeXHTTP).
+// (cfg должен быть уже нормализован через normalizeConfig).
 // startXray и startNaiveTunnel / startMieruTunnel (naive.go / mieru.go)
 // пользуются одной точкой входа. Перед загрузкой включает счётчики
 // трафика (injectStatsConfig) для coreTrafficStats — для всех режимов;

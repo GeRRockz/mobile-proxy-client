@@ -30,11 +30,14 @@ func fedarishaTestConfig(settings string) string {
 // startXrayInternal (core.LoadConfig + core.New). Start намеренно опущен:
 // старт поднимает TUN-интерфейс и ленивую S3-сессию, для валидации конфига
 // они не нужны. Валидация fedarisha происходит при сборке outbound'а
-// (NewClient -> buildStorage) на этапе core.New; сеть не трогается — в
-// клиентском режиме Init S3-хранилища пропускает HeadBucket
-// (SkipBucketCheck).
+// (NewClient -> buildStorage) на этапе core.New. В этой версии пина
+// (26.9.9) S3-Init выполняет HeadBucket уже при core.New и ходит в сеть,
+// поэтому тесты БЕЗ сети используют local-хранилище; для S3 проверяются
+// только ошибки валидации, возникающие до Init (тип хранилища, bucket),
+// и ошибка пустых кредов (aws-sdk падает на получении credentials ДО
+// сетевого запроса).
 func loadFedarishaInstance(configJSON string) error {
-	config, err := core.LoadConfig("json", strings.NewReader(normalizeXHTTP(configJSON)))
+	config, err := core.LoadConfig("json", strings.NewReader(normalizeConfig(configJSON)))
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
@@ -46,8 +49,13 @@ func loadFedarishaInstance(configJSON string) error {
 }
 
 func TestFedarishaValidConfig(t *testing.T) {
-	if err := loadFedarishaInstance(fedarishaTestConfig(fedarishaValidSettings)); err != nil {
-		t.Fatalf("валидный fedarisha-конфиг (tun-inbound + s3-storage): %v", err)
+	// Валидность сборки проверяем на local-хранилище: цель теста — что
+	// конфиг собирается (tun-inbound + outbound), а не S3; Init local =
+	// MkdirAll, сети нет.
+	cfg := fedarishaTestConfig(fmt.Sprintf(
+		`"storage":{"type":"local","localDir":%q},"tuning":{"idleTimeoutSec":300}`, t.TempDir()))
+	if err := loadFedarishaInstance(cfg); err != nil {
+		t.Fatalf("валидный fedarisha-конфиг (tun-inbound + local-storage): %v", err)
 	}
 }
 
@@ -168,15 +176,25 @@ func TestFedarishaEndpointOf(t *testing.T) {
 	}
 }
 
-// НЕ проверяются — S3-клиент создаётся со статическими кредами как есть, и
-// ошибка всплывает только в рантайме при первом запросе к хранилищу.
-// Swift-валидация импорта (ShareLinkParser.validateFedarishaConfig) поэтому
-// строже ядра и не пропускает конфиг с пустыми ключами.
-func TestFedarishaMissingCredentialsAllowed(t *testing.T) {
+// Поведение 26.9.9, зафиксированное тестом: пустые accessKey/secretKey
+// отвергаются уже при core.New — S3-Init делает HeadBucket, aws-sdk падает
+// на получении credentials («static credentials are empty») до сетевого
+// запроса. Ошибка идёт через обёртку fedarisha («failed to configure
+// storage backend») — понятная и без утечки значений (пустых) ключей.
+// (На main-ветке форка конфиг без ключей собирался — проверка была только
+// в рантайме; после пина на release/v26.9.9-fed.2 поведение строже.)
+func TestFedarishaMissingCredentialsRejected(t *testing.T) {
 	cfg := fedarishaTestConfig(strings.Replace(
 		fedarishaValidSettings, `,"accessKey":"AK-placeholder","secretKey":"SK-placeholder"`, "", 1))
-	if err := loadFedarishaInstance(cfg); err != nil {
-		t.Fatalf("форк допускает конфиг без ключей (проверка только в рантайме): %v", err)
+	err := loadFedarishaInstance(cfg)
+	if err == nil {
+		t.Fatal("конфиг с пустыми ключами должен падать при core.New (HeadBucket при Init)")
+	}
+	if !strings.Contains(err.Error(), "failed to configure storage backend") {
+		t.Fatalf("ошибка должна идти через обёртку fedarisha: %v", err)
+	}
+	if !strings.Contains(err.Error(), "credentials") {
+		t.Fatalf("ошибка должна упоминать credentials: %v", err)
 	}
 }
 
