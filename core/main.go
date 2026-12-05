@@ -579,13 +579,16 @@ func startXrayInternal(cfg string) error {
 }
 
 // trafficStatsDiagLoop — диагностический лог фактического состояния
-// счётчиков трафика в stderr (журнал туннеля) через ~5с и ~30с после
-// старта: какие счётчики существуют/растут (устройство: /traffic отдавал
-// нули при трафике — proxy/tun не инкрементит inbound-счётчики).
+// счётчиков трафика и памяти в stderr (журнал туннеля) через ~5с, ~30с и
+// ~120с после старта: какие счётчики существуют/растут (устройство:
+// /traffic отдавал нули при трафике — proxy/tun не инкрементит
+// inbound-счётчики); mem-stats — наблюдение за ростом памяти в soak-тестах
+// (лимиты/GC не меняются, только наблюдаемость; WARN при alloc > 32МБ —
+// близко к рабочему лимиту 40МБ и jetsam-порогу NE ~50МБ).
 // Гнерационная защита: логируем, только пока переданный инстанс ещё
 // текущий.
 func trafficStatsDiagLoop(inst *core.Instance) {
-	for _, delay := range []time.Duration{5 * time.Second, 25 * time.Second} {
+	for _, delay := range []time.Duration{5 * time.Second, 25 * time.Second, 90 * time.Second} {
 		time.Sleep(delay)
 		mu.Lock()
 		cur := instance
@@ -597,7 +600,29 @@ func trafficStatsDiagLoop(inst *core.Instance) {
 		fmt.Fprintf(os.Stderr,
 			"traffic-stats: instance=%v tunTag=%s counters=%d in=%d out=%d u=%d d=%d source=%s names=%v\n",
 			s.instance, s.tunTag, s.counters, s.inboundN, s.outboundN, s.uplink, s.downlink, s.source, s.names)
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		fmt.Fprintln(os.Stderr, memStatsDiagLine(&m, runtime.NumGoroutine()))
 	}
+}
+
+// memWarnAlloc — порог предупреждения Alloc (при рабочем лимите
+// debug.SetMemoryLimit(40МБ) и jetsam-пороге Network Extension ~50МБ).
+const memWarnAlloc = 32 << 20
+
+// memStatsDiagLine — компактная строка памяти для периодического лога:
+// "mem-stats: alloc=12.3MB sys=45.6MB gc=7 goroutines=123" (+ " WARN:
+// alloc above 32MB" при Alloc > memWarnAlloc). Чистая функция — для
+// юнит-теста форматирования. Не дублирует coreMemStats (разовый export
+// по запросу Swift) — это периодический soak-лог.
+func memStatsDiagLine(m *runtime.MemStats, goroutines int) string {
+	mb := func(v uint64) float64 { return float64(v) / (1 << 20) }
+	line := fmt.Sprintf("mem-stats: alloc=%.1fMB sys=%.1fMB gc=%d goroutines=%d",
+		mb(m.Alloc), mb(m.Sys), m.NumGC, goroutines)
+	if m.Alloc > memWarnAlloc {
+		line += " WARN: alloc above 32MB"
+	}
+	return line
 }
 
 // xrayOutboundTagsOf — теги outbound'ов конфига (порядок сохранён).
