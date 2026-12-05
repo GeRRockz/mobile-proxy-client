@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 )
 
@@ -165,18 +166,73 @@ func TestNormalizeConfigChain(t *testing.T) {
 		t.Fatalf("normalizeConfig must apply outbound normalization:\n%s", out)
 	}
 
-	// vnext-конфиг со старыми xhttp-ключами: xhttp-переименование работает,
+	// vnext-конфиг с устаревшими xhttp-ключами (имена ядер 26.11+):
+	// переименование sessionPlacement->sessionIDPlacement работает,
 	// outbound не меняется
-	inX := `{"outbounds": [{"tag": "p", "protocol": "vless", "settings": {"vnext": [{"address": "a.example", "port": 443, "users": [{"id": "uuid-1"}]}]}, "streamSettings": {"network": "xhttp", "xhttpSettings": {"extra": {"sessionIDPlacement": "random"}}}}]}`
+	inX := `{"outbounds": [{"tag": "p", "protocol": "vless", "settings": {"vnext": [{"address": "a.example", "port": 443, "users": [{"id": "uuid-1"}]}]}, "streamSettings": {"network": "xhttp", "xhttpSettings": {"extra": {"sessionPlacement": "random"}}}}]}`
 	outX := normalizeConfig(inX)
 	cfgX := mustParse(t, outX)
 	xhttp := cfgX["outbounds"].([]any)[0].(map[string]any)["streamSettings"].(map[string]any)["xhttpSettings"].(map[string]any)
 	extra := xhttp["extra"].(map[string]any)
-	if _, ok := extra["sessionPlacement"]; !ok {
+	if extra["sessionIDPlacement"] != "random" {
 		t.Fatalf("xhttp key rename must be applied:\n%s", outX)
 	}
-	if _, ok := extra["sessionIDPlacement"]; ok {
+	if _, ok := extra["sessionPlacement"]; ok {
 		t.Fatalf("old xhttp key must be removed:\n%s", outX)
+	}
+}
+
+// TestNormalizeXHTTP: направление переименования привязано к пину 26.9.9 —
+// канонические имена sessionIDPlacement/sessionIDKey; устаревшие
+// sessionPlacement/sessionKey (ядра 26.11+) переименовываются в
+// канонические, канонические не трогаются.
+func TestNormalizeXHTTP(t *testing.T) {
+	extraCfg := func(extra string) string {
+		return fmt.Sprintf(`{"outbounds": [{"tag": "p", "protocol": "vless", "settings": {"vnext": [{"address": "a.example", "port": 443, "users": [{"id": "uuid-1"}]}]}, "streamSettings": {"network": "xhttp", "xhttpSettings": {"extra": %s}}}]}`, extra)
+	}
+
+	// канонические ключи (конфиг «Белый интернет»: sessionIDKey и др.) —
+	// байт-в-байт
+	canonical := extraCfg(`{"sessionIDPlacement": "random", "sessionIDKey": "sid", "seqKey": "q", "xPaddingKey": "p"}`)
+	if out := normalizeXHTTP(canonical); out != canonical {
+		t.Fatalf("canonical xhttp keys must be unchanged:\n%s", out)
+	}
+
+	// устаревшие ключи -> канонические (значение переносится, старое
+	// удаляется)
+	out := normalizeXHTTP(extraCfg(`{"sessionKey": "sid", "sessionPlacement": "random"}`))
+	extra := mustParse(t, out)["outbounds"].([]any)[0].(map[string]any)["streamSettings"].(map[string]any)["xhttpSettings"].(map[string]any)["extra"].(map[string]any)
+	if extra["sessionIDKey"] != "sid" || extra["sessionIDPlacement"] != "random" {
+		t.Fatalf("old xhttp keys must be renamed to canonical: %v", extra)
+	}
+	if _, ok := extra["sessionKey"]; ok {
+		t.Fatalf("sessionKey must be removed: %v", extra)
+	}
+	if _, ok := extra["sessionPlacement"]; ok {
+		t.Fatalf("sessionPlacement must be removed: %v", extra)
+	}
+
+	// оба ключа — остаётся канонический, старый просто удаляется
+	out = normalizeXHTTP(extraCfg(`{"sessionKey": "old", "sessionIDKey": "new"}`))
+	extra = mustParse(t, out)["outbounds"].([]any)[0].(map[string]any)["streamSettings"].(map[string]any)["xhttpSettings"].(map[string]any)["extra"].(map[string]any)
+	if extra["sessionIDKey"] != "new" {
+		t.Fatalf("canonical sessionIDKey must win: %v", extra)
+	}
+	if _, ok := extra["sessionKey"]; ok {
+		t.Fatalf("old sessionKey must be dropped: %v", extra)
+	}
+
+	// без extra / без xhttpSettings / без streamSettings / невалидный JSON —
+	// не тронуты
+	for _, in := range []string{
+		`{"outbounds": [{"tag": "p", "protocol": "vless", "settings": {"vnext": [{"address": "a.example", "port": 443, "users": [{"id": "u"}]}]}, "streamSettings": {"network": "xhttp", "xhttpSettings": {}}}]}`,
+		`{"outbounds": [{"tag": "p", "protocol": "vless", "settings": {"vnext": [{"address": "a.example", "port": 443, "users": [{"id": "u"}]}]}, "streamSettings": {"network": "tcp"}}]}`,
+		`{"outbounds": [{"tag": "d", "protocol": "freedom"}]}`,
+		"{not json",
+	} {
+		if out := normalizeXHTTP(in); out != in {
+			t.Fatalf("config without xhttp extra must be unchanged:\n%s", out)
+		}
 	}
 }
 

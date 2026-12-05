@@ -413,8 +413,17 @@ func pingWrapperDial(w *pingConfigWrapper) (dial func(ctx context.Context, host 
 }
 
 // normalizeXHTTP переименовывает устаревшие ключи XHTTP extra
-// (sessionIDPlacement -> sessionPlacement, sessionIDKey -> sessionKey),
-// чтобы конфиги от панелей со старым именованием собирались в новом ядре.
+// (sessionPlacement -> sessionIDPlacement, sessionKey -> sessionIDKey),
+// чтобы конфиги от панелей/клиентов с новым именованием (ядра 26.11+)
+// собирались на нашем пине.
+//
+// Направление привязано к пину ядра: release/v26.9.9-fed.2 (Xray 26.9.9)
+// знает только sessionIDPlacement/sessionIDKey (infra/conf/
+// transport_method.go, там же seqKey/seqPlacement/uplinkDataKey/
+// xPaddingKey), а sessionPlacement/sessionKey в этой версии нет. При
+// апгрейде пина на 26.11+ имена, судя по всему, инвертированы (там
+// канонические sessionPlacement/sessionKey) — направление переименования
+// нужно пересмотреть.
 // При любой ошибке парсинга возвращает исходную строку без изменений.
 func normalizeXHTTP(configJSON string) string {
 	var cfg map[string]any
@@ -440,13 +449,13 @@ func normalizeXHTTP(configJSON string) string {
 		if extra == nil {
 			continue
 		}
-		for old, new := range map[string]string{
-			"sessionIDPlacement": "sessionPlacement",
-			"sessionIDKey":       "sessionKey",
+		for old, canonical := range map[string]string{
+			"sessionPlacement": "sessionIDPlacement",
+			"sessionKey":       "sessionIDKey",
 		} {
 			if v, ok := extra[old]; ok {
-				if _, exists := extra[new]; !exists {
-					extra[new] = v
+				if _, exists := extra[canonical]; !exists {
+					extra[canonical] = v
 				}
 				delete(extra, old)
 				changed = true
