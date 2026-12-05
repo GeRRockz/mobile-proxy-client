@@ -85,6 +85,17 @@ func transformXrayConfig(configJSON, optionsJSON string) (string, error) {
 	if mode == "" {
 		mode = "panel"
 	}
+
+	// fedarisha-профили исключены из трансформации: их outbound резолвит
+	// endpoint S3 через резолвер ОС (aws-sdk), который сам ходит в туннель.
+	// Переписывание routing/DNS (kagi-dns-out через proxy) возвращает
+	// DNS-петлю — fedarisha не может подняться без DNS. Профиль несёт
+	// собственный routing (port 53 -> direct первым, остальное -> proxy),
+	// поэтому конфиг возвращается как есть при любом mode.
+	if hasFedarishaOutbound(cfg) {
+		return configJSON, nil
+	}
+
 	switch mode {
 	case "panel":
 		// Конфиг панели не трогаем (парсинг уже валиден).
@@ -369,6 +380,21 @@ func injectStatsMap(cfg map[string]any) bool {
 		}
 	}
 	return changed
+}
+
+// hasFedarishaOutbound — есть ли в конфиге outbound с protocol "fedarisha".
+func hasFedarishaOutbound(cfg map[string]any) bool {
+	outbounds, _ := cfg["outbounds"].([]any)
+	for _, obAny := range outbounds {
+		ob, _ := obAny.(map[string]any)
+		if ob == nil {
+			continue
+		}
+		if proto, _ := ob["protocol"].(string); proto == "fedarisha" {
+			return true
+		}
+	}
+	return false
 }
 
 // findTunInboundTag — тег TUN-инбаунда (protocol "tun"/"dokodemo-door").

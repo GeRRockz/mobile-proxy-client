@@ -243,6 +243,119 @@ func TestPrepareInvalidJSON(t *testing.T) {
 	}
 }
 
+// fedarishaRoutingTestConfig — профиль fedarisha: TUN-инбаунд,
+// fedarisha-outbound (tag "proxy"), direct и собственный routing
+// (port 53 -> direct первым, остальное -> proxy).
+const fedarishaRoutingTestConfig = `{
+  "inbounds": [{"tag": "tun", "port": 0, "protocol": "tun", "settings": {"mtu": 1500, "name": "utun9"}}],
+  "outbounds": [
+    {"tag": "proxy", "protocol": "fedarisha", "settings": {"storage": {"type": "s3", "bucket": "B", "endpoint": "https://s3.example", "accessKey": "AK", "secretKey": "SK"}}},
+    {"tag": "direct", "protocol": "freedom"}
+  ],
+  "routing": {"rules": [
+    {"type": "field", "port": "53", "network": "tcp,udp", "outboundTag": "direct"},
+    {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
+  ]},
+  "dns": {"servers": ["1.1.1.1"]}
+}`
+
+// TestPrepareFedarishaPassthrough: fedarisha-профиль не трансформируется
+// ни в одном режиме — kagi-dns-out/kagi-direct не добавляются, routing/DNS
+// остаются исходными (собственный bootstrap профиля: port 53 -> direct).
+func TestPrepareFedarishaPassthrough(t *testing.T) {
+	for _, mode := range []string{"panel", "globalProxy", "ruDirect", "ruProxy"} {
+		opts := fmt.Sprintf(`{"mode":"%s","proxyBalancerTag":"balance","managedDNS":{"preset":"google","split":true}}`, mode)
+		out, err := transformXrayConfig(fedarishaRoutingTestConfig, opts)
+		if err != nil {
+			t.Fatalf("%s: fedarisha passthrough: %v", mode, err)
+		}
+		if out != fedarishaRoutingTestConfig {
+			t.Fatalf("%s: fedarisha config must be returned unchanged\n got %s", mode, out)
+		}
+	}
+}
+
+// TestPrepareFedarishaSemanticsUnchanged: структурные проверки на случай,
+// если passthrough станет сериализацией (форматирование может измениться).
+func TestPrepareFedarishaSemanticsUnchanged(t *testing.T) {
+	for _, mode := range []string{"globalProxy", "ruDirect", "ruProxy"} {
+		out, err := transformXrayConfig(fedarishaRoutingTestConfig, fmt.Sprintf(`{"mode":"%s"}`, mode))
+		if err != nil {
+			t.Fatalf("%s: %v", mode, err)
+		}
+		cfg := mustParse(t, out)
+
+		for _, obAny := range cfg["outbounds"].([]any) {
+			ob := obAny.(map[string]any)
+			tag, _ := ob["tag"].(string)
+			if strings.HasPrefix(tag, "kagi-") {
+				t.Fatalf("%s: kagi outbound %q must not be added", mode, tag)
+			}
+			if proto, _ := ob["protocol"].(string); proto == "dns" {
+				t.Fatalf("%s: dns outbound must not be added", mode)
+			}
+		}
+		if tags := len(cfg["outbounds"].([]any)); tags != 2 {
+			t.Fatalf("%s: outbounds must stay untouched, got %d", mode, tags)
+		}
+
+		routing := cfg["routing"].(map[string]any)
+		rules := routing["rules"].([]any)
+		if len(rules) != 2 {
+			t.Fatalf("%s: routing rules must stay original, got %d", mode, len(rules))
+		}
+		dnsBypass := rules[0].(map[string]any)
+		if dnsBypass["port"] != "53" || dnsBypass["outboundTag"] != "direct" {
+			t.Fatalf("%s: first rule must stay port 53 -> direct, got %v", mode, dnsBypass)
+		}
+		terminal := rules[1].(map[string]any)
+		if terminal["network"] != "tcp,udp" || terminal["outboundTag"] != "proxy" {
+			t.Fatalf("%s: terminal rule must stay tcp,udp -> proxy, got %v", mode, terminal)
+		}
+		if routing["domainStrategy"] != nil {
+			t.Fatalf("%s: domainStrategy must not be injected", mode)
+		}
+
+		dns := cfg["dns"].(map[string]any)
+		if _, ok := dns["servers"].([]any); !ok {
+			t.Fatalf("%s: dns section must stay original", mode)
+		}
+		if _, ok := cfg["inbounds"].([]any)[0].(map[string]any)["sniffing"]; ok {
+			t.Fatalf("%s: sniffing must not be injected into tun inbound", mode)
+		}
+	}
+}
+
+// TestPrepareFedarishaUnknownMode: fedarisha возвращается как есть даже при
+// неизвестном mode — трансформация в принципе не применяется.
+func TestPrepareFedarishaUnknownMode(t *testing.T) {
+	out, err := transformXrayConfig(fedarishaRoutingTestConfig, `{"mode":"bogus"}`)
+	if err != nil {
+		t.Fatalf("fedarisha must not fail on unknown mode: %v", err)
+	}
+	if out != fedarishaRoutingTestConfig {
+		t.Fatalf("fedarisha config must be returned unchanged, got %s", out)
+	}
+}
+
+// TestPrepareNonFedarishaStillTransformed: обычный конфиг трансформируется
+// и после появления fedarisha-исключения.
+func TestPrepareNonFedarishaStillTransformed(t *testing.T) {
+	out, err := transformXrayConfig(testConfig, `{"mode":"globalProxy"}`)
+	if err != nil {
+		t.Fatalf("globalProxy: %v", err)
+	}
+	if out == testConfig {
+		t.Fatalf("non-fedarisha config must be transformed in globalProxy")
+	}
+	if !strings.Contains(out, "kagi-dns-out") {
+		t.Fatalf("globalProxy must add kagi-dns-out, got %s", out)
+	}
+	if _, err := transformXrayConfig(testConfig, `{"mode":"bogus"}`); err == nil {
+		t.Fatalf("non-fedarisha config with unknown mode must still fail")
+	}
+}
+
 func TestPrepareRUDirect(t *testing.T) {
 	out, err := transformXrayConfig(testConfig, `{"mode":"ruDirect"}`)
 	if err != nil {
