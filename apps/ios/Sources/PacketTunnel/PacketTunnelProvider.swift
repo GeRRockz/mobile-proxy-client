@@ -58,6 +58,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let ipv4 = NEIPv4Settings(addresses: ["10.0.0.2"], subnetMasks: ["255.255.255.0"])
         ipv4.includedRoutes = [NEIPv4Route.default()]
         settings.ipv4Settings = ipv4
+        // IPv6 в туннель: без v6-адреса и ::/0 весь IPv6-трафик телефона идёт
+        // МИМО VPN — утечка реального IP, v6-destinations не обходят блокировки.
+        // ULA fd00::2/64 (публичный v6 не нужен); ядро (TUN-inbound, gVisor)
+        // зарегистрирован и для v4-, и для v6-протокола, ICMPv6 обрабатывает.
+        // Если у выходного сервера нет v6 — соединение быстро фейлится,
+        // happy eyeballs уходит на v4. DNS не трогаем: AAAA идут через 1.1.1.1.
+        let ipv6 = NEIPv6Settings(addresses: ["fd00::2"], networkPrefixLengths: [64])
+        ipv6.includedRoutes = [NEIPv6Route.default()]
+        settings.ipv6Settings = ipv6
         settings.dnsSettings = NEDNSSettings(servers: ["1.1.1.1"])
         settings.mtu = 1500
 
