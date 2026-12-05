@@ -2295,7 +2295,7 @@ struct ServerRow: View {
                         .lineLimit(2)
                 }
                 if isS3 {
-                    Text("S3 не пингуется — платные запросы")
+                    Text("Экстренный резерв, очень низкая скорость · не пингуется (платные S3-запросы)")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -3468,9 +3468,15 @@ private struct S3ProfileFormSheet: View {
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
                         ExperimentalBadge()
-                        Text("Протокол гоняет трафик через S3-хранилище: запросы и хранение объектов тарифицируются провайдером. Частый polling увеличивает стоимость; задержки выше обычных протоколов.")
+                        Text("Экстренный резерв на случай блокировок по «белым спискам»: трафик идёт через S3-хранилище, скорость очень низкая (страницы открываются десятки секунд), для обычного использования не предназначен. Запросы и хранение объектов тарифицируются провайдером; частый polling увеличивает стоимость.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if let url = URL(string: "https://github.com/SpaceNeuroX/s3-bypass") {
+                            Link(destination: url) {
+                                Label("Как развернуть свой сервер", systemImage: "arrow.up.right.square")
+                                    .font(.caption)
+                            }
+                        }
                     }
                 } header: {
                     Text("S3 (Experimental)")

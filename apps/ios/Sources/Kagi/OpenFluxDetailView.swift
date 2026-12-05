@@ -274,6 +274,17 @@ struct OpenFluxDetailView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
+            Text("OpenFlux — экспериментальный туннель через облачные сервисы (Яндекс и т.п.) для обхода блокировок")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            if let url = Self.projectURL {
+                Link(destination: url) {
+                    Label("Проект OpenFlux", systemImage: "arrow.up.right.square")
+                        .font(.caption)
+                }
+            }
         }
         .padding(.vertical, 120)
     }
@@ -330,6 +341,7 @@ struct OpenFluxDetailView: View {
 
     private var liveContent: some View {
         List {
+            aboutSection
             if model.status?.state == "parked" {
                 parkedBanner
             }
@@ -343,6 +355,27 @@ struct OpenFluxDetailView: View {
         }
         .listRowBackground(Theme.cardBackground)
         .listSectionSpacing(8)
+    }
+
+    /// Ссылка на проект OpenFlux (репозиторий)
+    private static let projectURL = URL(string: "https://github.com/p1neappleXpress/OpenFlux")
+
+    /// Пометка о протоколе: экспериментальный туннель через облачные
+    /// сервисы для обхода блокировок + ссылка на проект
+    private var aboutSection: some View {
+        Section {
+            Text("OpenFlux — экспериментальный туннель через облачные сервисы (Яндекс и т.п.) для обхода блокировок")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let url = Self.projectURL {
+                Link(destination: url) {
+                    Label("Проект OpenFlux", systemImage: "arrow.up.right.square")
+                        .font(.caption)
+                }
+            }
+        } header: {
+            Text("О протоколе")
+        }
     }
 
     private var parkedBanner: some View {
