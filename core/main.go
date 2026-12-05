@@ -519,6 +519,7 @@ func startXrayInternal(cfg string) error {
 	}
 	tunTag := ""
 	var obTags []string
+	var fedarishaCfg map[string]any
 	if parsed := map[string]any{}; json.Unmarshal([]byte(cfg), &parsed) == nil && parsed != nil {
 		tunTag = findTunInboundTag(parsed)
 		obTags = xrayOutboundTagsOf(parsed)
@@ -530,6 +531,9 @@ func startXrayInternal(cfg string) error {
 			if raw, err := json.Marshal(parsed); err == nil {
 				cfg = string(raw)
 			}
+		}
+		if hasFedarishaOutbound(parsed) {
+			fedarishaCfg = parsed
 		}
 	}
 	config, err := core.LoadConfig("json", strings.NewReader(cfg))
@@ -548,6 +552,11 @@ func startXrayInternal(cfg string) error {
 	tunInboundTag = tunTag
 	xrayOutboundTags = obTags
 	go trafficStatsDiagLoop(server)
+	// s3-probe: активная диагностика S3-endpoint'а fedarisha из процесса
+	// расширения (не блокирует старт, завершается по таймаутам шагов).
+	if fedarishaCfg != nil {
+		startFedarishaS3Probe(fedarishaCfg)
+	}
 	return nil
 }
 
