@@ -252,6 +252,9 @@ struct S3ImportTests {
                "собранный из формы конфиг проходит fedarisha-валидацию")
         expectEqual(ShareLinkParser.fedarishaBadgeProtocol(jsonString(builtConfig)), "s3",
                     "собранный конфиг детектируется как \"s3\"")
+        let builtLog = builtConfig["log"] as? [String: Any]
+        expect(builtLog?["loglevel"] as? String == "info",
+               "log.loglevel собранного конфига = info (диагностика fedarisha)")
         let builtOutbounds = builtConfig["outbounds"] as? [[String: Any]] ?? []
         expect(builtOutbounds.count == 2, "в собранном конфиге 2 outbound'а (proxy + direct)")
         expect(builtOutbounds.last?["protocol"] as? String == "freedom",

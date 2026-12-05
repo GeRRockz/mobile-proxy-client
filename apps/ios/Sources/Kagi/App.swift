@@ -3716,6 +3716,14 @@ struct SettingsView: View {
     /// Журнал туннеля для sheet (nil — sheet закрыт)
     @State private var tunnelLog: TunnelLogPayload?
 
+    /// Показ отладочной секции «Диагностика» (журналы туннеля): скрыта по
+    /// умолчанию для обычных пользователей, переключается долгим нажатием
+    /// (~1,2 с) на строку «Версия» в «О приложении»; сохраняется в
+    /// UserDefaults (@AppStorage) — не слетает между запусками,
+    /// повторное зажатие скрывает обратно
+    @AppStorage("settings.showDiag")
+    private var showDiag = false
+
     /// Первый непустой check-url-via-proxy из подписок (пресет «Из подписки»)
     private var subCheckURL: String? {
         vm.subs.first { !$0.checkURL.isEmpty }?.checkURL
@@ -3797,6 +3805,8 @@ struct SettingsView: View {
     /// запуск) — там видны Go-паники со стеком и маркеры запуска/перезапуска.
     /// Чтение — из App Group либо по HTTP от диагностического сервера
     /// расширения (обход без App Group; VPN должен быть активен).
+    /// Отладочная: скрыта по умолчанию, доступ — долгое нажатие на строку
+    /// «Версия» (showDiag).
     private var diagnosticsSection: some View {
         Section("Диагностика") {
             settingRow("doc.text") {
@@ -4031,10 +4041,16 @@ struct SettingsView: View {
                     }
                 }
                 geoSection
-                diagnosticsSection
+                if showDiag {
+                    diagnosticsSection
+                }
                 Section("О приложении") {
                     LabeledContent("Версия", value: "0.1 (прототип)")
                         .cardRow()
+                        .contentShape(Rectangle())
+                        .onLongPressGesture(minimumDuration: 1.2) {
+                            showDiag.toggle()
+                        }
                     LabeledContent("Ядро", value: "Xray-core")
                         .cardRow()
                 }

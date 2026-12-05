@@ -1029,6 +1029,9 @@ enum ShareLinkParser {
         /// зарезолвит endpoint S3. Петля. Freedom-outbound из процесса
         /// расширения идёт мимо TUN, поэтому резолв endpoint и системный
         /// DNS работают напрямую, остальной трафик — через S3.
+        /// log.loglevel = "info" (диагностика fedarisha): ошибки уровня
+        /// Info — например «failed to open stream … PutObject» при висящей
+        /// сессии — с дефолтным warning не видны в журнале туннеля.
         static func buildConfig(_ f: Fields) -> [String: Any] {
             func trimmed(_ s: String) -> String {
                 s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1055,6 +1058,7 @@ enum ShareLinkParser {
                 "settings": ["storage": storage, "tuning": tuning],
             ]
             return [
+                "log": ["loglevel": "info"],
                 "remarks": trimmed(f.name),
                 "outbounds": [
                     outbound,
