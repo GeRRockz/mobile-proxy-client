@@ -1020,9 +1020,15 @@ enum ShareLinkParser {
         }
 
         /// Поля формы -> полный Xray-конфиг (fedarisha-outbound + freedom-
-        /// direct + routing tcp,udp->proxy); TUN-inbound инъектирует
-        /// makeSavedServer. region/prefix/sessionsDir попадают в storage
-        /// только если непустые (omitempty-семантика ядра).
+        /// direct + routing); TUN-inbound инъектирует makeSavedServer.
+        /// region/prefix/sessionsDir попадают в storage только если непустые
+        /// (omitempty-семантика ядра).
+        /// Первое правило роутинга — DNS (port 53) в direct: без него весь
+        /// tcp,udp уходит в fedarisha, включая DNS-запросы резолвера ОС —
+        /// а fedarisha сам не стартует, пока getaddrinfo (aws-sdk) не
+        /// зарезолвит endpoint S3. Петля. Freedom-outbound из процесса
+        /// расширения идёт мимо TUN, поэтому резолв endpoint и системный
+        /// DNS работают напрямую, остальной трафик — через S3.
         static func buildConfig(_ f: Fields) -> [String: Any] {
             func trimmed(_ s: String) -> String {
                 s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1055,6 +1061,7 @@ enum ShareLinkParser {
                     ["tag": "direct", "protocol": "freedom", "settings": ["domainStrategy": "UseIPv4"]],
                 ],
                 "routing": ["rules": [
+                    ["type": "field", "port": "53", "network": "tcp,udp", "outboundTag": "direct"],
                     ["type": "field", "network": "tcp,udp", "outboundTag": "proxy"],
                 ]],
             ]

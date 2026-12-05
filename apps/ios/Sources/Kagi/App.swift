@@ -3057,21 +3057,6 @@ struct ServersView: View {
                 .buttonStyle(.bordered)
                 .accessibilityLabel("Импорт JSON-конфига")
                 Button {
-                    showS3Form = true
-                } label: {
-                    ZStack(alignment: .bottom) {
-                        Image(systemName: "externaldrive")
-                            .offset(y: -3)
-                        Text("S3")
-                            .font(.system(size: 7, weight: .bold))
-                            .offset(y: 4)
-                    }
-                    .frame(width: 40, height: 40)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel("S3-профиль (Experimental)")
-                Button {
                     showQRScan = true
                 } label: {
                     Image(systemName: "qrcode.viewfinder")
@@ -3081,6 +3066,18 @@ struct ServersView: View {
                 .buttonStyle(.bordered)
                 .accessibilityLabel("Сканировать QR")
             }
+            // S3 (Experimental) — отдельной строкой: ряд поля/плашек занят,
+            // на узком экране пятая кнопка не помещается
+            Button {
+                showS3Form = true
+            } label: {
+                Label("S3 (Experimental)", systemImage: "externaldrive")
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 38)
+            }
+            .buttonStyle(.bordered)
+            .tint(.brown)
+            .accessibilityLabel("Добавить S3-профиль (Experimental)")
             if let err = vm.errorText {
                 Text(err).foregroundStyle(.red).font(.footnote)
             }

@@ -257,9 +257,15 @@ struct S3ImportTests {
         expect(builtOutbounds.last?["protocol"] as? String == "freedom",
                "второй outbound собранного конфига — freedom (direct)")
         let builtRules = (builtConfig["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
-        expect(builtRules.first?["outboundTag"] as? String == "proxy"
+        expect(builtRules.count == 2, "в собранном конфиге 2 правила роутинга (DNS + общий)")
+        expect(builtRules.first?["port"] as? String == "53"
+              && builtRules.first?["outboundTag"] as? String == "direct"
               && builtRules.first?["network"] as? String == "tcp,udp",
-              "routing собранного конфига ведёт tcp,udp в proxy")
+              "первое правило — DNS (port 53, tcp,udp) напрямую в direct")
+        expect(builtRules.last?["outboundTag"] as? String == "proxy"
+              && builtRules.last?["network"] as? String == "tcp,udp"
+              && builtRules.last?["port"] == nil,
+              "второе правило — весь tcp,udp в proxy")
         if let storage = builtStorage(builtConfig) {
             expect(storage["type"] as? String == "s3", "storage.type собранного конфига = s3")
             expect(storage["region"] as? String == "ru1", "region попадает в storage")
