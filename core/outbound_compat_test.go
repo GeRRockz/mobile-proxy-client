@@ -100,17 +100,17 @@ func TestNormalizeOutboundFormatsFlatToVnext(t *testing.T) {
 	}
 }
 
-// TestNormalizeOutboundFormatsNoTarget: без vless/vmess (или без address в
-// settings) — байт-в-байт; невалидный JSON — как есть.
+// TestNormalizeOutboundFormatsNoTarget: без поддерживаемых протоколов (или
+// без address в settings) — байт-в-байт; невалидный JSON — как есть.
 func TestNormalizeOutboundFormatsNoTarget(t *testing.T) {
 	noTarget := `{
   "outbounds": [
     {"tag": "direct", "protocol": "freedom"},
-    {"tag": "api", "protocol": "http", "settings": {"address": "127.0.0.1", "port": 80}}
+    {"tag": "block", "protocol": "blackhole", "settings": {"address": "127.0.0.1", "port": 80}}
   ]
 }`
 	if out := normalizeOutboundFormats(noTarget); out != noTarget {
-		t.Fatalf("config without vless/vmess must be unchanged:\n%s", out)
+		t.Fatalf("config without supported protocols must be unchanged:\n%s", out)
 	}
 
 	// vless без address — не плоский формат, не трогаем
@@ -177,6 +177,135 @@ func TestNormalizeConfigChain(t *testing.T) {
 	}
 	if _, ok := extra["sessionIDPlacement"]; ok {
 		t.Fatalf("old xhttp key must be removed:\n%s", outX)
+	}
+}
+
+// Конфиг с плоскими settings для серверных протоколов (панели на новых
+// ядрах): socks/trojan/shadowsocks/http.
+const flatServerOutboundConfig = `{
+  "inbounds": [{"tag": "tun", "port": 0, "protocol": "tun"}],
+  "outbounds": [
+    {"tag": "socks-out", "protocol": "socks", "settings": {"address": "socks.example.com", "port": 1080, "user": "u1", "pass": "p1", "level": 2, "email": "s@x"}, "streamSettings": {"network": "tcp"}},
+    {"tag": "socks-noauth", "protocol": "socks", "settings": {"address": "socks2.example.com", "port": 1080}},
+    {"tag": "trojan-out", "protocol": "trojan", "settings": {"address": "trojan.example.com", "port": 443, "password": "pw1", "flow": "", "level": 1, "email": "t@x"}, "streamSettings": {"network": "tcp", "security": "tls"}},
+    {"tag": "ss-out", "protocol": "shadowsocks", "settings": {"address": "ss.example.com", "port": 8388, "method": "aes-256-gcm", "password": "sspw", "ivCheck": true, "uot": true}},
+    {"tag": "http-out", "protocol": "http", "settings": {"address": "http.example.com", "port": 8080, "user": "hu", "pass": "hp", "headers": {"X-Test": "1"}}}
+  ]
+}`
+
+// Тот же набор в классическом формате servers[].
+const serverOutboundConfig = `{
+  "inbounds": [{"tag": "tun", "port": 0, "protocol": "tun"}],
+  "outbounds": [
+    {"tag": "socks-out", "protocol": "socks", "settings": {"servers": [{"address": "socks.example.com", "port": 1080, "users": [{"user": "u1", "pass": "p1", "level": 2, "email": "s@x"}]}]}},
+    {"tag": "trojan-out", "protocol": "trojan", "settings": {"servers": [{"address": "trojan.example.com", "port": 443, "password": "pw1", "level": 1, "email": "t@x"}]}},
+    {"tag": "ss-out", "protocol": "shadowsocks", "settings": {"servers": [{"address": "ss.example.com", "port": 8388, "method": "aes-256-gcm", "password": "sspw"}]}}
+  ]
+}`
+
+// TestNormalizeOutboundFormatsFlatServers: плоские socks/trojan/
+// shadowsocks/http -> servers[]; поля на местах (users[0] для socks/http,
+// уровень target для trojan/shadowsocks), плоские ключи удалены,
+// streamSettings/tag сохранены, неизвестные ключи (ivCheck/uot/headers)
+// остаются в settings.
+func TestNormalizeOutboundFormatsFlatServers(t *testing.T) {
+	out := normalizeOutboundFormats(flatServerOutboundConfig)
+	if out == flatServerOutboundConfig {
+		t.Fatalf("flat server config must be converted")
+	}
+	cfg := mustParse(t, out)
+	obs := cfg["outbounds"].([]any)
+	if len(obs) != 5 {
+		t.Fatalf("outbounds count must stay 5, got %d", len(obs))
+	}
+
+	// socks с user/pass: users[0] = {user, pass, level, email}
+	socks := obs[0].(map[string]any)
+	socksSettings := socks["settings"].(map[string]any)
+	for _, key := range []string{"address", "port", "user", "pass", "level", "email"} {
+		if _, ok := socksSettings[key]; ok {
+			t.Fatalf("flat key %q must be moved out of socks settings", key)
+		}
+	}
+	srv := socksSettings["servers"].([]any)[0].(map[string]any)
+	if srv["address"] != "socks.example.com" || srv["port"] != float64(1080) {
+		t.Fatalf("socks server address/port wrong: %v/%v", srv["address"], srv["port"])
+	}
+	users := srv["users"].([]any)
+	if len(users) != 1 {
+		t.Fatalf("socks server must have 1 user, got %d", len(users))
+	}
+	user := users[0].(map[string]any)
+	if user["user"] != "u1" || user["pass"] != "p1" || user["level"] != float64(2) || user["email"] != "s@x" {
+		t.Fatalf("socks user fields wrong: %v", user)
+	}
+	if _, ok := socks["streamSettings"].(map[string]any); !ok {
+		t.Fatalf("socks streamSettings must be preserved")
+	}
+
+	// socks без user/pass: servers[0] БЕЗ users
+	socks2 := obs[1].(map[string]any)["settings"].(map[string]any)
+	srv2 := socks2["servers"].([]any)[0].(map[string]any)
+	if _, ok := srv2["users"]; ok {
+		t.Fatalf("socks without user/pass must have no users array")
+	}
+	if srv2["address"] != "socks2.example.com" {
+		t.Fatalf("socks2 server address wrong: %v", srv2["address"])
+	}
+
+	// trojan: все поля на уровне target, users нет
+	trojan := obs[2].(map[string]any)
+	trojanSettings := trojan["settings"].(map[string]any)
+	for _, key := range []string{"address", "port", "password", "flow", "level", "email"} {
+		if _, ok := trojanSettings[key]; ok {
+			t.Fatalf("flat key %q must be moved out of trojan settings", key)
+		}
+	}
+	srvT := trojanSettings["servers"].([]any)[0].(map[string]any)
+	if srvT["address"] != "trojan.example.com" || srvT["port"] != float64(443) {
+		t.Fatalf("trojan server address/port wrong: %v/%v", srvT["address"], srvT["port"])
+	}
+	if srvT["password"] != "pw1" || srvT["level"] != float64(1) || srvT["email"] != "t@x" {
+		t.Fatalf("trojan server fields wrong: %v", srvT)
+	}
+	if _, ok := srvT["users"]; ok {
+		t.Fatalf("trojan server must have no users array")
+	}
+
+	// shadowsocks: method/password на уровне target; ivCheck/uot в 26.9.9
+	// не существуют — остаются в settings
+	ss := obs[3].(map[string]any)["settings"].(map[string]any)
+	srvS := ss["servers"].([]any)[0].(map[string]any)
+	if srvS["address"] != "ss.example.com" || srvS["port"] != float64(8388) {
+		t.Fatalf("ss server address/port wrong: %v/%v", srvS["address"], srvS["port"])
+	}
+	if srvS["method"] != "aes-256-gcm" || srvS["password"] != "sspw" {
+		t.Fatalf("ss server method/password wrong: %v", srvS)
+	}
+	if ss["ivCheck"] != true || ss["uot"] != true {
+		t.Fatalf("unknown ss keys must stay in settings: %v", ss)
+	}
+
+	// http: users[0] = {user, pass}; headers остаются в settings
+	httpOb := obs[4].(map[string]any)["settings"].(map[string]any)
+	srvH := httpOb["servers"].([]any)[0].(map[string]any)
+	if srvH["address"] != "http.example.com" || srvH["port"] != float64(8080) {
+		t.Fatalf("http server address/port wrong: %v/%v", srvH["address"], srvH["port"])
+	}
+	userH := srvH["users"].([]any)[0].(map[string]any)
+	if userH["user"] != "hu" || userH["pass"] != "hp" {
+		t.Fatalf("http user fields wrong: %v", userH)
+	}
+	if hdr, _ := httpOb["headers"].(map[string]any); hdr == nil || hdr["X-Test"] != "1" {
+		t.Fatalf("http headers must stay in settings: %v", httpOb["headers"])
+	}
+}
+
+// TestNormalizeOutboundFormatsServersIdempotent: конфиг с servers[] —
+// байт-в-байт без изменений.
+func TestNormalizeOutboundFormatsServersIdempotent(t *testing.T) {
+	if out := normalizeOutboundFormats(serverOutboundConfig); out != serverOutboundConfig {
+		t.Fatalf("servers config must be returned unchanged:\n%s", out)
 	}
 }
 
