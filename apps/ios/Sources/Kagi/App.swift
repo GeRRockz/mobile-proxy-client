@@ -1766,6 +1766,22 @@ struct FetchError: Error {
         }
     }
 
+    /// Все секреты всех серверов всех подписок (пароли/ключи/UUID из JSON
+    /// конфигов, включая «Вручную») + diagToken. Для маскировки при шаринге
+    /// журнала туннеля (TunnelLogSheet): ошибки ядра/aws-sdk могут содержать
+    /// значения из конфигов.
+    func collectedSecrets() -> [String] {
+        var secrets: [String] = subs.flatMap { sub in
+            sub.servers.flatMap { saved in
+                ShareLinkParser.collectSecrets(from: saved.json)
+            }
+        }
+        if let token = UserDefaults.standard.string(forKey: "diagToken"), !token.isEmpty {
+            secrets.append(token)
+        }
+        return secrets
+    }
+
     /// Переподключение к конфигу выбранного сервера: если туннель работает —
     /// армим автоперезапуск и останавливаем, иначе просто стартуем
     func reconnect() {
@@ -4098,6 +4114,7 @@ struct SettingsView: View {
             .navigationTitle("Настройки")
             .sheet(item: $tunnelLog) { payload in
                 TunnelLogSheet(payload: payload)
+                    .environmentObject(vm)
             }
         }
     }
@@ -4114,9 +4131,17 @@ private struct TunnelLogPayload: Identifiable {
 
 /// Sheet журнала туннеля: прогресс при чтении, затем текст моноширинно
 /// (прокрутка, выделение копированием) и «Поделиться» (шарит текст целиком).
+/// Шаринг — с маскировкой секретов (sanitizeLogText): в журнале бывают
+/// ключи/пароли из конфигов и diagToken; отображение в sheet — сырое,
+/// это локальная отладка.
 private struct TunnelLogSheet: View {
+    @EnvironmentObject private var vm: VM
     let payload: TunnelLogPayload
     @Environment(\.dismiss) private var dismiss
+
+    private var sharedText: String {
+        ShareLinkParser.sanitizeLogText(payload.text, secrets: vm.collectedSecrets())
+    }
 
     var body: some View {
         NavigationStack {
@@ -4140,7 +4165,7 @@ private struct TunnelLogSheet: View {
                     Button("Готово") { dismiss() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    ShareLink(item: payload.text)
+                    ShareLink(item: sharedText)
                 }
             }
         }

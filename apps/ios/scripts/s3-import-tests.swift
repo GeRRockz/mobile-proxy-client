@@ -395,6 +395,92 @@ struct S3ImportTests {
         expect([validJSON].filter { !ShareLinkParser.isFedarishaConfig($0) }.isEmpty,
                "подписка только из s3 даёт пустой набор для авто-выбора")
 
+        // MARK: Маскировка секретов при экспорте журнала (C2)
+
+        // Несколько секретов маскируются; вхождение внутри слова — целиком
+        let logText = "dialing vless://user@host err AK-placeholder failed "
+            + "uuid-vless-123456 timeout secret42 present"
+        let sanitized = ShareLinkParser.sanitizeLogText(
+            logText,
+            secrets: ["AK-placeholder", "uuid-vless-123456", "secret42"]
+        )
+        expect(!sanitized.contains("AK-placeholder") && !sanitized.contains("uuid-vless-123456")
+              && !sanitized.contains("secret42"),
+               "все секреты замаскированы")
+        expect(sanitized.contains("•••"), "маска — •••")
+        expect(sanitized.contains("dialing vless://user@host err ••• failed"),
+               "окружающий текст журнала не пострадал")
+
+        // Секрет внутри слова замещается как подстрока (без границ слов)
+        let inWord = ShareLinkParser.sanitizeLogText("xxxsecret42yyy", secrets: ["secret42"])
+        expect(inWord == "xxx•••yyy", "вхождение секрета внутри слова маскируется (получено: \(inWord))")
+
+        // Короткие (<6) и пустые секреты пропускаются (none/true не маскируются)
+        let shortText = "encryption none true pass abc 12345"
+        let shortSanitized = ShareLinkParser.sanitizeLogText(
+            shortText, secrets: ["none", "true", "pass", "abc", "12345", ""]
+        )
+        expect(shortSanitized == shortText,
+               "короткие и пустые секреты не маскируются (получено: \(shortSanitized))")
+
+        // Дедуп: один секрет дважды в списке — результат как с одним
+        let dedup = ShareLinkParser.sanitizeLogText("a b a b", secrets: ["a-secret-value", "a-secret-value"])
+        expect(dedup == ShareLinkParser.sanitizeLogText("a b a b", secrets: ["a-secret-value"]),
+               "дубликат секрета в списке не меняет результат")
+
+        // Секрет со спецсимволами (+/=) маскируется литерально
+        let base64Secret = "AbC+Def/GhI+JkL+MnO7pQ=="
+        let specialText = "PutObject \(base64Secret) failed"
+        let specialSanitized = ShareLinkParser.sanitizeLogText(specialText, secrets: [base64Secret])
+        expect(specialSanitized == "PutObject ••• failed",
+               "секрет со спецсимволами (+/=) маскируется (получено: \(specialSanitized))")
+
+        // Пустой список секретов — текст не меняется
+        let untouched = ShareLinkParser.sanitizeLogText(logText, secrets: [])
+        expect(untouched == logText, "пустой список секретов не меняет текст")
+
+        // Сбор секретов из vless-конфига (id в vnext[].users[])
+        let vlessSecretConfig: [String: Any] = [
+            "remarks": "srv",
+            "outbounds": [[
+                "tag": "proxy", "protocol": "vless",
+                "settings": ["vnext": [[
+                    "address": "example.com", "port": 443,
+                    "users": [["id": "uuid-vless-123456", "encryption": "none", "flow": "xtls"]],
+                ]]],
+            ]],
+        ]
+        let vlessSecrets = ShareLinkParser.collectSecrets(from: vlessSecretConfig)
+        expect(vlessSecrets.contains("uuid-vless-123456"),
+               "id из vnext[].users[] собирается")
+        expect(!vlessSecrets.contains("none") && !vlessSecrets.contains("xtls")
+              && !vlessSecrets.contains("example.com"),
+               "не-секретные значения (encryption/flow/address) не собираются")
+        expect(ShareLinkParser.collectSecrets(from: jsonString(vlessSecretConfig)).contains("uuid-vless-123456"),
+               "строчная обёртка сбора работает")
+
+        // Сбор секретов из s3-конфига (storage.accessKey/secretKey)
+        let s3Secrets = ShareLinkParser.collectSecrets(from: validFedConfig)
+        expect(s3Secrets.contains("AK-placeholder") && s3Secrets.contains("SK-placeholder"),
+               "accessKey/secretKey из settings.storage собираются")
+        expect(!s3Secrets.contains("ru1") && !s3Secrets.contains("fedarisha/4/")
+              && !s3Secrets.contains("https://s3.ru1.storage.beget.cloud"),
+               "не-секретные поля s3 (region/prefix/endpoint/bucket) не собираются")
+
+        // Нестроковые значения секрет-имен пропускаются; битый JSON — []
+        let nonStringConfig: [String: Any] = ["token": 12345, "password": NSNull()]
+        expect(ShareLinkParser.collectSecrets(from: nonStringConfig).isEmpty,
+               "нестроковые значения не собираются")
+        expect(ShareLinkParser.collectSecrets(from: "не json").isEmpty,
+               "битый JSON даёт пустой список секретов")
+
+        // Маскировка журнала секретами, собранными из конфигов (сквозной сценарий)
+        let allSecrets = vlessSecrets + s3Secrets
+        let dirtyLog = "core err: uuid-vless-123456 AK-placeholder SK-placeholder"
+        let cleanLog = ShareLinkParser.sanitizeLogText(dirtyLog, secrets: allSecrets)
+        expect(cleanLog == "core err: ••• ••• •••",
+               "сбор+маскировка вместе чистят журнал (получено: \(cleanLog))")
+
         print("")
         if failures == 0 {
             print("S3 import tests: \(passed) passed, \(failures) failed")

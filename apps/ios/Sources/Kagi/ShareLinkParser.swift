@@ -1117,6 +1117,65 @@ enum ShareLinkParser {
         }
     }
 
+    // MARK: - Маскировка секретов при экспорте журнала
+
+    /// Secret-имена ключей: строковые значения из конфигов серверов
+    /// собираются для маскировки (см. collectSecrets)
+    static let secretKeyNames: Set<String> = [
+        "id", "password", "pass", "secret", "secretKey",
+        "accessKey", "privateKey", "token", "uuid",
+    ]
+
+    /// Сбор строковых секретов из Xray-конфига сервера (рекурсивно по
+    /// вложенным объектам и массивам: vnext[].users[].id,
+    /// settings.storage.accessKey, секции awg и т.п.). Нестроковые значения
+    /// пропускаются. Чистая функция (Foundation-only) — тестируется на
+    /// Linux-harness'е; diagToken (UserDefaults) добавляет вызывающий.
+    static func collectSecrets(from config: [String: Any]) -> [String] {
+        var result: [String] = []
+        func walk(_ value: Any) {
+            if let dict = value as? [String: Any] {
+                for (key, child) in dict {
+                    if secretKeyNames.contains(key),
+                       let secret = child as? String, !secret.isEmpty {
+                        result.append(secret)
+                    }
+                    walk(child)
+                }
+            } else if let array = value as? [Any] {
+                for child in array {
+                    walk(child)
+                }
+            }
+        }
+        walk(config)
+        return result
+    }
+
+    /// Строковая обёртка collectSecrets: парсит JSON; битый JSON — []
+    static func collectSecrets(from configJSON: String) -> [String] {
+        guard let data = configJSON.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return [] }
+        return collectSecrets(from: root)
+    }
+
+    /// Маскировка секретов в тексте журнала при шаринге: каждое вхождение
+    /// каждого секрета -> "•••" (в т.ч. внутри слов). Секреты короче 6
+    /// символов и пустые пропускаются (защита от маскировки "none"/"true"),
+    /// дубли не обрабатываются дважды. Литеральная замена без regex —
+    /// секреты бывают с +/= и прочими спецсимволами (base64).
+    static func sanitizeLogText(_ text: String, secrets: [String]) -> String {
+        var result = text
+        var seen = Set<String>()
+        for secret in secrets {
+            guard secret.count >= 6, !seen.contains(secret) else { continue }
+            seen.insert(secret)
+            result = result.replacingOccurrences(of: secret, with: "•••")
+        }
+        return result
+    }
+
     // MARK: - openflux://
 
     /// openflux://v1/<payload> (base64url(raw-deflate(JSON))) ->
