@@ -54,6 +54,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         
         savedConfig = config
 
+        // Блокировка IPv6 (тумблер в приложении, ключ blockIPv6 = !ipv6Enabled):
+        // ставится ДО start-функций ядра (setIPv6Block идемпотентен). При
+        // включённой блокировке ядро инжектирует правило ::/0 -> blackhole:
+        // v6-пакеты попадают в туннель (не утекают мимо VPN), фейлятся
+        // мгновенно, ОС уходит на IPv4. При restartXray в том же процессе
+        // флаг в ядре уже стоит; новый процесс выставляет его здесь заново
+        // из providerConfiguration.
+        let blockIPv6 = (protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration?["blockIPv6"] as? Bool ?? false
+        setIPv6Block(blockIPv6 ? 1 : 0)
+
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.0.0.1")
         let ipv4 = NEIPv4Settings(addresses: ["10.0.0.2"], subnetMasks: ["255.255.255.0"])
         ipv4.includedRoutes = [NEIPv4Route.default()]

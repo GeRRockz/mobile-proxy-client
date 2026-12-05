@@ -32,6 +32,10 @@ struct RoutingDNSSettings: Codable {
     var splitDNS: Bool = false
     /// Адрес DNS-сервера для preset=custom (plain IP или DoH/DoT URL)
     var customDNSAddress: String = ""
+    /// IPv6 через туннель (true). false — ядро заворачивает ::/0 в blackhole:
+    /// v6-пакеты попадают в туннель (не утекают мимо VPN), фейлятся
+    /// мгновенно, весь трафик идёт по IPv4
+    var ipv6Enabled: Bool = true
 
     static let storageKey = "routingDNS.v1"
 
@@ -50,6 +54,7 @@ struct RoutingDNSSettings: Codable {
         case geoUpdateIntervalDays
         case splitDNS
         case customDNSAddress
+        case ipv6Enabled
     }
 
     init(from decoder: Decoder) throws {
@@ -61,6 +66,7 @@ struct RoutingDNSSettings: Codable {
         geoUpdateIntervalDays = try c.decodeIfPresent(Int.self, forKey: .geoUpdateIntervalDays) ?? 7
         splitDNS = try c.decodeIfPresent(Bool.self, forKey: .splitDNS) ?? false
         customDNSAddress = try c.decodeIfPresent(String.self, forKey: .customDNSAddress) ?? ""
+        ipv6Enabled = try c.decodeIfPresent(Bool.self, forKey: .ipv6Enabled) ?? true
     }
 
     static func load() -> RoutingDNSSettings {

@@ -523,7 +523,8 @@ func redirectStdoutToStderr() {
 // startXray и startNaiveTunnel / startMieruTunnel (naive.go / mieru.go)
 // пользуются одной точкой входа. Перед загрузкой включает счётчики
 // трафика (injectStatsConfig) для coreTrafficStats — для всех режимов;
-// fedarisha-профилям без секции log инжектирует loglevel info.
+// fedarisha-профилям без секции log инжектирует loglevel info; при
+// включённом setIPv6Block инжектирует правило ::/0 -> blackhole.
 func startXrayInternal(cfg string) error {
 	redirectStdoutToStderr()
 	mu.Lock()
@@ -539,6 +540,9 @@ func startXrayInternal(cfg string) error {
 		obTags = xrayOutboundTagsOf(parsed)
 		changed := injectStatsMap(parsed)
 		if injectFedarishaLogInfo(parsed) {
+			changed = true
+		}
+		if maybeInjectIPv6Block(parsed) {
 			changed = true
 		}
 		if changed {

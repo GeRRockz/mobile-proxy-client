@@ -1905,7 +1905,13 @@ struct FetchError: Error {
         // diagToken — токен диагностического HTTP-сервера расширения
         // (TunnelLogStore): приложение кладёт, расширение использует для
         // авторизации GET /log
-        proto.providerConfiguration = ["config": config, "diagToken": TunnelLogStore.diagToken]
+        // blockIPv6 — !routingDNS.ipv6Enabled: расширение выставляет
+        // setIPv6Block ДО запуска ядра (инъекция ::/0 -> blackhole)
+        proto.providerConfiguration = [
+            "config": config,
+            "diagToken": TunnelLogStore.diagToken,
+            "blockIPv6": !routingDNS.ipv6Enabled,
+        ]
         mgr.protocolConfiguration = proto
         mgr.localizedDescription = "Kagi"
         mgr.isEnabled = true
@@ -4014,6 +4020,12 @@ struct SettingsView: View {
                     hint("«RU напрямую» — российские ресурсы без VPN, остальное через VPN; «RU через VPN» — наоборот")
                         .cardRow()
                     hint("Применяется при следующем подключении")
+                        .cardRow()
+                    settingRow("network") {
+                        Toggle("IPv6", isOn: $vm.routingDNS.ipv6Enabled)
+                    }
+                    .cardRow()
+                    hint("Включён — IPv6 работает через туннель; выключен — IPv6 блокируется внутри туннеля, весь трафик идёт по IPv4")
                         .cardRow()
                 }
                 if vm.routingDNS.mode != "panel" {
