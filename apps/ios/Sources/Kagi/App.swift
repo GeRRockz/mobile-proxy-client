@@ -40,12 +40,14 @@ struct ServerItem: Identifiable {
     let configJSON: String
     let desc: String?
 
-    /// Протокол для бейджа: "naive"/"mieru"/"awg"/"openflux" для обёрток, иначе первый outbound != freedom/blackhole.
+    /// Протокол для бейджа: "naive"/"mieru"/"awg"/"openflux" для обёрток, "s3"
+    /// для fedarisha (структурно), иначе первый outbound != freedom/blackhole.
     var protocolName: String {
         if configJSON.contains("\"naive\"") { return "naive" }
         if configJSON.contains("\"mieru\"") { return "mieru" }
         if configJSON.contains("\"awg\"") { return "awg" }
         if configJSON.contains("\"openflux\"") { return "openflux" }
+        if let s3 = ShareLinkParser.fedarishaBadgeProtocol(configJSON) { return s3 }
         guard let data = configJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let outbounds = root["outbounds"] as? [[String: Any]] else { return "xray" }
@@ -513,7 +515,9 @@ struct FetchError: Error {
             errorText = "Невалидный JSON: ожидается объект или массив объектов"
             return false
         }
-        // Валидация: у каждого конфига должен быть реальный outbound (не freedom/blackhole)
+        // Валидация: у каждого конфига должен быть реальный outbound (не
+        // freedom/blackhole); fedarisha-конфиги дополнительно проходят
+        // структурную валидацию settings.storage (ключи в ошибку не попадают)
         for config in configs {
             guard let outbounds = config["outbounds"] as? [[String: Any]],
                   outbounds.contains(where: {
@@ -522,6 +526,10 @@ struct FetchError: Error {
                   })
             else {
                 errorText = "В конфиге нет outbounds с реальным outbound"
+                return false
+            }
+            if let fedError = ShareLinkParser.validateFedarishaConfig(config) {
+                errorText = fedError
                 return false
             }
         }
@@ -2103,6 +2111,7 @@ struct ProtocolBadge: View {
         case "trojan": return .green
         case "shadowsocks": return .purple
         case "hy2": return .pink
+        case "s3": return .brown
         default: return .gray
         }
     }

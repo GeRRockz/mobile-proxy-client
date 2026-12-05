@@ -899,6 +899,71 @@ enum ShareLinkParser {
         return json
     }
 
+    // MARK: - fedarisha (S3)
+
+    /// fedarisha-outbound в Xray-конфиге (структурно: outbounds[].protocol ==
+    /// "fedarisha"). Поиск по подстрокам не используется — "fedarisha" может
+    /// встретиться в remarks и других полях. nil — fedarisha нет.
+    static func fedarishaOutbound(of config: [String: Any]) -> [String: Any]? {
+        guard let outbounds = config["outbounds"] as? [[String: Any]] else { return nil }
+        return outbounds.first { ($0["protocol"] as? String) == "fedarisha" }
+    }
+
+    /// Бейдж-протокол fedarisha-конфига: "s3", если в outbounds структурно
+    /// есть protocol == "fedarisha", иначе nil. Дешёвый префильтр по подстроке
+    /// (protocolName зовётся при отрисовке списка серверов — JSON парсим,
+    /// только когда "fedarisha" встретилась в тексте); структурная проверка
+    /// после него отсекает ложные срабатывания ("fedarisha" в remarks и
+    /// других полях).
+    static func fedarishaBadgeProtocol(_ configJSON: String) -> String? {
+        guard configJSON.contains("fedarisha") else { return nil }
+        guard let data = configJSON.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              fedarishaOutbound(of: root) != nil
+        else { return nil }
+        return "s3"
+    }
+
+    /// Валидация fedarisha-профиля (структурно, через JSONSerialization).
+    /// Применяется только к конфигам с fedarisha-outbound; для остальных —
+    /// nil (валидация не применяется). Проверяется settings.storage:
+    /// type == "s3" и непустые bucket, endpoint, accessKey, secretKey
+    /// (строже ядра: форк Xray проверяет только bucket, ключи уезжают в
+    /// AWS SDK и падают в рантайме). Возврат — текст ошибки по-русски с
+    /// именем поля; значения accessKey/secretKey в текст не попадают.
+    static func validateFedarishaConfig(_ config: [String: Any]) -> String? {
+        guard let outbound = fedarishaOutbound(of: config) else { return nil }
+        let settings = outbound["settings"] as? [String: Any] ?? [:]
+        guard let storage = settings["storage"] as? [String: Any] else {
+            return "Конфиг fedarisha: отсутствует секция settings.storage"
+        }
+        let type = storage["type"] as? String ?? ""
+        if type.isEmpty {
+            return "Конфиг fedarisha: не задано обязательное поле storage.type"
+        }
+        guard type == "s3" else {
+            return "Конфиг fedarisha: storage.type должен быть \"s3\""
+        }
+        for field in ["bucket", "endpoint", "accessKey", "secretKey"] {
+            let value = (storage[field] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if value.isEmpty {
+                return "Конфиг fedarisha: не задано обязательное поле storage.\(field)"
+            }
+        }
+        return nil
+    }
+
+    /// Строковая обёртка validateFedarishaConfig: парсит JSON и применяет
+    /// валидацию. Нераспарсиваемый JSON — nil (валидацию JSON делает
+    /// вызыватель).
+    static func validateFedarishaConfig(_ configJSON: String) -> String? {
+        guard let data = configJSON.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        return validateFedarishaConfig(root)
+    }
+
     // MARK: - openflux://
 
     /// openflux://v1/<payload> (base64url(raw-deflate(JSON))) ->
