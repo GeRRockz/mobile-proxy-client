@@ -1,50 +1,30 @@
 import Foundation
 import UserNotifications
 
-/// Клиент статусного API OpenFlux-адаптера: те же 127.0.0.1:19777 и токен,
-/// что у диагностического сервера журнала (TunnelLogStore). Работает, пока
-/// VPN активен. Все Codable-поля опциональны — ядро может расширять JSON.
+/// Клиент статусного API OpenFlux-адаптера: диагностический сервер
+/// расширения через общий DiagHTTP (127.0.0.1:19777, токен, таймаут 3с).
+/// Работает, пока VPN активен. Все Codable-поля опциональны — ядро может
+/// расширять JSON.
 enum OpenFluxStatusClient {
-    private static func makeRequest(path: String, query: [URLQueryItem] = [], method: String = "GET") -> URLRequest? {
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = "127.0.0.1"
-        components.port = TunnelLogStore.diagPort
-        components.path = path
-        components.queryItems = query + [URLQueryItem(name: "token", value: TunnelLogStore.diagToken)]
-        guard let url = components.url else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 3
-        request.httpMethod = method
-        return request
-    }
-
-    private static func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async -> T? {
-        guard let request = makeRequest(path: path, query: query) else { return nil }
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 200
-        else { return nil }
-        return try? JSONDecoder().decode(T.self, from: data)
-    }
 
     /// GET /openflux/status
     static func status() async -> OpenFluxStatus? {
-        await get("/openflux/status")
+        await DiagHTTP.get("/openflux/status")
     }
 
     /// GET /openflux/log?since=N
     static func log(since: Int) async -> OpenFluxLogResponse? {
-        await get("/openflux/log", query: [URLQueryItem(name: "since", value: String(since))])
+        await DiagHTTP.get("/openflux/log", query: [URLQueryItem(name: "since", value: String(since))])
     }
 
     /// GET /openflux/exit-ip
     static func exitIP() async -> OpenFluxExitIP? {
-        await get("/openflux/exit-ip")
+        await DiagHTTP.get("/openflux/exit-ip")
     }
 
     /// POST /openflux/exit-ip — запускает асинхронный замер через туннель
     static func refreshExitIP() async -> Bool {
-        guard let request = makeRequest(path: "/openflux/exit-ip", method: "POST") else { return false }
+        guard let request = DiagHTTP.makeRequest(path: "/openflux/exit-ip", method: "POST") else { return false }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 202
         else { return false }
@@ -54,7 +34,7 @@ enum OpenFluxStatusClient {
     /// GET /openflux/auth-proxy — лениво поднимает remote-auth прокси (для
     /// scope=exit); nil — 404/расширение недоступно
     static func authProxy() async -> String? {
-        let response: OpenFluxAuthProxy? = await get("/openflux/auth-proxy")
+        let response: OpenFluxAuthProxy? = await DiagHTTP.get("/openflux/auth-proxy")
         guard let addr = response?.addr, !addr.isEmpty else { return nil }
         return addr
     }
@@ -80,7 +60,7 @@ enum OpenFluxStatusClient {
     }
 
     private static func post(_ path: String, body: [String: String]) async -> OpenFluxSubmitResult? {
-        guard var request = makeRequest(path: path, method: "POST") else { return nil }
+        guard var request = DiagHTTP.makeRequest(path: path, method: "POST") else { return nil }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let (data, response) = try? await URLSession.shared.data(for: request),
@@ -99,7 +79,6 @@ enum OpenFluxStatusClient {
 // MARK: - Модели
 
 struct OpenFluxStatus: Codable {
-    var schema: Int?
     var state: String?
     var error: String?
     var startedAt: String?
@@ -109,11 +88,7 @@ struct OpenFluxStatus: Codable {
     var carriers: [OpenFluxCarrier]?
     var captcha: OpenFluxCaptcha?
     var socksAddr: String?
-    var logCursor: Int?
-    var logDropped: Int?
     var exitIP: OpenFluxExitIP?
-    var documentStatus: OpenFluxDocumentStatus?
-    var counters: OpenFluxCounters?
 }
 
 struct OpenFluxHandshake: Codable {
@@ -135,10 +110,7 @@ struct OpenFluxSession: Codable {
 struct OpenFluxSessionStats: Codable {
     var bytesSent: Int?
     var bytesReceived: Int?
-    var packetsSent: Int?
-    var packetsRecv: Int?
     var reconnects: Int?
-    var connected: Bool?
 }
 
 struct OpenFluxCarrier: Codable, Identifiable {
@@ -171,16 +143,6 @@ struct OpenFluxExitIP: Codable {
     var time: String?
     var error: String?
     var inProgress: Bool?
-}
-
-struct OpenFluxDocumentStatus: Codable {
-    var state: String?
-    var reason: String?
-    var carrier: String?
-}
-
-struct OpenFluxCounters: Codable {
-    var carrierStarts: Int?
 }
 
 struct OpenFluxLogResponse: Codable {

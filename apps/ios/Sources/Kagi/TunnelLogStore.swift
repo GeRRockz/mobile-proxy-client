@@ -1,5 +1,41 @@
 import Foundation
 
+/// Общий HTTP-клиент диагностического сервера расширения
+/// (127.0.0.1:diagPort, ?token=, таймаут 3с) — журнал, статус OpenFlux,
+/// счётчики трафика.
+enum DiagHTTP {
+    static func makeRequest(
+        path: String,
+        query: [URLQueryItem] = [],
+        method: String = "GET",
+        timeout: TimeInterval = 3
+    ) -> URLRequest? {
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = "127.0.0.1"
+        components.port = TunnelLogStore.diagPort
+        components.path = path
+        components.queryItems = query + [URLQueryItem(name: "token", value: TunnelLogStore.diagToken)]
+        guard let url = components.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        request.httpMethod = method
+        return request
+    }
+
+    static func get<T: Decodable>(
+        _ path: String,
+        query: [URLQueryItem] = [],
+        timeout: TimeInterval = 3
+    ) async -> T? {
+        guard let request = makeRequest(path: path, query: query, timeout: timeout) else { return nil }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+}
+
 /// Журнал stderr туннеля: расширение PacketTunnelProvider перенаправляет
 /// туда stderr процесса (kagi-tunnel-stderr.log в App Group) — туда попадают
 /// Go-паники со стеком и маркеры запуска/перезапуска. При старте туннеля
@@ -52,23 +88,14 @@ enum TunnelLogStore {
     }
 
     /// Чтение журнала: 1) файл из App Group (если контейнер доступен и файл
-    /// есть); 2) HTTP GET к диагностическому серверу расширения с таймаутом
-    /// 3с. nil — оба пути не дали данных (VPN не запущен / журнал пуст
-    /// по HTTP вернул маркер — заменяем на «Журнал пуст»).
+    /// есть); 2) HTTP GET к диагностическому серверу расширения (DiagHTTP)
+    /// с таймаутом 3с. nil — оба пути не дали данных (VPN не запущен /
+    /// журнал пуст по HTTP вернул маркер — заменяем на «Журнал пуст»).
     static func readLog(_ kind: LogKind) async -> String? {
         if let url = kind.url, let text = read(url) {
             return text
         }
-
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = "127.0.0.1"
-        components.port = diagPort
-        components.path = kind.httpPath
-        components.queryItems = [URLQueryItem(name: "token", value: diagToken)]
-        guard let url = components.url else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 3
+        guard let request = DiagHTTP.makeRequest(path: kind.httpPath) else { return nil }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               let text = String(data: data, encoding: .utf8)

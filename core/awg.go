@@ -65,7 +65,6 @@ type AWGConfig struct {
 
 	// из last_config
 	ClientPrivKey       string // base64
-	ClientPubKey        string // base64
 	PSKKey              string // base64
 	ServerPubKey        string // base64
 	HostName            string
@@ -137,8 +136,10 @@ type awgContainerJSON struct {
 
 // awgLastConfigJSON — вложенный last_config контейнера.
 type awgLastConfigJSON struct {
-	ClientPrivKey       string   `json:"client_priv_key"`
-	ClientPubKey        string   `json:"client_pub_key"`
+	ClientPrivKey string `json:"client_priv_key"`
+	// client_pub_key парсится форматом ссылки, но НЕ используется (и не
+	// сериализуется обратно: экспорт — только name/host/port): публичный
+	// ключ wireguard выводится из приватного
 	PSKKey              string   `json:"psk_key"`
 	ServerPubKey        string   `json:"server_pub_key"`
 	HostName            string   `json:"hostName"`
@@ -193,9 +194,15 @@ func parseAwgLink(link string) (*AWGConfig, error) {
 		return nil, fmt.Errorf("zlib: %w", err)
 	}
 	defer zr.Close()
-	decompressed, err := io.ReadAll(zr)
+	// zlib-бомба: распаковка ограничена (ссылка — маленький JSON,
+	// разумный потолок 1 МиБ; свыше — ошибка, а не OOM)
+	const awgLinkDecompressLimit = 1 << 20
+	decompressed, err := io.ReadAll(io.LimitReader(zr, awgLinkDecompressLimit+1))
 	if err != nil {
 		return nil, fmt.Errorf("zlib read: %w", err)
+	}
+	if len(decompressed) > awgLinkDecompressLimit {
+		return nil, fmt.Errorf("zlib: decompressed link exceeds %d bytes", awgLinkDecompressLimit)
 	}
 
 	var linkJSON awgLinkJSON
@@ -235,7 +242,6 @@ func parseAwgLink(link string) (*AWGConfig, error) {
 		DNS2:        linkJSON.DNS2,
 
 		ClientPrivKey:       lc.ClientPrivKey,
-		ClientPubKey:        lc.ClientPubKey,
 		PSKKey:              lc.PSKKey,
 		ServerPubKey:        lc.ServerPubKey,
 		HostName:            lc.HostName,

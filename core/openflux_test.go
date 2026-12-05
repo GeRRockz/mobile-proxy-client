@@ -6017,3 +6017,177 @@ func TestOpenFluxHandshakeFailAuto(t *testing.T) {
 		t.Fatalf("status error = %q, want handshake failure", st.Error)
 	}
 }
+
+// udpHangBackend — socks5Backend, чей DialUDP висит до отмены контекста
+// (записывает даты и отмены): проверяет, что serve НЕ блокируется на
+// dial и что close associate отменяет зависшие dial'ы.
+type udpHangBackend struct {
+	mu        sync.Mutex
+	dials     []string
+	cancelled []string
+}
+
+func (b *udpHangBackend) DialContext(ctx context.Context, host string, port int) (net.Conn, error) {
+	return nil, errors.New("not used")
+}
+
+func (b *udpHangBackend) DialUDP(ctx context.Context, host string, port int) (net.Conn, error) {
+	b.mu.Lock()
+	b.dials = append(b.dials, host)
+	b.mu.Unlock()
+	<-ctx.Done()
+	b.mu.Lock()
+	b.cancelled = append(b.cancelled, host)
+	b.mu.Unlock()
+	return nil, ctx.Err()
+}
+
+// TestSocks5UDPDialNonBlocking: диал стрима backend'а — в гороутине:
+// цикл чтения датаграмм не блокируется на dialTimeout (второй dest
+// инициирует свой диал, пока первый висит), закрытие associate (control
+// conn) отменяет зависшие диалы контекстом.
+func TestSocks5UDPDialNonBlocking(t *testing.T) {
+	backend := &udpHangBackend{}
+	srv, err := startSocks5Server(backend, 10*time.Second)
+	if err != nil {
+		t.Fatalf("startSocks5Server: %v", err)
+	}
+	defer srv.stop()
+	addr := srv.addr()
+
+	// UDP ASSOCIATE: greeting + запрос CMD=3 → BND (адрес UDP-сокета)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("greeting: %v", err)
+	}
+	if _, err := io.ReadFull(conn, make([]byte, 2)); err != nil {
+		t.Fatalf("greeting reply: %v", err)
+	}
+	if _, err := conn.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatalf("associate: %v", err)
+	}
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(conn, reply); err != nil || reply[1] != 0x00 {
+		t.Fatalf("associate reply: %v %v", err, reply)
+	}
+	udpPort := int(binary.BigEndian.Uint16(reply[8:10]))
+
+	udpConn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: udpPort})
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer udpConn.Close()
+
+	// два разных dest: первый НЕ блокирует обработку второго
+	for _, ip := range []net.IP{{8, 8, 8, 8}, {1, 1, 1, 1}} {
+		dg := socksUDPHeader(ip.String(), 53)
+		dg = append(dg, 'q')
+		if _, err := udpConn.Write(dg); err != nil {
+			t.Fatalf("write datagram: %v", err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		backend.mu.Lock()
+		dials := len(backend.dials)
+		backend.mu.Unlock()
+		if dials >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("serve blocked by hanging dial: dials=%d", dials)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// закрытие control-соединения гасит associate: зависшие диалы
+	// отменены контекстом
+	conn.Close()
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		backend.mu.Lock()
+		cancelled := len(backend.cancelled)
+		backend.mu.Unlock()
+		if cancelled >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("hanging dials not cancelled on associate close: %d", cancelled)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestAttemptStartHungParks: Start, завершившийся ПОЗЖЕ таймаута —
+// «зависшее поколение»: копятся в hungStarts; после 3 подряд носитель
+// паркуется до ручного retry событием «зависшие попытки старта».
+func TestAttemptStartHungParks(t *testing.T) {
+	prev := openfluxAttemptTimeout
+	defer func() { openfluxAttemptTimeout = prev }()
+	openfluxAttemptTimeout = 100 * time.Millisecond
+
+	// Start «зависает» на 250 мс — дольше таймаута попытки; события
+	// перехвата Start пишутся в слайс
+	var events []string
+	var evMu sync.Mutex
+	slow := &slowStartTransport{delay: 250 * time.Millisecond}
+	w := &openfluxCarrierWrap{Transport: slow, name: "vyandex", typ: "stub",
+		secret: openfluxTestSecret,
+		hooks: &openfluxBuildHooks{onCarrierStart: func(name string, err error) {
+			evMu.Lock()
+			events = append(events, name+": "+err.Error())
+			evMu.Unlock()
+		}},
+	}
+
+	for i := 0; i < openfluxMaxHungStarts; i++ {
+		if err := w.attemptStart(); !errors.Is(err, errOpenFluxAttemptTimeout) {
+			t.Fatalf("attempt %d: err = %v, want attempt timeout", i, err)
+		}
+		// ждём позднего завершения (гороутина инкрементит hungStarts)
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			w.mu.Lock()
+			hung := w.hungStarts
+			w.mu.Unlock()
+			if hung == i+1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("attempt %d: hungStarts = %d, want %d", i, hung, i+1)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	// носитель запаркован до ручного retry, событие ушло в канал перехвата
+	parked, reason, _, _ := w.parkState()
+	if !parked || !strings.Contains(reason, "зависшие попытки старта") {
+		t.Fatalf("parkState = (%v, %q), want parked «зависшие попытки старта»", parked, reason)
+	}
+	evMu.Lock()
+	defer evMu.Unlock()
+	found := false
+	for _, e := range events {
+		if strings.Contains(e, "зависшие попытки старта") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no hang-park event, got %v", events)
+	}
+}
+
+// slowStartTransport — транспорт, чей Start спит delay и завершается
+// успешно (после таймаута attemptStart — «зависшее поколение»).
+type slowStartTransport struct{ delay time.Duration }
+
+func (s *slowStartTransport) Start() error                    { time.Sleep(s.delay); return nil }
+func (s *slowStartTransport) Stop() error                     { return nil }
+func (s *slowStartTransport) Send([]byte) error               { return nil }
+func (s *slowStartTransport) Receive(func([]byte))            {}
+func (s *slowStartTransport) IsConnected() bool               { return false }
+func (s *slowStartTransport) Stats() transport.TransportStats { return transport.TransportStats{} }

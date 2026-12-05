@@ -262,3 +262,24 @@ func TestPingOneAWGWrapperErrors(t *testing.T) {
 		t.Fatal("two-section wrapper accepted")
 	}
 }
+
+// TestParseAwgLinkZlibBomb: распаковка vpn://-ссылки ограничена —
+// zlib-бомба (2 МиБ распакованных) отклоняется ошибкой, а не OOM.
+func TestParseAwgLinkZlibBomb(t *testing.T) {
+	linkJSON := []byte(`{"description":"` + strings.Repeat("A", 2<<20) + `"}`)
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write(linkJSON); err != nil {
+		t.Fatalf("zlib write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zlib close: %v", err)
+	}
+	out := make([]byte, 4+buf.Len())
+	copy(out[4:], buf.Bytes())
+	link := "vpn://" + base64.RawURLEncoding.EncodeToString(out)
+
+	if _, err := parseAwgLink(link); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("zlib bomb parse err = %v, want 'exceeds' limit", err)
+	}
+}

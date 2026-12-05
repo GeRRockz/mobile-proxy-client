@@ -154,7 +154,20 @@ func mieruStart(cfgJSON string) (string, error) {
 					continue
 				}
 			}
-			go handleMieruSocks5(conn)
+			// клиентский conn регистрируем сразу после Accept (как в
+			// socks5Server.serve): mieruStop прерывает и зависшие в
+			// greeting/handshake соединения, снятие — при закрытии handle
+			mieruMu.Lock()
+			mieruConns[conn] = struct{}{}
+			mieruMu.Unlock()
+			go func() {
+				defer func() {
+					mieruMu.Lock()
+					delete(mieruConns, conn)
+					mieruMu.Unlock()
+				}()
+				handleMieruSocks5(conn)
+			}()
 		}
 	}(ln, stopSignal)
 
@@ -286,7 +299,21 @@ type mieruUDPAssoc struct {
 	mu         sync.Mutex
 	clientAddr net.Addr
 	streams    map[string]*mieruUDPStream
+	pending    map[string]*mieruUDPPending
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
+
+// mieruUDPPending — идущий dial стрима и датаграммы, ждущие его
+// установления (буфер ограничен: переполнение — дроп). Вызывающий держит
+// мьютекс associate.
+type mieruUDPPending struct {
+	pkts  [][]byte
+	bytes int
+}
+
+// mieruUDPPendingBuf — потолок буфера pending-диалов на dest.
+const mieruUDPPendingBuf = 128 * 1024
 
 // udpAssociate обслуживает SOCKS5 UDP ASSOCIATE: поднимает локальный UDP-сокет,
 // отвечает клиенту его адресом (BND) и гоняет датаграммы между сокетом и
@@ -302,7 +329,14 @@ func udpAssociate(conn net.Conn, c client.Client) {
 		return
 	}
 
-	assoc := &mieruUDPAssoc{client: c, pc: pc, streams: make(map[string]*mieruUDPStream)}
+	// жизненный цикл associate: отмена прибирает зависшие dial'ы
+	assocCtx, assocCancel := context.WithCancel(context.Background())
+	assoc := &mieruUDPAssoc{
+		client: c, pc: pc,
+		streams: make(map[string]*mieruUDPStream),
+		pending: make(map[string]*mieruUDPPending),
+		ctx:     assocCtx, cancel: assocCancel,
+	}
 	mieruMu.Lock()
 	mieruUDPAssocs[assoc] = struct{}{}
 	mieruMu.Unlock()
@@ -344,7 +378,9 @@ func udpAssociate(conn net.Conn, c client.Client) {
 
 // serve — цикл чтения датаграмм из локального сокета: клиента фиксируем по
 // первой датаграмме (ответы шлём только ему), чужие адреса игнорируем;
-// каждую датаграмму разбираем и пишем payload в стрим её dest.
+// каждую датаграмму разбираем и пишем payload в стрим её dest. Новый
+// dest — диал в ГОРОУТИНЕ (serve не блокируется на dialTimeout), датаграммы
+// копятся в pending до установления стрима.
 func (a *mieruUDPAssoc) serve() {
 	buf := make([]byte, 65536)
 	for {
@@ -370,57 +406,74 @@ func (a *mieruUDPAssoc) serve() {
 
 		key := net.JoinHostPort(host, strconv.Itoa(port))
 		a.mu.Lock()
-		stream := a.streams[key]
-		a.mu.Unlock()
-		if stream == nil {
-			if a.streamCount() >= mieruUDPMaxStreams {
+		if stream := a.streams[key]; stream != nil {
+			a.mu.Unlock()
+			stream.lastActivity.Store(time.Now().Unix())
+			// в туннель — датаграмму ЦЕЛИКОМ (заголовок с dest не снимаем:
+			// такой формат ждёт mieru-сервер в RunUDPAssociateLoop)
+			if _, err := stream.tunnel.Write(buf[:n]); err != nil {
+				a.dropStream(key, stream)
+			}
+			continue
+		}
+		pending := a.pending[key]
+		if pending == nil {
+			if len(a.streams)+len(a.pending) >= mieruUDPMaxStreams {
+				a.mu.Unlock()
 				continue // лимит стримов — дроп датаграммы, не ошибка
 			}
-			stream = a.newStream(key, host, port, clientAddr)
-			if stream == nil {
-				continue // диал не прошёл — дроп
-			}
+			pending = &mieruUDPPending{}
+			a.pending[key] = pending
+			go a.dialStream(key, host, port, clientAddr, pending)
 		}
-		stream.lastActivity.Store(time.Now().Unix())
-		// в туннель — датаграмму ЦЕЛИКОМ (заголовок с dest не снимаем:
-		// такой формат ждёт mieru-сервер в RunUDPAssociateLoop)
-		if _, err := stream.tunnel.Write(buf[:n]); err != nil {
-			a.dropStream(key, stream)
-		}
+		pending.pushLocked(buf[:n])
+		a.mu.Unlock()
 	}
 }
 
-// streamCount — текущее число живых стримов (под мьютексом).
-func (a *mieruUDPAssoc) streamCount() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return len(a.streams)
+// pushLocked буферизует датаграмму до установления стрима; сверх
+// mieruUDPPendingBuf — дроп. Вызывающий держит мьютекс associate.
+func (p *mieruUDPPending) pushLocked(payload []byte) {
+	if p.bytes+len(payload) > mieruUDPPendingBuf {
+		return
+	}
+	p.pkts = append(p.pkts, append([]byte(nil), payload...))
+	p.bytes += len(payload)
 }
 
-// newStream лениво поднимает mieru-стрим на dest: UDP-адрес для DialContext
-// (IP — *net.UDPAddr, домен — FQDN-addr, резолвит сервер), PacketOverStreamTunnel
-// поверх и гороутина чтения ответов (туннель → SOCKS5-UDP-датаграмма → клиенту).
-// Ошибка чтения/записи — стрим удаляется из карты и закрывается.
-func (a *mieruUDPAssoc) newStream(key, host string, port int, clientAddr net.Addr) *mieruUDPStream {
+// dialStream — асинхронный подъём mieru-стрима на dest (аналог
+// socks5UDPAssoc.dialStream): dial с таймаутом и контекстом associate
+// (close отменяет зависший dial); успех — стрим зарегистрирован,
+// накопленные датаграммы сброшены, гороутина чтения ответов запущена.
+func (a *mieruUDPAssoc) dialStream(key, host string, port int, clientAddr net.Addr, pending *mieruUDPPending) {
 	var addr net.Addr
 	if ip := net.ParseIP(host); ip != nil {
 		addr = &net.UDPAddr{IP: ip, Port: port}
 	} else {
 		addr = mieruUDPTargetAddr{host: host, port: port}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), mieruUDPDialTimeout)
+	ctx, cancel := context.WithTimeout(a.ctx, mieruUDPDialTimeout)
 	defer cancel()
 	conn, err := a.client.DialContext(ctx, addr)
+
+	a.mu.Lock()
+	delete(a.pending, key)
 	if err != nil {
-		return nil
+		a.mu.Unlock()
+		return // диал не прошёл — датаграммы дропнуты
 	}
 	stream := &mieruUDPStream{tunnel: apicommon.NewPacketOverStreamTunnel(conn)}
 	stream.lastActivity.Store(time.Now().Unix())
-
-	a.mu.Lock()
 	a.streams[key] = stream
+	pkts := pending.pkts
 	a.mu.Unlock()
 
+	for _, p := range pkts {
+		if _, err := stream.tunnel.Write(p); err != nil {
+			a.dropStream(key, stream)
+			return
+		}
+	}
 	go func() {
 		buf := make([]byte, 65536)
 		for {
@@ -438,7 +491,6 @@ func (a *mieruUDPAssoc) newStream(key, host string, port int, clientAddr net.Add
 			}
 		}
 	}()
-	return stream
 }
 
 // dropStream закрывает и удаляет стрим из карты, если в карте ещё лежит
@@ -487,9 +539,13 @@ func (a *mieruUDPAssoc) reaper(stop <-chan struct{}) {
 // вызов безопасен — карта уже пуста.
 func (a *mieruUDPAssoc) close() {
 	_ = a.pc.Close()
+	if a.cancel != nil {
+		a.cancel()
+	}
 	a.mu.Lock()
 	streams := a.streams
 	a.streams = make(map[string]*mieruUDPStream)
+	a.pending = make(map[string]*mieruUDPPending)
 	a.mu.Unlock()
 	for _, s := range streams {
 		_ = s.tunnel.Close()

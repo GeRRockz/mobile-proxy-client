@@ -242,41 +242,44 @@ final class GeoDataManager: ObservableObject {
         default:
             throw GeoError.badResponse("Неизвестный файл: \(name)")
         }
-        
+
+        guard let url = URL(string: assetURL) else {
+            throw GeoError.badResponse("Некорректный URL файла \(name)")
+        }
         let fileURL = staging.appendingPathComponent(name)
-        
-        // Проверяем размер файла перед загрузкой
-        let (size, response) = try await URLSession.shared.data(for: URLRequest(url: URL(string: assetURL)!))
+        let limit = name.hasSuffix(".sha256sum") ? 4096 : maxFileSize
+
+        // Качаем во временный файл (не в память), размер проверяем и по
+        // Content-Length, и по факту — до записи в staging
+        let (tmpURL, response) = try await URLSession.shared.download(for: URLRequest(url: url))
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            try? FileManager.default.removeItem(at: tmpURL)
             throw GeoError.badResponse("Скачивание \(name): HTTP \(String(describing: (response as? HTTPURLResponse)?.statusCode))")
         }
-        
-        // Проверяем размер файла
-        if name == "geoip.dat" && size.count > maxFileSize {
-            throw GeoError.tooLarge("\(name) слишком большой: \(size.count) байт")
-        } else if name == "geosite.dat" && size.count > maxFileSize {
-            throw GeoError.tooLarge("\(name) слишком большой: \(size.count) байт")
+        if http.expectedContentLength > limit {
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw GeoError.tooLarge("\(name) слишком большой: \(http.expectedContentLength) байт")
         }
-        
-        // Для .sha256sum ограничиваем размер до 4096 байт
-        if name.hasSuffix(".sha256sum") && size.count > 4096 {
-            throw GeoError.tooLarge("\(name) слишком большой: \(size.count) байт")
+        let attrs = try? FileManager.default.attributesOfItem(atPath: tmpURL.path)
+        let size = (attrs?[.size] as? Int) ?? 0
+        if size > limit {
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw GeoError.tooLarge("\(name) слишком большой: \(size) байт")
         }
-        
-        // Проверяем размер файла перед чтением
-        try size.write(to: fileURL, options: .atomic)
-        
-        // Хешируем файл чанками для geoip.dat
+        try FileManager.default.moveItem(at: tmpURL, to: fileURL)
+
+        // Хешируем вне MainActor: SHA256 геобаз не должен фризить UI
         let digest: String
         if name == "geoip.dat" {
             digest = try await calculateSHA256Chunked(fileURL)
         } else {
-            // Для других файлов используем стандартный способ
-            let data = try Data(contentsOf: fileURL)
-            let sha256 = SHA256.hash(data: data)
-            digest = sha256.map { String(format: "%02x", $0) }.joined()
+            digest = try await Task.detached {
+                let data = try Data(contentsOf: fileURL)
+                let sha256 = SHA256.hash(data: data)
+                return sha256.map { String(format: "%02x", $0) }.joined()
+            }.value
         }
-        
+
         // Проверяем sha256-сумму из релиза
         let sumURL = releaseInfo.assets.first(where: { $0.name == "\(name).sha256sum" })?.browserDownloadURL ?? ""
         if !sumURL.isEmpty {
@@ -284,16 +287,16 @@ final class GeoDataManager: ObservableObject {
             guard let sumHttp = sumResponse as? HTTPURLResponse, sumHttp.statusCode == 200 else {
                 throw GeoError.badResponse("Скачивание \(name).sha256sum: HTTP")
             }
-            
+
             let expected = String(data: sumData, encoding: .utf8)?
                 .split(separator: " ").first.map { String($0) } ?? ""
-            
+
             guard digest.lowercased() == expected.lowercased() else {
                 throw GeoError.shaMismatch("\(name): sha256 не совпадает")
             }
         }
-        
-        metas[name] = Manifest.FileMeta(sha256: digest.lowercased(), size: size.count)
+
+        metas[name] = Manifest.FileMeta(sha256: digest.lowercased(), size: size)
     }
 
     private func cleanupStagingDirectories() {

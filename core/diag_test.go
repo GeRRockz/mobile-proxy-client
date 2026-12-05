@@ -348,3 +348,55 @@ func TestDiagOpenFluxRoutesHTTP(t *testing.T) {
 		}
 	}
 }
+
+// TestDiagReadTail: хвост файла читается seek'ом (не os.ReadFile всего
+// журнала): файл больше лимита — ровно tailLimit байт; меньше — целиком;
+// пустой/отсутствующий — ошибка/пусто.
+func TestDiagReadTail(t *testing.T) {
+	dir := t.TempDir()
+	big := filepath.Join(dir, "big.log")
+	payload := bytes.Repeat([]byte("x"), diagTailLimit+1234)
+	if err := os.WriteFile(big, payload, 0o644); err != nil {
+		t.Fatalf("write big: %v", err)
+	}
+	got, err := diagReadTail(big, diagTailLimit)
+	if err != nil {
+		t.Fatalf("diagReadTail big: %v", err)
+	}
+	if !bytes.Equal(got, payload[len(payload)-diagTailLimit:]) {
+		t.Fatalf("tail = %d bytes, want ровно последний %d", len(got), diagTailLimit)
+	}
+	// файл меньше лимита — целиком
+	small := filepath.Join(dir, "small.log")
+	if err := os.WriteFile(small, []byte("short"), 0o644); err != nil {
+		t.Fatalf("write small: %v", err)
+	}
+	got, err = diagReadTail(small, diagTailLimit)
+	if err != nil || string(got) != "short" {
+		t.Fatalf("diagReadTail small = %q, %v", got, err)
+	}
+	// отсутствующий — ошибка
+	if _, err := diagReadTail(filepath.Join(dir, "missing"), 10); err == nil {
+		t.Fatal("missing file: no error")
+	}
+}
+
+// TestDiagTokenOK: constant-time-проверка токена: пустой ожидаемый —
+// отказ всегда; совпадение — ок; иначе — отказ.
+func TestDiagTokenOK(t *testing.T) {
+	if diagTokenOK("x", "") {
+		t.Fatal("empty want must reject")
+	}
+	if diagTokenOK("", "secret") {
+		t.Fatal("empty got must reject")
+	}
+	if !diagTokenOK("secret", "secret") {
+		t.Fatal("equal tokens must pass")
+	}
+	if diagTokenOK("secret", "secreu") {
+		t.Fatal("different tokens must reject")
+	}
+	if diagTokenOK("secret2", "secret") {
+		t.Fatal("different-length tokens must reject")
+	}
+}

@@ -277,10 +277,14 @@ private struct YandexWebView: UIViewRepresentable {
         }
     }
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.cookieStore?.remove(coordinator)
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate, WKHTTPCookieStoreObserver {
         let onUpdate: (String, Bool) -> Void
         let onState: (Bool, String?) -> Void
-        private var cookieStore: WKHTTPCookieStore?
+        var cookieStore: WKHTTPCookieStore?
         var appliedReloadToken = 0
 
         init(
@@ -292,6 +296,35 @@ private struct YandexWebView: UIViewRepresentable {
         }
 
         // MARK: Навигация: индикатор загрузки + ошибка страницы
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url,
+                  let host = url.host?.lowercased(), !host.isEmpty
+            else {
+                decisionHandler(.allow)
+                return
+            }
+            if Self.isYandexHost(host) {
+                decisionHandler(.allow)
+            } else {
+                // Внешние домены — в Safari: сессия Яндекса остаётся в WebView
+                decisionHandler(.cancel)
+                Task { @MainActor in
+                    UIApplication.shared.open(url)
+                }
+            }
+        }
+
+        /// Домены проверки Яндекса: *.yandex.ru / *.yandex.net / passport.yandex.*
+        static func isYandexHost(_ host: String) -> Bool {
+            host == "yandex.ru" || host.hasSuffix(".yandex.ru")
+                || host == "yandex.net" || host.hasSuffix(".yandex.net")
+                || host.hasPrefix("passport.yandex.")
+        }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             emitState(loading: true, error: nil)
@@ -377,7 +410,7 @@ private struct YandexWebView: UIViewRepresentable {
             }
             let ranked = cookies
                 .enumerated()
-                .filter { $0.element.domain.hasSuffix("yandex.ru") }
+                .filter { $0.element.domain == "yandex.ru" || $0.element.domain.hasSuffix(".yandex.ru") }
                 .sorted { lhs, rhs in
                     let left = rank(lhs.element), right = rank(rhs.element)
                     return left != right ? left > right : lhs.offset < rhs.offset

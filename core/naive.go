@@ -129,7 +129,20 @@ func naiveStart(cfgJSON string) (string, error) {
 					continue
 				}
 			}
-			go handleSocks5(conn)
+			// клиентский conn регистрируем сразу после Accept (как в
+			// socks5Server.serve): naiveStop прерывает и зависшие в
+			// greeting/handshake соединения, снятие — при закрытии handle
+			naiveMu.Lock()
+			activeConns[conn] = struct{}{}
+			naiveMu.Unlock()
+			go func() {
+				defer func() {
+					naiveMu.Lock()
+					delete(activeConns, conn)
+					naiveMu.Unlock()
+				}()
+				handleSocks5(conn)
+			}()
 		}
 	}(ln, stopSignal)
 
@@ -414,9 +427,8 @@ func naiveDialWithPool(pool *naiveH2Pool, targetHost string, targetPort int) (ne
 	}, nil
 }
 
-func naiveDial(cfg NaiveConfig, host string, port int) (net.Conn, error) {
-	return naiveDialFromConfig(&cfg, host, port)
-}
+// naiveDial удалён (мёртвый код): в ядре и тестах вызовов нет —
+// диал всегда идёт через naiveDialFromConfig/naiveDialWithPool.
 
 type naiveConn struct {
 	reader io.Reader

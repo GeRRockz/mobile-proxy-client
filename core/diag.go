@@ -6,6 +6,7 @@ package main
 import "C"
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Параметры диагностического сервера журнала.
@@ -75,7 +77,7 @@ func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token, logPath := diagToken, diagLogPath
 	diagMu.Unlock()
 
-	if r.URL.Query().Get("token") != token || token == "" {
+	if !diagTokenOK(r.URL.Query().Get("token"), token) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -103,15 +105,47 @@ func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	data, err := os.ReadFile(path)
+	data, err := diagReadTail(path, diagTailLimit)
 	if err != nil || len(data) == 0 {
 		fmt.Fprint(w, diagEmptyText)
 		return
 	}
-	if len(data) > diagTailLimit {
-		data = data[len(data)-diagTailLimit:]
-	}
 	_, _ = w.Write(data)
+}
+
+// diagReadTail — хвост файла ДО tailLimit байт: seek в конец минус лимит
+// и чтение ограниченным буфером (os.ReadFile тянул весь журнал ради
+// обрезки — журнал бывает мегабайты).
+func diagReadTail(path string, tail int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() == 0 {
+		return nil, nil
+	}
+	off := st.Size() - int64(tail)
+	if off < 0 {
+		off = 0
+	}
+	if _, err := f.Seek(off, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(io.LimitReader(f, int64(tail)))
+}
+
+// diagTokenOK — проверка токена запроса: constant-time (subtle) — токен
+// диагностического endpoint'а может брутфорситься по таймингу.
+func diagTokenOK(got, want string) bool {
+	if want == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
 // diagOpenFluxPost — POST /openflux/* (токен обязателен): exit-ip,
@@ -120,7 +154,7 @@ func diagOpenFluxPost(w http.ResponseWriter, r *http.Request) {
 	diagMu.Lock()
 	token := diagToken
 	diagMu.Unlock()
-	if r.URL.Query().Get("token") != token || token == "" {
+	if !diagTokenOK(r.URL.Query().Get("token"), token) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -304,7 +338,14 @@ func startDiagServerImpl(port int, token, logPath string) (int, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", diagServeHTTP)
-	srv := &http.Server{Handler: mux}
+	// таймауты: медленный/зависший клиент не держит гороутину сервера
+	// (diag живёт в расширении — каждая гороутина в счёт бюджета памяти)
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	diagSrv = srv
 	go func() {
 		_ = srv.Serve(ln)

@@ -338,6 +338,7 @@ type openfluxCarrierWrap struct {
 	lastStartOK time.Time // последний успешный Start (не-connected-таймаут от него)
 	swapFails   uint      // циклы перезапуска «стартован, но не подключился»
 	failStreak  uint      // подряд неудачные попытки (парковка с N-й)
+	hungStarts  int       // зависшие (позднее таймаута) Start-гороутины
 
 	reserved  bool   // экономный режим: в резерве (линк снят, Start гейтится)
 	reserveOf string // имя активного носителя (причина резерва)
@@ -429,11 +430,20 @@ func (w *openfluxCarrierWrap) Start() error {
 	return err
 }
 
+// openfluxMaxHungStarts — лимит зависших поколений Start-гороутин на
+// носитель: их API не даёт отмены — по таймауту attemptStart
+// возвращается, а гороутина с зависшим Start живёт вечно (между
+// рестартами адаптера копятся). Сверх лимита носитель паркуется до
+// ручного retry событием «зависшие попытки старта».
+const openfluxMaxHungStarts = 3
+
 // attemptStart — реальная попытка с таймаутом «залипшего connecting»:
-// по таймауту возвращаемся НЕ ДОЖИДАЯСЬ завержшения Start (иначе зависли
+// по таймауту возвращаемся НЕ ДОЖИДАЯСЬ завершения Start (иначе зависли
 // бы навсегда вместе с Session.Stop на wg.Wait); запоздалый результат
 // игнорируется — buffered-канал получает его без блока, а seq-гвард не
-// даёт запоздалому defer тронуть состояние новой попытки.
+// даёт запоздалому завершению тронуть состояние новой попытки. Позднее
+// завершение считается ЗАВИСШИМ поколением: копятся в hungStarts, сверх
+// openfluxMaxHungStarts — парковка носителя.
 func (w *openfluxCarrierWrap) attemptStart() error {
 	w.mu.Lock()
 	tr := w.Transport
@@ -441,21 +451,53 @@ func (w *openfluxCarrierWrap) attemptStart() error {
 	seq := w.attemptSeq
 	w.mu.Unlock()
 
+	late := false // Start не завершился к таймауту (защита w.mu)
 	errCh := make(chan error, 1)
 	go func() {
-		defer func() {
-			w.mu.Lock()
-			if w.attemptSeq == seq {
-				w.attemptInFlight = false
+		err := tr.Start()
+		parkNow := false
+		hungCount := 0
+		w.mu.Lock()
+		if w.attemptSeq == seq {
+			w.attemptInFlight = false
+			if late {
+				w.hungStarts++
+			} else {
+				w.hungStarts = 0
 			}
-			w.mu.Unlock()
-		}()
-		errCh <- tr.Start()
+			hungCount = w.hungStarts
+			if w.hungStarts >= openfluxMaxHungStarts && !w.parked {
+				parkNow = true
+				w.parked = true
+				w.parkReason = fmt.Sprintf("зависшие попытки старта: %d подряд; повторите вручную", w.hungStarts)
+				w.parkUntil = time.Now().Add(openfluxParkInterval)
+			}
+		}
+		w.mu.Unlock()
+		if parkNow && w.hooks != nil && w.hooks.onCarrierStart != nil {
+			// событие в лог через канал перехвата Start; статус носителя
+			// скорректирует ближайший тик watchLoop (parked + причина)
+			w.hooks.onCarrierStart(w.name, fmt.Errorf(
+				"зависшие попытки старта: %d подряд — носитель запаркован до ручного retry", hungCount))
+		}
+		errCh <- err
 	}()
+	timer := time.NewTimer(openfluxAttemptTimeout)
+	defer timer.Stop()
 	select {
 	case err := <-errCh:
 		return err
-	case <-time.After(openfluxAttemptTimeout):
+	case <-timer.C:
+		// результат мог прийти одновременно с таймаутом (select между
+		// готовыми каналами выбирает случайно) — дренаж до метки late
+		select {
+		case err := <-errCh:
+			return err
+		default:
+		}
+		w.mu.Lock()
+		late = true
+		w.mu.Unlock()
 		return errOpenFluxAttemptTimeout
 	}
 }
@@ -2742,6 +2784,85 @@ func (a *openfluxAdapter) captchaStatusLocked(sessConnected bool) *openfluxCaptc
 
 // openfluxStatusJSON собирает JSON статуса (redacted). Порядок блокировок:
 // данные сессии собираются ДО a.mu.
+// openfluxStatus — типизированный снимок статуса адаптера: собирается
+// под a.mu, СЕРИАЛИЗУЕТСЯ после разблокировки (Marshal под мьютексом
+// держал бы адаптер — и все POST-хендлеры — на время кодирования).
+// Формат JSON совместим с прежним (map-версией): Swift парсит по ключам.
+type openfluxStatus struct {
+	Schema         int                     `json:"schema"`
+	State          string                  `json:"state"`
+	Memory         openfluxStatusMemory    `json:"memory"`
+	Error          string                  `json:"error"`
+	StartedAt      time.Time               `json:"startedAt"`
+	StateSince     time.Time               `json:"stateSince"`
+	Handshake      openfluxStatusHandshake `json:"handshake"`
+	Session        *openfluxStatusSession  `json:"session"` // nil → null (нет инстанса)
+	Carriers       []openfluxStatusCarrier `json:"carriers"`
+	Captcha        *openfluxCaptchaStatus  `json:"captcha"`
+	SocksAddr      string                  `json:"socksAddr"`
+	LogCursor      int64                   `json:"logCursor"`
+	LogDropped     uint64                  `json:"logDropped"`
+	ExitIP         openfluxExitIPResult    `json:"exitIP"`
+	DocumentStatus openfluxStatusDoc       `json:"documentStatus"`
+	Counters       openfluxStatusCounters  `json:"counters"`
+}
+
+type openfluxStatusMemory struct {
+	HeapAlloc uint64 `json:"heapAlloc"`
+	HeapSys   uint64 `json:"heapSys"`
+	NumGC     uint32 `json:"numGC"`
+	MemLimit  int64  `json:"memLimit"`
+}
+
+type openfluxStatusHandshake struct {
+	OK bool      `json:"ok"`
+	At time.Time `json:"at"`
+	MS int64     `json:"ms"`
+}
+
+type openfluxStatusSession struct {
+	Connected       bool                    `json:"connected"`
+	Mode            string                  `json:"mode"`
+	ActiveTransport string                  `json:"activeTransport"`
+	LiveTransports  []string                `json:"liveTransports"`
+	ManualCarrier   string                  `json:"manualCarrier"` // липкий ручной выбор (пусто — нет)
+	Stats           openfluxStatusSessStats `json:"stats"`
+}
+
+type openfluxStatusSessStats struct {
+	BytesSent     uint64 `json:"bytesSent"`
+	BytesReceived uint64 `json:"bytesReceived"`
+	PacketsSent   uint64 `json:"packetsSent"`
+	PacketsRecv   uint64 `json:"packetsRecv"`
+	Reconnects    uint64 `json:"reconnects"`
+	Connected     bool   `json:"connected"`
+}
+
+type openfluxStatusCarrier struct {
+	Type        string    `json:"type"`
+	Name        string    `json:"name"`
+	Priority    int       `json:"priority"`
+	State       string    `json:"state"`
+	Error       string    `json:"error"`
+	ErrorType   string    `json:"errorType,omitempty"` // непустое только: Swift рендерит «error (errorType)»
+	DocStatus   string    `json:"docStatus"`
+	Attempts    uint64    `json:"attempts"`
+	NextRetryAt time.Time `json:"nextRetryAt"`
+	HasCookies  bool      `json:"hasCookies"`
+	CookiesAt   time.Time `json:"cookiesAt"`
+	Updated     time.Time `json:"updated"`
+}
+
+type openfluxStatusDoc struct {
+	State   string `json:"state"`
+	Reason  string `json:"reason"`
+	Carrier string `json:"carrier"`
+}
+
+type openfluxStatusCounters struct {
+	CarrierStarts uint64 `json:"carrierStarts"`
+}
+
 func openfluxStatusJSON() []byte {
 	openfluxMu.Lock()
 	a := openfluxA
@@ -2751,112 +2872,97 @@ func openfluxStatusJSON() []byte {
 	}
 
 	// данные сессии — вне a.mu
+	var sess *openfluxStatusSession
 	inst := a.instSnapshot()
-	var sessData any
 	if inst != nil {
 		st := inst.sess.Stats()
-		sessData = map[string]any{
-			"connected":       inst.sess.IsConnected(),
-			"mode":            inst.sess.Mode(),
-			"activeTransport": inst.sess.ActiveTransport(),
-			"liveTransports":  inst.sess.LiveTransports(),
-			"stats": map[string]any{
-				"bytesSent":     st.BytesSent,
-				"bytesReceived": st.BytesReceived,
-				"packetsSent":   st.PacketsSent,
-				"packetsRecv":   st.PacketsRecv,
-				"reconnects":    st.Reconnects,
-				"connected":     st.Connected,
+		sess = &openfluxStatusSession{
+			Connected:       inst.sess.IsConnected(),
+			Mode:            inst.sess.Mode(),
+			ActiveTransport: inst.sess.ActiveTransport(),
+			LiveTransports:  inst.sess.LiveTransports(),
+			Stats: openfluxStatusSessStats{
+				BytesSent:     st.BytesSent,
+				BytesReceived: st.BytesReceived,
+				PacketsSent:   st.PacketsSent,
+				PacketsRecv:   st.PacketsRecv,
+				Reconnects:    st.Reconnects,
+				Connected:     st.Connected,
 			},
 		}
 	}
-
-	sessConnected := false
-	if sd, ok := sessData.(map[string]any); ok {
-		if v, ok := sd["connected"].(bool); ok {
-			sessConnected = v
-		}
-	}
+	sessConnected := sess != nil && sess.Connected
 
 	// память — вне a.mu (ReadMemStats останавливает мир)
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	memData := map[string]any{
-		"heapAlloc": ms.HeapAlloc,
-		"heapSys":   ms.HeapSys,
-		"numGC":     ms.NumGC,
-		"memLimit":  coreMemLimitSnapshot(),
+	mem := openfluxStatusMemory{
+		HeapAlloc: ms.HeapAlloc,
+		HeapSys:   ms.HeapSys,
+		NumGC:     ms.NumGC,
+		MemLimit:  coreMemLimitSnapshot(),
 	}
 
+	// снимок адаптера — под a.mu; сериализация — после разблокировки
+	status := openfluxStatus{
+		Schema:     1,
+		State:      a.state,
+		Memory:     mem,
+		StartedAt:  a.startedAt,
+		StateSince: a.stateAt,
+		Handshake: openfluxStatusHandshake{
+			OK: a.handshakeOK,
+			At: a.handshakeAt,
+			MS: a.handshakeDur.Milliseconds(),
+		},
+		Session:   sess,
+		SocksAddr: a.socksAddr,
+		ExitIP:    a.exitIP,
+	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	status.Error = a.startErr
 	// липкий ручной выбор (/openflux/activate) — в блок session: бейдж
 	// «выбран вручную» в UI (пусто — выбора нет)
-	if sd, ok := sessData.(map[string]any); ok {
-		sd["manualCarrier"] = a.manualSwitch
+	if status.Session != nil {
+		status.Session.ManualCarrier = a.manualSwitch
 	}
-	carriers := make([]map[string]any, 0, len(a.carrierOrder))
+	status.Carriers = make([]openfluxStatusCarrier, 0, len(a.carrierOrder))
 	docWorst, docReason, docCarrier := ofDocOK, "", ""
 	for _, name := range a.carrierOrder {
 		c := a.carriers[name]
 		if c == nil {
 			continue
 		}
-		state, doc, errText, errType := c.State, c.DocStatus, c.Error, c.ErrorType
+		entry := openfluxStatusCarrier{
+			Type: c.Type, Name: c.Name, Priority: c.Priority,
+			State: c.State, Error: c.Error, ErrorType: c.ErrorType,
+			DocStatus: c.DocStatus, Attempts: c.Attempts,
+			NextRetryAt: c.NextRetryAt, HasCookies: c.HasCookies,
+			CookiesAt: c.CookiesAt, Updated: c.Updated,
+		}
 		// Носитель с state=up («работает») не показывает ошибку — В ТОМ
 		// ЖЕ признаке, которым выставлен state (единый источник, не
 		// отдельный liveness-снимок: flappy-носитель — тик видел up —
 		// не покажет «работает»+красное). Причина остаётся в c.LastError
 		// для /activate-таймаута. Парковка/резерв не маскируются: их
 		// причина — часть статуса.
-		if state == ofCarrierUp {
-			doc, errText, errType = ofDocOK, "", ""
+		if entry.State == ofCarrierUp {
+			entry.DocStatus, entry.Error, entry.ErrorType = ofDocOK, "", ""
 		}
-		entry := map[string]any{
-			"type": c.Type, "name": c.Name, "priority": c.Priority,
-			"state": state, "error": errText,
-			"docStatus": doc, "attempts": c.Attempts,
-			"nextRetryAt": c.NextRetryAt, "hasCookies": c.HasCookies,
-			"cookiesAt": c.CookiesAt, "updated": c.Updated,
-		}
-		// errorType эмитим ТОЛЬКО непустым: Swift рендерит
-		// «error (errorType)» — пустое значение давало висящие «()»
-		// («резерв: активен direct ()»)
-		if errType != "" {
-			entry["errorType"] = errType
-		}
-		carriers = append(carriers, entry)
+		status.Carriers = append(status.Carriers, entry)
 		// worst-статус документа: captcha > login > unavailable > unknown > ok
-		if doc != ofDocOK && (docWorst == ofDocOK || docRank(doc) > docRank(docWorst)) {
-			docWorst, docReason, docCarrier = doc, errText, c.Name
+		if entry.DocStatus != ofDocOK && (docWorst == ofDocOK || docRank(entry.DocStatus) > docRank(docWorst)) {
+			docWorst, docReason, docCarrier = entry.DocStatus, entry.Error, entry.Name
 		}
 	}
-	return mustJSON(map[string]any{
-		"schema":     1,
-		"state":      a.state,
-		"memory":     memData,
-		"error":      a.startErr,
-		"startedAt":  a.startedAt,
-		"stateSince": a.stateAt,
-		"handshake": map[string]any{
-			"ok": a.handshakeOK,
-			"at": a.handshakeAt,
-			"ms": a.handshakeDur.Milliseconds(),
-		},
-		"session":    sessData,
-		"carriers":   carriers,
-		"captcha":    a.captchaStatusLocked(sessConnected),
-		"socksAddr":  a.socksAddr,
-		"logCursor":  a.logCursor,
-		"logDropped": a.logDropped,
-		"exitIP":     a.exitIP,
-		"documentStatus": map[string]any{
-			"state": docWorst, "reason": docReason, "carrier": docCarrier,
-		},
-		"counters": map[string]any{
-			"carrierStarts": a.carrierStarts,
-		},
-	})
+	status.Captcha = a.captchaStatusLocked(sessConnected)
+	status.LogCursor = a.logCursor
+	status.LogDropped = a.logDropped
+	status.DocumentStatus = openfluxStatusDoc{State: docWorst, Reason: docReason, Carrier: docCarrier}
+	status.Counters = openfluxStatusCounters{CarrierStarts: a.carrierStarts}
+	a.mu.Unlock()
+
+	return mustJSON(status)
 }
 
 // docRank ранжирует статусы документа для worst-выбора.

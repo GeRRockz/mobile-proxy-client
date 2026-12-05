@@ -151,7 +151,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
 
                 if let errStr {
-                    logger.error("startXray failed: \(errStr, privacy: .public)")
+                    logger.error("startXray failed: \(String(errStr.prefix(200)), privacy: .public)")
                     handler(NSError(
                         domain: "ru.gerrockz.kagi", code: 3,
                         userInfo: [NSLocalizedDescriptionKey: errStr]
@@ -271,8 +271,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return String(cString: err)
         }
         if let errStr {
-            os_log("startXray failed: %{public}@", log: log, type: .error, errStr)
-            fputs("--- restart failed: \(errStr) ---\n", stderr)
+            let brief = String(errStr.prefix(200))
+            os_log("startXray failed: %{public}@", log: log, type: .error, brief)
+            fputs("--- restart failed: \(brief) ---\n", stderr)
             return
         }
         fputs("--- restart ok ---\n", stderr)
@@ -288,12 +289,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return String(cString: s)
         }()
         os_log("core mem stats: %{public}@", log: log, type: .default, memStats)
-    }
-
-    private func coreVersion() -> String {
-        guard let v = xrayVersion() else { return "unknown" }
-        defer { freeString(v) }
-        return String(cString: v)
     }
 
     /// Ищет fd utun-интерфейса, созданного системой для этого туннеля.
@@ -322,7 +317,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             .providerConfiguration?["diagToken"] as? String
         if token == nil {
             token = UUID().uuidString
-            fputs("diag token (generated, app не передал): \(token!)\n", stderr)
+            // значение токена не логируем — только факт генерации
+            fputs("diag token generated (app не передал)\n", stderr)
         }
         guard let token, let logPath = Self.tunnelStderrURL()?.path else { return }
         token.withCString { tokenCStr in

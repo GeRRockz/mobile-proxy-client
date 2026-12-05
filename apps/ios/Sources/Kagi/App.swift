@@ -16,6 +16,11 @@ import CryptoKit
 
 // MARK: - Модель
 
+/// Хост подписки для заголовков/карточек
+func hostOf(_ url: String) -> String {
+    URL(string: url)?.host ?? url
+}
+
 func statusText(_ s: NEVPNStatus) -> String {
     switch s {
     case .invalid: return "Недоступно"
@@ -417,7 +422,7 @@ struct FetchError: Error {
             case .failure(let error):
                 self.errorText = error.message
             case .success(let headers, let data):
-                let items = Self.parseSubscriptionData(data)
+                let items = await Self.parseSubscriptionDataAsync(data)
                 guard !items.isEmpty else {
                     self.errorText = "Неизвестный формат подписки"
                     return
@@ -605,7 +610,7 @@ struct FetchError: Error {
             // Сеть/таймаут/HTTP-ошибка: список серверов не трогаем
             subErrors[id] = error.message
         case .success(let headers, let data):
-            let items = Self.parseSubscriptionData(data)
+            let items = await Self.parseSubscriptionDataAsync(data)
             guard !items.isEmpty else {
                 // Пустой/битый ответ (HTML вместо подписки и т.п.) не затирает список
                 subErrors[id] = "Панель вернула нечитаемый ответ — серверы не изменены"
@@ -724,14 +729,21 @@ struct FetchError: Error {
             request.setValue("iOS", forHTTPHeaderField: "X-Device-OS")
             request.setValue(Locale.current.identifier, forHTTPHeaderField: "X-Device-Locale")
         }
-        let configuration = URLSessionConfiguration.default
+        // ephemeral: без дискового кэша и cookie-хранилища (приватность)
+        let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 30
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await URLSession(configuration: configuration).data(for: request)
         } catch {
             return .failure(FetchError(message: Self.loadErrorText(error)))
+        }
+        // Лимит размера: гигантский ответ не тащим в парсер
+        if data.count > 10 * 1024 * 1024 {
+            return .failure(FetchError(message: "Слишком большой ответ подписки (>10 МБ)"))
         }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             let code = http.statusCode
@@ -894,9 +906,16 @@ struct FetchError: Error {
         return line
     }
 
+    /// Разбор тела подписки вне MainActor: большие ответы не фризят UI
+    nonisolated static func parseSubscriptionDataAsync(_ data: Data) async -> [SavedServer] {
+        await Task.detached {
+            parseSubscriptionData(data)
+        }.value
+    }
+
     /// base64/base64url -> Data (весь body, допуская whitespace/переносы).
     /// -_ заменяет на +/, паддинг добиваем.
-    static func base64Decode(_ data: Data) -> Data? {
+    nonisolated static func base64Decode(_ data: Data) -> Data? {
         guard let text = String(data: data, encoding: .utf8) else { return nil }
         return ShareLinkParser.base64Decode(text)
     }
@@ -904,7 +923,7 @@ struct FetchError: Error {
     /// Парсинг тела подписки: XRAY_JSON-массив конфигов ИЛИ «классические»
     /// share-ссылки (vless/trojan/ss/vmess/hysteria2/naive/mieru/awg/openflux) в base64/тексте.
     /// Возвращает [] если формат не распознан.
-    static func parseSubscriptionData(_ data: Data) -> [SavedServer] {
+    nonisolated static func parseSubscriptionData(_ data: Data) -> [SavedServer] {
         // 1) XRAY_JSON: массив конфигов
         if let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             return ShareLinkParser.parseXrayConfigArray(array)
@@ -932,7 +951,7 @@ struct FetchError: Error {
     /// openflux:// -> JSON-обёртка {"openflux":{...}} (Xray-конфиг из них
     /// строит ядро, startNaiveTunnel / startMieruTunnel / startAwgTunnel /
     /// startOpenFluxTunnel). nil — ссылка не распознана.
-    private static func makeSavedServerFromShareLink(_ link: String) -> SavedServer? {
+    nonisolated private static func makeSavedServerFromShareLink(_ link: String) -> SavedServer? {
         // naive-, mieru- и openflux-профили: конфиг остаётся обёрткой,
         // tun-inbound не инъектируем
         let wrapperJSON = ShareLinkParser.parseNaiveLink(link)
@@ -992,7 +1011,7 @@ struct FetchError: Error {
     }
 
     /// Строки с share-ссылками (xxx://) -> серверы в формате Xray-конфига
-    private static func parseShareLinks(_ body: String) -> [SavedServer] {
+    nonisolated private static func parseShareLinks(_ body: String) -> [SavedServer] {
         var items: [SavedServer] = []
         for line in body.split(whereSeparator: { $0.isNewline }) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -2198,15 +2217,7 @@ final class TrafficStatsModel: ObservableObject {
     }
 
     private static func readCounters() async -> (up: Int, down: Int)? {
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = "127.0.0.1"
-        components.port = TunnelLogStore.diagPort
-        components.path = "/traffic"
-        components.queryItems = [URLQueryItem(name: "token", value: TunnelLogStore.diagToken)]
-        guard let url = components.url else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 3
+        guard let request = DiagHTTP.makeRequest(path: "/traffic") else { return nil }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2524,9 +2535,6 @@ struct HomeView: View {
         .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func hostOf(_ url: String) -> String {
-        URL(string: url)?.host ?? url
-    }
 }
 
 // MARK: - Выбор сервера
@@ -2539,10 +2547,6 @@ struct ServerPickerView: View {
 
     private var activeSub: Subscription? {
         vm.subs.first { $0.id == vm.activeSubID }
-    }
-
-    private func hostOf(_ url: String) -> String {
-        URL(string: url)?.host ?? url
     }
 
     var body: some View {
@@ -3083,10 +3087,6 @@ struct ServersView: View {
         vm.errorText = nil
     }
 
-    private func hostOf(_ url: String) -> String {
-        URL(string: url)?.host ?? url
-    }
-
     private func serverCountText(_ count: Int) -> String {
         let mod10 = count % 10
         let mod100 = count % 100
@@ -3263,7 +3263,7 @@ private struct QRScannerSheet: View {
     private func handle(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
-        let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://"]
+        let shareSchemes = ["vless://", "trojan://", "ss://", "vmess://", "hysteria2://", "hy2://", "naive://", "naive+https://", "mieru://", "mierus://", "vpn://", "openflux://"]
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
             || shareSchemes.contains(where: { lower.hasPrefix($0) })
         {

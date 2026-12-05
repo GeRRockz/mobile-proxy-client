@@ -214,15 +214,31 @@ func (s *socks5UDPStream) touch() {
 
 // socks5UDPAssoc — состояние одного SOCKS5 UDP ASSOCIATE: локальный
 // UDP-сокет, адрес клиента (фиксируем по первой датаграмме, чужие
-// игнорируем) и карта стримов по dest.
+// игнорируем), карта стримов по dest и pending-диалы (serve не
+// блокируется на dialTimeout). Контекст отменяется в close: зависшие
+// dial'ы прибираются вместе с associate.
 type socks5UDPAssoc struct {
 	backend     socks5Backend
 	pc          *net.UDPConn
 	mu          sync.Mutex
 	clientAddr  net.Addr
 	streams     map[string]*socks5UDPStream
+	pending     map[string]*socks5UDPPending
 	dialTimeout time.Duration
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
+
+// socks5UDPPending — идущий dial стрима и датаграммы, ждущие его
+// установления (буфер ограничен: переполнение — дроп, не OOM).
+// Вызывающий держит мьютекс associate.
+type socks5UDPPending struct {
+	pkts  [][]byte
+	bytes int
+}
+
+// socks5UDPPendingBuf — потолок буфера pending-диалов на dest.
+const socks5UDPPendingBuf = 128 * 1024
 
 // udpAssociate обслуживает SOCKS5 UDP ASSOCIATE: поднимает локальный
 // UDP-сокет, отвечает клиенту его адресом (BND) и гоняет датаграммы
@@ -237,12 +253,17 @@ func (s *socks5Server) udpAssociate(conn net.Conn, backend socks5Backend) {
 		conn.Write(socksReply(0x01))
 		return
 	}
+	// жизненный цикл associate: отмена прибирает зависшие dial'ы
+	assocCtx, assocCancel := context.WithCancel(context.Background())
 
 	assoc := &socks5UDPAssoc{
 		backend:     backend,
 		pc:          pc,
 		streams:     make(map[string]*socks5UDPStream),
+		pending:     make(map[string]*socks5UDPPending),
 		dialTimeout: s.dialTimeout,
+		ctx:         assocCtx,
+		cancel:      assocCancel,
 	}
 	s.mu.Lock()
 	s.udpAssocs[assoc] = struct{}{}
@@ -285,7 +306,9 @@ func (s *socks5Server) udpAssociate(conn net.Conn, backend socks5Backend) {
 
 // serve — цикл чтения датаграмм из локального сокета: клиента фиксируем
 // по первой датаграмме (ответы шлём только ему), чужие адреса игнорируем;
-// каждую датаграмму разбираем и пишем payload в стрим её dest.
+// каждую датаграмму разбираем и пишем payload в стрим её dest. Новый
+// dest — диал в ГОРОУТИНЕ (serve не блокируется на dialTimeout), датаграммы
+// копятся в pending до установления стрима.
 func (a *socks5UDPAssoc) serve() {
 	buf := make([]byte, 65536)
 	for {
@@ -311,47 +334,68 @@ func (a *socks5UDPAssoc) serve() {
 
 		key := net.JoinHostPort(host, strconv.Itoa(port))
 		a.mu.Lock()
-		stream := a.streams[key]
-		a.mu.Unlock()
-		if stream == nil {
-			if a.streamCount() >= socks5UDPMaxStreams {
+		if stream := a.streams[key]; stream != nil {
+			a.mu.Unlock()
+			stream.touch()
+			if _, err := stream.conn.Write(payload); err != nil {
+				a.dropStream(key, stream)
+			}
+			continue
+		}
+		pending := a.pending[key]
+		if pending == nil {
+			if len(a.streams)+len(a.pending) >= socks5UDPMaxStreams {
+				a.mu.Unlock()
 				continue // лимит стримов — дроп датаграммы, не ошибка
 			}
-			stream = a.newStream(key, host, port, clientAddr)
-			if stream == nil {
-				continue // сокет не поднялся — дроп
-			}
+			pending = &socks5UDPPending{}
+			a.pending[key] = pending
+			go a.dialStream(key, host, port, clientAddr, pending)
 		}
-		stream.touch()
-		if _, err := stream.conn.Write(payload); err != nil {
-			a.dropStream(key, stream)
-		}
+		pending.pushLocked(payload)
+		a.mu.Unlock()
 	}
 }
 
-// streamCount — текущее число живых стримов (под мьютексом).
-func (a *socks5UDPAssoc) streamCount() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return len(a.streams)
+// pushLocked буферизует датаграмму до установления стрима; сверх
+// socks5UDPPendingBuf — дроп (буфер не растёт бесконечно). Вызывающий
+// держит мьютекс associate.
+func (p *socks5UDPPending) pushLocked(payload []byte) {
+	if p.bytes+len(payload) > socks5UDPPendingBuf {
+		return
+	}
+	p.pkts = append(p.pkts, append([]byte(nil), payload...))
+	p.bytes += len(payload)
 }
 
-// newStream поднимает датаграммный сокет backend'а на dest и гороутину
-// чтения ответов: датаграмма → SOCKS5 UDP-заголовок (dest) → клиенту.
-func (a *socks5UDPAssoc) newStream(key, host string, port int, clientAddr net.Addr) *socks5UDPStream {
-	ctx, cancel := context.WithTimeout(context.Background(), a.dialTimeout)
+// dialStream — асинхронный подъём стрима backend'а на dest: dial с
+// таймаутом и контекстом associate (close отменяет зависший dial).
+// Успех — стрим регистрируется, накопленные датаграммы сбрасываются в
+// него, стартует гороутина чтения ответов; ошибка — pending снят (данные
+// дропнуты, serve продолжается).
+func (a *socks5UDPAssoc) dialStream(key, host string, port int, clientAddr net.Addr, pending *socks5UDPPending) {
+	ctx, cancel := context.WithTimeout(a.ctx, a.dialTimeout)
 	defer cancel()
 	conn, err := a.backend.DialUDP(ctx, host, port)
+
+	a.mu.Lock()
+	delete(a.pending, key)
 	if err != nil {
-		return nil
+		a.mu.Unlock()
+		return
 	}
 	stream := &socks5UDPStream{conn: conn}
 	stream.touch()
-
-	a.mu.Lock()
 	a.streams[key] = stream
+	pkts := pending.pkts
 	a.mu.Unlock()
 
+	for _, p := range pkts {
+		if _, err := conn.Write(p); err != nil {
+			a.dropStream(key, stream)
+			return
+		}
+	}
 	go func() {
 		buf := make([]byte, 65536)
 		for {
@@ -370,8 +414,9 @@ func (a *socks5UDPAssoc) newStream(key, host string, port int, clientAddr net.Ad
 			}
 		}
 	}()
-	return stream
 }
+
+// newStream удалён: подъём стрима — dialStream (асинхронно из serve).
 
 // dropStream закрывает и удаляет стрим из карты, если в карте ещё лежит
 // именно он.
@@ -415,13 +460,18 @@ func (a *socks5UDPAssoc) reaper(stop <-chan struct{}) {
 	}
 }
 
-// close гасит associate: UDP-сокет (будит serve) и все стримы. Повторный
-// вызов безопасен — карта уже пуста.
+// close гасит associate: UDP-сокет (будит serve), все стримы и
+// pending-диалы (контекст отменяет зависшие dial'ы). Повторный вызов
+// безопасен — карта уже пуста.
 func (a *socks5UDPAssoc) close() {
 	_ = a.pc.Close()
+	if a.cancel != nil {
+		a.cancel()
+	}
 	a.mu.Lock()
 	streams := a.streams
 	a.streams = make(map[string]*socks5UDPStream)
+	a.pending = make(map[string]*socks5UDPPending)
 	a.mu.Unlock()
 	for _, s := range streams {
 		_ = s.conn.Close()
