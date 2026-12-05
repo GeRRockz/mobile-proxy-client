@@ -763,6 +763,60 @@ func TestInjectStatsConfig(t *testing.T) {
 	}
 }
 
+// TestInjectFedarishaLogInfo: fedarisha-профиль без секции log получает
+// {"loglevel":"info"} (дефолтный warning скрывает диагностику S3-сессий);
+// существующая секция log не затирается; обычный конфиг не трогается.
+func TestInjectFedarishaLogInfo(t *testing.T) {
+	// fedarisha без log → инжекция info
+	cfg := mustParse(t, fedarishaRoutingTestConfig)
+	if _, ok := cfg["log"]; ok {
+		t.Fatalf("test config must not contain log section")
+	}
+	if !injectFedarishaLogInfo(cfg) {
+		t.Fatalf("fedarisha without log must be injected")
+	}
+	log, ok := cfg["log"].(map[string]any)
+	if !ok || log["loglevel"] != "info" {
+		t.Fatalf("log.loglevel must be info, got %v", cfg["log"])
+	}
+	// инжекция не трогает остальное
+	orig := mustParse(t, fedarishaRoutingTestConfig)
+	for _, key := range []string{"inbounds", "outbounds", "routing", "dns"} {
+		if !reflect.DeepEqual(cfg[key], orig[key]) {
+			t.Errorf("section %s modified by log injection:\n got %v\nwant %v", key, cfg[key], orig[key])
+		}
+	}
+
+	// fedarisha с существующей секцией log (даже warning) — не тронуто
+	cfg = mustParse(t, fedarishaRoutingTestConfig)
+	cfg["log"] = map[string]any{"loglevel": "warning"}
+	if injectFedarishaLogInfo(cfg) {
+		t.Fatalf("existing log section must not be touched")
+	}
+	if log, _ := cfg["log"].(map[string]any); log == nil || log["loglevel"] != "warning" {
+		t.Fatalf("log.loglevel must stay warning, got %v", cfg["log"])
+	}
+
+	// "log": null — секции фактически нет, инжектируем
+	cfg = mustParse(t, fedarishaRoutingTestConfig)
+	cfg["log"] = nil
+	if !injectFedarishaLogInfo(cfg) {
+		t.Fatalf("null log section must be treated as missing")
+	}
+	if log, _ := cfg["log"].(map[string]any); log == nil || log["loglevel"] != "info" {
+		t.Fatalf("log.loglevel must be info, got %v", cfg["log"])
+	}
+
+	// обычный конфиг без log — не трогаем
+	cfg = mustParse(t, testConfig)
+	if injectFedarishaLogInfo(cfg) {
+		t.Fatalf("non-fedarisha config must not be injected")
+	}
+	if _, ok := cfg["log"]; ok {
+		t.Fatalf("log section must not be added to non-fedarisha config")
+	}
+}
+
 // TestTrafficStatsEndToEnd: реальный инстанс Xray (dokodemo-инбаунд с тегом
 // tun — findTunInboundTag принимает dokodemo-door) + freedom: старт через
 // startXrayInternal инжектит stats; трафик через инбаунд растит счётчики

@@ -397,6 +397,25 @@ func hasFedarishaOutbound(cfg map[string]any) bool {
 	return false
 }
 
+// injectFedarishaLogInfo — для fedarisha-профиля без секции "log" ставит
+// {"loglevel":"info"} (возвращает true, если конфиг изменён). Дефолтный
+// уровень warning скрывает info-логи dial'а S3-сессий, а диагностика
+// fedarisha на устройстве идёт по журналу туннеля. Существующая секция
+// log не затирается — это осознанный выбор автора профиля ("log": null
+// считается отсутствием секции). Свежие профили уже несут log/info из
+// buildConfig — инжекция только для старых. Не-fedarisha-конфиги не
+// трогаются вовсе. Вызывается startXrayInternal для всех конфигов.
+func injectFedarishaLogInfo(cfg map[string]any) bool {
+	if !hasFedarishaOutbound(cfg) {
+		return false
+	}
+	if v, present := cfg["log"]; present && v != nil {
+		return false
+	}
+	cfg["log"] = map[string]any{"loglevel": "info"}
+	return true
+}
+
 // findTunInboundTag — тег TUN-инбаунда (protocol "tun"/"dokodemo-door").
 // Если неоднозначно/не найдено — первый inbound, добавленный приложением.
 func findTunInboundTag(cfg map[string]any) string {

@@ -29,6 +29,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	featurestats "github.com/xtls/xray-core/features/stats"
 	_ "github.com/xtls/xray-core/main/distro/all"
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -487,12 +488,30 @@ func startXray(configJSON *C.char) (ret *C.char) {
 	return nil
 }
 
+// stdoutToStderrOnce — одноразовый редирект stdout процесса на stderr.
+var stdoutToStderrOnce sync.Once
+
+// redirectStdoutToStderr направляет stdout в stderr: консольный лог Xray
+// (common/log) пишет в os.Stdout, а журнал туннеля на iOS читает stderr —
+// без редиректа [Info]-логи и ошибки dial'а в журнал не попадают. В
+// app-extension stdout никуда не выводится вовсе. Dup2 может вернуть
+// ошибку — логируем в stderr и продолжаем (не фейлим старт).
+func redirectStdoutToStderr() {
+	stdoutToStderrOnce.Do(func() {
+		if err := unix.Dup2(unix.Stderr, unix.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "stdout->stderr redirect failed: %v\n", err)
+		}
+	})
+}
+
 // startXrayInternal запускает экземпляр Xray из JSON-конфига cfg
 // (cfg должен быть уже нормализован через normalizeXHTTP).
 // startXray и startNaiveTunnel / startMieruTunnel (naive.go / mieru.go)
 // пользуются одной точкой входа. Перед загрузкой включает счётчики
-// трафика (injectStatsConfig) для coreTrafficStats — для всех режимов.
+// трафика (injectStatsConfig) для coreTrafficStats — для всех режимов;
+// fedarisha-профилям без секции log инжектирует loglevel info.
 func startXrayInternal(cfg string) error {
+	redirectStdoutToStderr()
 	mu.Lock()
 	defer mu.Unlock()
 	if instance != nil {
@@ -503,7 +522,11 @@ func startXrayInternal(cfg string) error {
 	if parsed := map[string]any{}; json.Unmarshal([]byte(cfg), &parsed) == nil && parsed != nil {
 		tunTag = findTunInboundTag(parsed)
 		obTags = xrayOutboundTagsOf(parsed)
-		if injectStatsMap(parsed) {
+		changed := injectStatsMap(parsed)
+		if injectFedarishaLogInfo(parsed) {
+			changed = true
+		}
+		if changed {
 			if raw, err := json.Marshal(parsed); err == nil {
 				cfg = string(raw)
 			}
