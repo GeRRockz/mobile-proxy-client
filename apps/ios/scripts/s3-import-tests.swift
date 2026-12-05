@@ -197,7 +197,7 @@ struct S3ImportTests {
 
         // Дефолты формы: prefix/sessionsDir и тюнинг reference-клиента
         let defaults = ShareLinkParser.Fields()
-        expect(defaults.prefix == "fedarisha/", "дефолт prefix = fedarisha/")
+        expect(defaults.prefix == "fedarisha/4/", "дефолт prefix = fedarisha/4/ (ID клиента)")
         expect(defaults.sessionsDir == "sessions", "дефолт sessionsDir = sessions")
         expect(defaults.idleTimeoutSec == 300, "дефолт idleTimeoutSec = 300")
         expect(defaults.pollIntervalMs == 100, "дефолт pollIntervalMs = 100")
@@ -300,6 +300,19 @@ struct S3ImportTests {
             expect(false, "в разреженном конфиге есть settings.storage")
         }
 
+        // Дефолт Fields: prefix с ID клиента попадает в собранный JSON
+        var defaultsOnly = ShareLinkParser.Fields()
+        defaultsOnly.endpoint = "https://s3.example"
+        defaultsOnly.bucket = "B"
+        defaultsOnly.accessKey = "AK-placeholder"
+        defaultsOnly.secretKey = "SK-placeholder"
+        if let storage = builtStorage(ShareLinkParser.FedarishaProfile.buildConfig(defaultsOnly)) {
+            expect(storage["prefix"] as? String == "fedarisha/4/",
+                   "дефолт prefix (fedarisha/4/) попадает в собранный JSON")
+        } else {
+            expect(false, "в конфиге из дефолтных полей есть settings.storage")
+        }
+
         // Round-trip: поля -> JSON -> разбор обратно в поля
         let roundTrip = ShareLinkParser.FedarishaProfile.parseFields(jsonString(builtConfig))
         expect(roundTrip == formFields, "round-trip поля -> JSON -> поля без потерь")
@@ -328,7 +341,7 @@ struct S3ImportTests {
         minimal["outbounds"] = minOutbounds
         if let minimalFields = ShareLinkParser.FedarishaProfile.parseFields(jsonString(minimal)) {
             expect(minimalFields.region == "", "отсутствующий region -> пустое поле")
-            expect(minimalFields.prefix == "fedarisha/", "отсутствующий prefix -> дефолт формы")
+            expect(minimalFields.prefix == "fedarisha/4/", "отсутствующий prefix -> дефолт формы")
             expect(minimalFields.sessionsDir == "sessions", "отсутствующий sessionsDir -> дефолт формы")
             expect(minimalFields.idleTimeoutSec == 300 && minimalFields.pollIntervalMs == 100
                   && minimalFields.writeIntervalMs == 20 && minimalFields.maxFileSizeBytes == 2_097_152,

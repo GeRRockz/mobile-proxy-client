@@ -982,7 +982,12 @@ enum ShareLinkParser {
         var endpoint = ""
         var region = ""
         var bucket = ""
-        var prefix = "fedarisha/"
+        /// Дефолт prefix: включает ID клиента из серверного конфига ("4") —
+    /// сервер сканирует сессии в "<prefix><clientID>/sessions/", hello-файлы
+    /// клиента без него падают мимо и сессия не устанавливается
+    /// («server did not ACK»). Серверные конфиги бывают разные — поле
+    /// редактируется, это только дефолт
+    var prefix = "fedarisha/4/"
         var sessionsDir = "sessions"
         var accessKey = ""
         var secretKey = ""
