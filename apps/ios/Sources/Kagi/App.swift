@@ -3724,6 +3724,11 @@ struct SettingsView: View {
     @AppStorage("settings.showDiag")
     private var showDiag = false
 
+    /// Строка «Версия» зажата (визуальный отклик на жест): подсветка+
+    /// лёгкое сжатие, сбрасывается при активации, уходе пальца или
+    /// отмене жеста (onPressingChanged false)
+    @State private var versionPressed = false
+
     /// Первый непустой check-url-via-proxy из подписок (пресет «Из подписки»)
     private var subCheckURL: String? {
         vm.subs.first { !$0.checkURL.isEmpty }?.checkURL
@@ -4046,10 +4051,23 @@ struct SettingsView: View {
                 }
                 Section("О приложении") {
                     LabeledContent("Версия", value: "0.1 (прототип)")
+                        .scaleEffect(versionPressed ? 0.97 : 1)
+                        .background(
+                            theme.accentColor.opacity(versionPressed ? 0.1 : 0),
+                            in: RoundedRectangle(cornerRadius: 10)
+                        )
+                        .animation(.easeOut(duration: 0.1), value: versionPressed)
                         .cardRow()
                         .contentShape(Rectangle())
+                        // maximumDistance (дефолт 10): сдвиг пальца дальше —
+                        // жест отменяется, пан List забирает скролл, подсветка
+                        // сбрасывается onPressingChanged(false)
                         .onLongPressGesture(minimumDuration: 1.2) {
+                            versionPressed = false
                             showDiag.toggle()
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        } onPressingChanged: { pressing in
+                            versionPressed = pressing
                         }
                     LabeledContent("Ядро", value: "Xray-core")
                         .cardRow()
