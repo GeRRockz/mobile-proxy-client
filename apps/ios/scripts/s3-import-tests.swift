@@ -48,6 +48,22 @@ struct S3ImportTests {
         return String(data: data, encoding: .utf8)!
     }
 
+    /// settings.storage fedarisha-outbound'а конфига, собранного формой
+    static func builtStorage(_ config: [String: Any]) -> [String: Any]? {
+        let outbounds = config["outbounds"] as? [[String: Any]] ?? []
+        guard let outbound = outbounds.first(where: { ($0["protocol"] as? String) == "fedarisha" })
+        else { return nil }
+        return (outbound["settings"] as? [String: Any])?["storage"] as? [String: Any]
+    }
+
+    /// settings.tuning fedarisha-outbound'а конфига, собранного формой
+    static func builtTuning(_ config: [String: Any]) -> [String: Any]? {
+        let outbounds = config["outbounds"] as? [[String: Any]] ?? []
+        guard let outbound = outbounds.first(where: { ($0["protocol"] as? String) == "fedarisha" })
+        else { return nil }
+        return (outbound["settings"] as? [String: Any])?["tuning"] as? [String: Any]
+    }
+
     /// Конфиг fedarisha без одного поля storage (или с заменой поля).
     static func fedConfig(without field: String, type: String? = nil) -> [String: Any] {
         var config = validFedConfig
@@ -176,6 +192,186 @@ struct S3ImportTests {
             expectEqual(ShareLinkParser.fedarishaBadgeProtocol(saved.json), "s3",
                         "сохранённый fedarisha-сервер детектируется как \"s3\"")
         }
+
+        // MARK: Форма S3-профиля (итерация 4)
+
+        // Дефолты формы: prefix/sessionsDir и тюнинг reference-клиента
+        let defaults = ShareLinkParser.Fields()
+        expect(defaults.prefix == "fedarisha/", "дефолт prefix = fedarisha/")
+        expect(defaults.sessionsDir == "sessions", "дефолт sessionsDir = sessions")
+        expect(defaults.idleTimeoutSec == 300, "дефолт idleTimeoutSec = 300")
+        expect(defaults.pollIntervalMs == 100, "дефолт pollIntervalMs = 100")
+        expect(defaults.writeIntervalMs == 20, "дефолт writeIntervalMs = 20")
+        expect(defaults.maxFileSizeBytes == 2_097_152, "дефолт maxFileSizeBytes = 2097152")
+
+        // Валидация: корректные поля проходят
+        let formFields = ShareLinkParser.Fields(
+            name: "Мой S3", endpoint: "https://s3.ru1.storage.beget.cloud",
+            region: "ru1", bucket: "B", prefix: "fedarisha/4/",
+            sessionsDir: "sessions", accessKey: "AK-placeholder",
+            secretKey: "SK-placeholder"
+        )
+        expect(ShareLinkParser.FedarishaProfile.validate(formFields) == nil,
+               "валидные поля формы проходят валидацию")
+
+        // Валидация: каждое пустое обязательное поле даёт ошибку с его именем
+        for (label, mutate) in [("Endpoint", { (f: inout ShareLinkParser.Fields) in f.endpoint = "" }),
+                                ("Bucket", { (f: inout ShareLinkParser.Fields) in f.bucket = " " }),
+                                ("Access Key", { (f: inout ShareLinkParser.Fields) in f.accessKey = "" }),
+                                ("Secret Key", { (f: inout ShareLinkParser.Fields) in f.secretKey = "" })] {
+            var f = formFields
+            mutate(&f)
+            let error = ShareLinkParser.FedarishaProfile.validate(f)
+            expect(error != nil, "пустой \(label) даёт ошибку валидации")
+            expect(error?.contains(label) == true,
+                   "ошибка про \(label) называет поле (получено: \(error ?? "nil"))")
+        }
+
+        // Валидация: неположительные числовые поля отклоняются
+        for (label, mutate) in [("idleTimeoutSec", { (f: inout ShareLinkParser.Fields) in f.idleTimeoutSec = 0 }),
+                                ("pollIntervalMs", { (f: inout ShareLinkParser.Fields) in f.pollIntervalMs = -5 }),
+                                ("writeIntervalMs", { (f: inout ShareLinkParser.Fields) in f.writeIntervalMs = 0 }),
+                                ("maxFileSizeBytes", { (f: inout ShareLinkParser.Fields) in f.maxFileSizeBytes = -1 })] {
+            var f = formFields
+            mutate(&f)
+            let error = ShareLinkParser.FedarishaProfile.validate(f)
+            expect(error != nil && error?.contains(label) == true,
+                   "неположительный \(label) даёт ошибку (получено: \(error ?? "nil"))")
+        }
+
+        // Валидация: значения ключей не попадают в тексты ошибок
+        var leaky = formFields
+        leaky.secretKey = ""
+        let leakError = ShareLinkParser.FedarishaProfile.validate(leaky) ?? ""
+        expect(!leakError.contains("AK-placeholder") && !leakError.contains("SK-placeholder"),
+               "ключи не утекают в ошибку валидации формы")
+
+        // Сборка JSON: структура конфига (fedarisha + freedom + routing)
+        let builtConfig = ShareLinkParser.FedarishaProfile.buildConfig(formFields)
+        expect(ShareLinkParser.validateFedarishaConfig(builtConfig) == nil,
+               "собранный из формы конфиг проходит fedarisha-валидацию")
+        expectEqual(ShareLinkParser.fedarishaBadgeProtocol(jsonString(builtConfig)), "s3",
+                    "собранный конфиг детектируется как \"s3\"")
+        let builtOutbounds = builtConfig["outbounds"] as? [[String: Any]] ?? []
+        expect(builtOutbounds.count == 2, "в собранном конфиге 2 outbound'а (proxy + direct)")
+        expect(builtOutbounds.last?["protocol"] as? String == "freedom",
+               "второй outbound собранного конфига — freedom (direct)")
+        let builtRules = (builtConfig["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
+        expect(builtRules.first?["outboundTag"] as? String == "proxy"
+              && builtRules.first?["network"] as? String == "tcp,udp",
+              "routing собранного конфига ведёт tcp,udp в proxy")
+        if let storage = builtStorage(builtConfig) {
+            expect(storage["type"] as? String == "s3", "storage.type собранного конфига = s3")
+            expect(storage["region"] as? String == "ru1", "region попадает в storage")
+            expect(storage["prefix"] as? String == "fedarisha/4/", "prefix попадает в storage")
+            expect(storage["sessionsDir"] as? String == "sessions", "sessionsDir попадает в storage")
+        } else {
+            expect(false, "в собранном конфиге есть settings.storage")
+        }
+        if let tuning = builtTuning(builtConfig) {
+            expect(tuning["idleTimeoutSec"] as? Int == 300
+                  && tuning["pollIntervalMs"] as? Int == 100
+                  && tuning["writeIntervalMs"] as? Int == 20
+                  && tuning["maxFileSizeBytes"] as? Int == 2_097_152,
+                   "тюнинг собранного конфига совпадает с полями формы")
+        } else {
+            expect(false, "в собранном конфиге есть settings.tuning")
+        }
+
+        // omitempty: пустые region/prefix/sessionsDir не попадают в storage
+        var sparse = formFields
+        sparse.region = " "
+        sparse.prefix = ""
+        sparse.sessionsDir = ""
+        let sparseConfig = ShareLinkParser.FedarishaProfile.buildConfig(sparse)
+        if let storage = builtStorage(sparseConfig) {
+            expect(storage["region"] == nil && storage["prefix"] == nil && storage["sessionsDir"] == nil,
+                   "пустые region/prefix/sessionsDir не пишутся в storage")
+        } else {
+            expect(false, "в разреженном конфиге есть settings.storage")
+        }
+
+        // Round-trip: поля -> JSON -> разбор обратно в поля
+        let roundTrip = ShareLinkParser.FedarishaProfile.parseFields(jsonString(builtConfig))
+        expect(roundTrip == formFields, "round-trip поля -> JSON -> поля без потерь")
+
+        // Round-trip через makeSavedServer (путь сохранения): TUN-inbound не мешает разбору
+        if let server = ShareLinkParser.makeSavedServer(builtConfig, fallbackName: "S3") {
+            expect(ShareLinkParser.FedarishaProfile.parseFields(server.json) == formFields,
+                   "round-trip через makeSavedServer сохраняет поля")
+        } else {
+            expect(false, "makeSavedServer сериализует конфиг из формы")
+        }
+
+        // Разбор: дефолты при отсутствии region/prefix/sessionsDir/tuning
+        var minimal = validFedConfig
+        var minOutbounds = minimal["outbounds"] as! [[String: Any]]
+        var minOutbound = minOutbounds[0]
+        var minSettings = minOutbound["settings"] as! [String: Any]
+        var minStorage = minSettings["storage"] as! [String: Any]
+        minStorage.removeValue(forKey: "region")
+        minStorage.removeValue(forKey: "prefix")
+        minStorage.removeValue(forKey: "sessionsDir")
+        minSettings["storage"] = minStorage
+        minSettings.removeValue(forKey: "tuning")
+        minOutbound["settings"] = minSettings
+        minOutbounds[0] = minOutbound
+        minimal["outbounds"] = minOutbounds
+        if let minimalFields = ShareLinkParser.FedarishaProfile.parseFields(jsonString(minimal)) {
+            expect(minimalFields.region == "", "отсутствующий region -> пустое поле")
+            expect(minimalFields.prefix == "fedarisha/", "отсутствующий prefix -> дефолт формы")
+            expect(minimalFields.sessionsDir == "sessions", "отсутствующий sessionsDir -> дефолт формы")
+            expect(minimalFields.idleTimeoutSec == 300 && minimalFields.pollIntervalMs == 100
+                  && minimalFields.writeIntervalMs == 20 && minimalFields.maxFileSizeBytes == 2_097_152,
+                   "отсутствующий tuning -> дефолты формы")
+        } else {
+            expect(false, "минимальный конфиг парсится в поля формы")
+        }
+
+        // Разбор: nil для нередактируемых конфигов
+        expect(ShareLinkParser.FedarishaProfile.parseFields(jsonString(vlessConfig)) == nil,
+               "обычный vless-конфиг не парсится в поля S3-формы")
+        expect(ShareLinkParser.FedarishaProfile.parseFields(jsonString(remarksOnly)) == nil,
+               "\"fedarisha\" только в remarks не парсится в поля формы")
+        expect(ShareLinkParser.FedarishaProfile.parseFields(jsonString(fedConfig(without: "endpoint"))) == nil,
+               "конфиг без обязательного поля storage не парсится в поля формы")
+        expect(ShareLinkParser.FedarishaProfile.parseFields("не json") == nil,
+               "битый JSON не парсится в поля формы")
+
+        // Разбор reference-конфига: поля совпадают с ожидаемыми
+        let reference = ShareLinkParser.FedarishaProfile.parseFields(validJSON)
+        let expectedReference = ShareLinkParser.Fields(
+            name: "", endpoint: "https://s3.ru1.storage.beget.cloud", region: "ru1",
+            bucket: "B", prefix: "fedarisha/4/", sessionsDir: "sessions",
+            accessKey: "AK-placeholder", secretKey: "SK-placeholder"
+        )
+        expect(reference == expectedReference,
+               "reference-конфиг разбирается в ожидаемые поля (tuning дефолтный)")
+
+        // MARK: Исключение s3 из авто-выбора/пинга (итерация 5)
+
+        // isFedarishaConfig — предикат, которым production-пути
+        // (buildAutoConfig / pingAll / pingServer / start) исключают s3
+        let vlessJSON = jsonString(vlessConfig)
+        expect(ShareLinkParser.isFedarishaConfig(validJSON),
+               "fedarisha-конфиг детектируется предикатом исключения")
+        expect(!ShareLinkParser.isFedarishaConfig(vlessJSON),
+               "обычный vless-конфиг не считается fedarisha")
+        expect(!ShareLinkParser.isFedarishaConfig(jsonString(remarksOnly)),
+               "\"fedarisha\" только в remarks не считается fedarisha")
+
+        // Фильтрация списка (как в buildAutoConfig/pingAll): s3 исключается,
+        // порядок остальных сохраняется
+        let configs = [vlessJSON, validJSON, jsonString(remarksOnly), vlessJSON]
+        let eligible = configs.filter { !ShareLinkParser.isFedarishaConfig($0) }
+        expect(eligible.count == 3,
+               "s3 исключён из авто-выбора/пинга (получено: \(eligible.count) из 4)")
+        expect(eligible.allSatisfy { !ShareLinkParser.isFedarishaConfig($0) },
+               "в авто-выбор не попадает ни одного fedarisha-конфига")
+        expect(eligible.first == vlessJSON && eligible.last == vlessJSON,
+               "порядок не-s3 конфигов сохраняется")
+        expect([validJSON].filter { !ShareLinkParser.isFedarishaConfig($0) }.isEmpty,
+               "подписка только из s3 даёт пустой набор для авто-выбора")
 
         print("")
         if failures == 0 {

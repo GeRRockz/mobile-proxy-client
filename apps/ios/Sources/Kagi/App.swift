@@ -173,6 +173,14 @@ struct FetchError: Error {
     private var startGeneration = 0
     /// Идёт асинхронный save/load/start — повторный вход в start запрещён
     private(set) var starting = false
+    /// Конфиг выбранного сервера отредактирован (updateS3Server) во время
+    /// идущего старта. Старт собран из старого json, а его completion
+    /// выставляет pendingReconnect = selectedID != serverID — правка при
+    /// неизменном id этой проверкой не видна, поэтому помечается отдельно.
+    /// Учитывается в completion старта; снимается в начале следующего start()
+    /// (старт, начавшийся после правки, строит конфиг из нового json и
+    /// считается свежим — вечного pendingReconnect не возникает).
+    private var editedDuringStart = false
     /// Polling капчи OpenFlux для локальных уведомлений (пока приложение живо)
     private var captchaPollTask: Task<Void, Never>?
     private var captchaBGTask = UIBackgroundTaskIdentifier.invalid
@@ -551,6 +559,84 @@ struct FetchError: Error {
         pings[id] = nil
         pingErrors[id] = nil
         validateSelection()
+    }
+
+    // MARK: Ручное добавление S3-профиля (fedarisha)
+
+    /// S3-профиль из формы: полный Xray-JSON (fedarisha + freedom-direct)
+    /// через общий путь (buildConfig -> validateFedarishaConfig ->
+    /// makeSavedServer) -> сервер в подписке «Вручную».
+    /// Известное ограничение: accessKey/secretKey хранятся в JSON профиля
+    /// в UserDefaults (как у всех профилей приложения); перенос в Keychain
+    /// осознанно отложен — не усложнять код до отдельного решения.
+    func addServerFromS3Fields(_ fields: ShareLinkParser.Fields) -> Bool {
+        let config = ShareLinkParser.FedarishaProfile.buildConfig(fields)
+        if let error = ShareLinkParser.FedarishaProfile.validate(fields)
+            ?? ShareLinkParser.validateFedarishaConfig(config) {
+            errorText = error
+            return false
+        }
+        guard let server = ShareLinkParser.makeSavedServer(
+            config, fallbackName: fields.name.isEmpty ? "S3" : fields.name
+        ) else {
+            errorText = "Не удалось собрать S3-профиль"
+            return false
+        }
+        let index = ensureManualSub()
+        subs[index].servers.append(server)
+        validateSelection()
+        return true
+    }
+
+    /// Редактирование S3-профиля: замена json/имени с сохранением id сервера
+    /// (выбор и активный конфиг привязаны к id). false + errorText — профиль
+    /// не собрался или сервер не найден.
+    func updateS3Server(serverID: UUID, fields: ShareLinkParser.Fields) -> Bool {
+        let config = ShareLinkParser.FedarishaProfile.buildConfig(fields)
+        if let error = ShareLinkParser.FedarishaProfile.validate(fields)
+            ?? ShareLinkParser.validateFedarishaConfig(config) {
+            errorText = error
+            return false
+        }
+        guard let server = ShareLinkParser.makeSavedServer(
+            config, fallbackName: fields.name.isEmpty ? "S3" : fields.name
+        ) else {
+            errorText = "Не удалось собрать S3-профиль"
+            return false
+        }
+        for i in subs.indices {
+            guard let j = subs[i].servers.firstIndex(where: { $0.id == serverID }) else { continue }
+            // id не трогаем: выбор/пинги переживают правку
+            subs[i].servers[j] = SavedServer(
+                id: serverID, name: server.name, json: server.json, desc: server.desc
+            )
+            pings[serverID] = nil
+            pingErrors[serverID] = nil
+            validateSelection()
+            // Отредактирован выбранный сервер: конфиг, работающий в туннеле,
+            // устарел, хотя id (и activeServerID) совпадает. Туннель не
+            // поднят — ничего не надо (следующий старт возьмёт новый json).
+            // Подключено/в переходе — семантика как при смене выбора в
+            // setSelected: pendingReconnect + немедленный reconnect, если
+            // туннель жив. Во время старта (starting) reconnect выйдет по
+            // guard'у, а completion старта не увидит правку сравнением
+            // selectedID != serverID (id совпадает) — правка в окне старта
+            // помечается флагом editedDuringStart, который completion
+            // учитывает
+            if selectedID == serverID {
+                if starting {
+                    editedDuringStart = true
+                } else if isConnected || isTransitioning {
+                    pendingReconnect = true
+                    if isConnected {
+                        reconnect()
+                    }
+                }
+            }
+            return true
+        }
+        errorText = "Сервер не найден"
+        return false
     }
 
     func refreshSubscription(_ id: UUID) {
@@ -1034,7 +1120,8 @@ struct FetchError: Error {
     /// Из каждого конфига берёт первый outbound с protocol != "freedom"/"blackhole"
     /// и перезаписывает tag на "BALANCE-<порядковый номер>".
     /// Outbound'ы адаптеров (naive/mieru/awg/openflux) сюда не попадают — их дописывает
-    /// ядро в startAutoTunnel (BALANCE-A*).
+    /// ядро в startAutoTunnel (BALANCE-A*); s3 (fedarisha) отфильтрован выше
+    /// (buildAutoConfig) — в балансир не попадает.
     private static func collectBalancerOutbounds(from configs: [[String: Any]]) -> [[String: Any]] {
         var result: [[String: Any]] = []
         for config in configs {
@@ -1071,6 +1158,8 @@ struct FetchError: Error {
     /// возвращаются списком adapters. cookieServerIDs — серверы, чьи
     /// pending-cookies OpenFlux влиты в адаптерную секцию (удаляются после
     /// успешного старта туннеля).
+    /// S3-серверы (fedarisha) не участвуют: observatory балансира пингует
+    /// каждый outbound — это платные S3-запросы (см. isFedarishaConfig).
     /// Любая ошибка парсинга/сборки -> nil; nil и при пустом наборе серверов.
     func buildAutoConfig() -> (xray: String, adapters: [[String: Any]], cookieServerIDs: [UUID])? {
         guard !activeServers.isEmpty else { return nil }
@@ -1098,8 +1187,12 @@ struct FetchError: Error {
             adapters.append(["type": type, "config": section])
         }
 
-        // Xray-серверы — конфиги без типа-обёртки
-        let xrayServers = activeServers.filter { Self.wrapperType(of: $0.configJSON) == nil }
+        // Xray-серверы — конфиги без типа-обёртки; s3 (fedarisha) исключён
+        // (isFedarishaConfig): каждая проверка observatory — платные операции S3
+        let xrayServers = activeServers.filter {
+            Self.wrapperType(of: $0.configJSON) == nil
+                && !ShareLinkParser.isFedarishaConfig($0.configJSON)
+        }
         let configs: [[String: Any]] = xrayServers.compactMap { item in
             guard let data = item.configJSON.data(using: .utf8) else { return nil }
             return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -1325,8 +1418,17 @@ struct FetchError: Error {
 
     /// Пингует все серверы параллельно: до 3 одновременно в core-режиме, до 6 в tcp-режиме.
     /// Таймаут 6 с зашит в Go-части (pingConfig); TCPing — 4 с.
+    /// S3-серверы не пингуются: каждая проверка — платные S3-запросы.
     func pingAll() {
         guard !pinging, !servers.isEmpty else { return }
+        // S3 исключён из проверки (платные запросы, isFedarishaConfig);
+        // список не пуст, но проверять нечего — честное пояснение вместо
+        // пустого прогона
+        let items = servers.filter { !ShareLinkParser.isFedarishaConfig($0.configJSON) }
+        guard !items.isEmpty else {
+            errorText = "S3-серверы не проверяются: каждая проверка — платные S3-запросы"
+            return
+        }
         let useTcp = pingMode == "tcp"
         // Core-путь (hysteria / не распарсился адрес) всегда нужен URL.
         // В tcp-режиме некорректный пользовательский URL не блокирует проверку —
@@ -1347,7 +1449,6 @@ struct FetchError: Error {
         pinging = true
         pings = [:]
         pingErrors = [:]
-        let items = servers
         let maxConcurrent = useTcp ? 6 : 3
         Task.detached { [weak self] in
             await withTaskGroup(of: (UUID, Int, String?).self) { group in
@@ -1388,8 +1489,13 @@ struct FetchError: Error {
 
     /// Пинг одного сервера (swipe/context menu).
     /// Не отменяет и не отменён общим pingAll — параллельно, записи по id не конфликтуют.
+    /// S3-сервер — отказ с пояснением (платные S3-запросы), без замера.
     func pingServer(_ server: ServerItem) {
         guard !pingingIDs.contains(server.id) else { return }
+        if ShareLinkParser.isFedarishaConfig(server.configJSON) {
+            errorText = "S3-серверы не пингуются: каждая проверка — платные S3-запросы"
+            return
+        }
         let useTcp = pingMode == "tcp"
         // Core-путь (hysteria / не распарсился адрес) всегда нужен URL:
         // в tcp-режиме некорректный пользовательский URL заменяем дефолтным.
@@ -1693,6 +1799,11 @@ struct FetchError: Error {
     func start() {
         startGeneration += 1
         let gen = startGeneration
+        // Этот старт собирает конфиг из актуального json выбранного сервера:
+        // правки, случившиеся до этого момента, в нём уже учтены. Правка
+        // во время этого старта выставит editedDuringStart заново
+        // (см. updateS3Server)
+        editedDuringStart = false
         // До успеха активного конфига нет
         activeServerID = nil
         UserDefaults.standard.removeObject(forKey: "activeServerID")
@@ -1706,6 +1817,14 @@ struct FetchError: Error {
         // успешного старта сохранённое удаляем (сид уже в расширении)
         var pendingCookieServerIDs: [UUID] = []
         if isAutoSelected {
+            // Активная подписка только из s3: авто честно отказывается, а не
+            // собирает пустой конфиг (s3 не участвует в автовыборе — платные
+            // S3-запросы при каждой проверке балансира)
+            if !activeServers.isEmpty,
+               activeServers.allSatisfy({ ShareLinkParser.isFedarishaConfig($0.configJSON) }) {
+                errorText = "«Авто» недоступен: в подписке только S3-серверы (Experimental). Выберите сервер вручную"
+                return
+            }
             guard let auto = buildAutoConfig() else {
                 errorText = "Не удалось собрать авто-конфиг"
                 return
@@ -1829,9 +1948,14 @@ struct FetchError: Error {
                             for id in cookieServerIDs {
                                 OpenFluxPendingCookies.remove(serverID: id)
                             }
-                            // Выбор сменился за время асинхронного окна старта:
-                            // refresh() по connected сам переподключит к новому
+                            // Конфиг, работающий в туннеле, отстал от выбора:
+                            // смена сервера за время асинхронного окна старта
+                            // (selectedID != serverID) или правка выбранного
+                            // сервера во время старта при неизменном id
+                            // (editedDuringStart). refresh() по connected
+                            // сам переподключит к актуальному конфигу
                             self.pendingReconnect = self.selectedID != serverID
+                                || self.editedDuringStart
                             self.manager = box.value
                             self.refresh()
                         } catch {
@@ -2127,9 +2251,24 @@ struct ProtocolBadge: View {
     }
 }
 
+/// Метка «Experimental»: экспериментальные протоколы (S3/fedarisha)
+struct ExperimentalBadge: View {
+    var body: some View {
+        Text("Experimental")
+            .font(.caption2)
+            .fontWeight(.semibold)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .foregroundStyle(.orange)
+            .background(Color.orange.opacity(0.18), in: Capsule())
+    }
+}
+
 /// Строка сервера (ServersView / ServerPickerView): бейдж протокола, имя +
 /// описание хоста (meta.serverDescription панели), пинг и индикатор выбора.
 /// Карточный стиль; выбранная строка — фон/обводка акцентом.
+/// S3: метка Experimental, вместо пинга — прочерк (проверка = платные
+/// S3-запросы).
 struct ServerRow: View {
     @EnvironmentObject private var theme: ThemeSettings
     let server: ServerItem
@@ -2138,9 +2277,14 @@ struct ServerRow: View {
     let pingError: String?
     let pinging: Bool
 
+    private var isS3: Bool { server.protocolName == "s3" }
+
     var body: some View {
         HStack(spacing: 8) {
-            ProtocolBadge(name: server.protocolName)
+            HStack(spacing: 4) {
+                ProtocolBadge(name: server.protocolName)
+                if isS3 { ExperimentalBadge() }
+            }
             VStack(alignment: .leading, spacing: 1) {
                 Text(server.name)
                     .foregroundStyle(.primary)
@@ -2150,6 +2294,11 @@ struct ServerRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
+                if isS3 {
+                    Text("S3 не пингуется — платные запросы")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
                 if let pingError {
                     Text(pingError)
                         .font(.caption2)
@@ -2158,7 +2307,7 @@ struct ServerRow: View {
                 }
             }
             Spacer()
-            PingBadge(ms: ping, pinging: pinging)
+            PingBadge(ms: isS3 ? nil : ping, pinging: isS3 ? false : pinging)
             if isSelected {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(theme.accentColor)
@@ -2432,6 +2581,7 @@ struct HomeView: View {
                 } else if let server = vm.selectedServer {
                     HStack(spacing: 6) {
                         ProtocolBadge(name: server.protocolName)
+                        if server.protocolName == "s3" { ExperimentalBadge() }
                         Text(server.name)
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
@@ -2442,10 +2592,12 @@ struct HomeView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
+                    // S3 не пингуется (платные запросы) — прочерк без спиннера
                     PingBadge(
-                        ms: vm.pings[server.id],
-                        pinging: vm.pingingIDs.contains(server.id)
-                            || (vm.pinging && vm.pings[server.id] == nil)
+                        ms: server.protocolName == "s3" ? nil : vm.pings[server.id],
+                        pinging: server.protocolName != "s3"
+                            && (vm.pingingIDs.contains(server.id)
+                                || (vm.pinging && vm.pings[server.id] == nil))
                     )
                 } else {
                     Label("Добавьте подписку", systemImage: "plus.circle")
@@ -2553,6 +2705,8 @@ struct ServerPickerView: View {
     @EnvironmentObject private var theme: ThemeSettings
     @Environment(\.dismiss) private var dismiss
     @State private var openFluxDetail: ServerItem?
+    /// S3-профиль, открытый на редактирование (nil — форма закрыта)
+    @State private var s3Edit: S3EditTarget?
 
     private var activeSub: Subscription? {
         vm.subs.first { $0.id == vm.activeSubID }
@@ -2616,6 +2770,14 @@ struct ServerPickerView: View {
                                 }
                                 .tint(.mint)
                             }
+                            if server.protocolName == "s3" {
+                                Button {
+                                    editS3(server)
+                                } label: {
+                                    Label("Изменить", systemImage: "pencil")
+                                }
+                                .tint(.brown)
+                            }
                             Button {
                                 vm.pingServer(server)
                             } label: {
@@ -2634,6 +2796,13 @@ struct ServerPickerView: View {
                                     openFluxDetail = server
                                 } label: {
                                     Label("Подробно", systemImage: "info.circle")
+                                }
+                            }
+                            if server.protocolName == "s3" {
+                                Button {
+                                    editS3(server)
+                                } label: {
+                                    Label("Изменить", systemImage: "pencil")
                                 }
                             }
                             if server.subID == VM.manualSubID {
@@ -2660,6 +2829,10 @@ struct ServerPickerView: View {
                     .environmentObject(vm)
                     .environmentObject(theme)
             }
+            .sheet(item: $s3Edit) { target in
+                S3ProfileFormSheet(editServerID: target.server.id, fields: target.fields)
+                    .environmentObject(vm)
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Готово") { dismiss() }
@@ -2679,6 +2852,17 @@ struct ServerPickerView: View {
             }
         }
     }
+
+    /// Открыть форму редактирования S3-профиля (предзаполненную из JSON);
+    /// если JSON не парсится в поля — отказ с ошибкой, без редактирования
+    private func editS3(_ item: ServerItem) {
+        guard var fields = ShareLinkParser.FedarishaProfile.parseFields(item.configJSON) else {
+            vm.errorText = "S3-профиль не редактируется: не удалось разобрать JSON профиля"
+            return
+        }
+        fields.name = item.name
+        s3Edit = S3EditTarget(server: item, fields: fields)
+    }
 }
 
 // MARK: - Серверы
@@ -2688,8 +2872,11 @@ struct ServersView: View {
     @EnvironmentObject private var theme: ThemeSettings
     @State private var newSubURL = ""
     @State private var showJSONImport = false
+    @State private var showS3Form = false
     @State private var showQRScan = false
     @State private var openFluxDetail: ServerItem?
+    /// S3-профиль, открытый на редактирование (nil — форма закрыта)
+    @State private var s3Edit: S3EditTarget?
     /// Подписка, ожидающая подтверждения удаления
     @State private var pendingDeleteSub: Subscription?
 
@@ -2783,6 +2970,14 @@ struct ServersView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showS3Form) {
+                S3ProfileFormSheet(editServerID: nil, fields: ShareLinkParser.Fields())
+                    .environmentObject(vm)
+            }
+            .sheet(item: $s3Edit) { target in
+                S3ProfileFormSheet(editServerID: target.server.id, fields: target.fields)
+                    .environmentObject(vm)
+            }
             .sheet(isPresented: $showQRScan) {
                 QRScannerSheet { text in
                     newSubURL = text
@@ -2861,6 +3056,21 @@ struct ServersView: View {
                 }
                 .buttonStyle(.bordered)
                 .accessibilityLabel("Импорт JSON-конфига")
+                Button {
+                    showS3Form = true
+                } label: {
+                    ZStack(alignment: .bottom) {
+                        Image(systemName: "externaldrive")
+                            .offset(y: -3)
+                        Text("S3")
+                            .font(.system(size: 7, weight: .bold))
+                            .offset(y: 4)
+                    }
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("S3-профиль (Experimental)")
                 Button {
                     showQRScan = true
                 } label: {
@@ -3024,6 +3234,14 @@ struct ServersView: View {
                 }
                 .tint(.mint)
             }
+            if item.protocolName == "s3" {
+                Button {
+                    editS3(item)
+                } label: {
+                    Label("Изменить", systemImage: "pencil")
+                }
+                .tint(.brown)
+            }
             Button {
                 vm.pingServer(item)
             } label: {
@@ -3044,6 +3262,13 @@ struct ServersView: View {
                     Label("Подробно", systemImage: "info.circle")
                 }
             }
+            if item.protocolName == "s3" {
+                Button {
+                    editS3(item)
+                } label: {
+                    Label("Изменить", systemImage: "pencil")
+                }
+            }
             if item.subID == VM.manualSubID {
                 Button(role: .destructive) {
                     vm.deleteManualServer(item.id)
@@ -3055,6 +3280,17 @@ struct ServersView: View {
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
+    }
+
+    /// Открыть форму редактирования S3-профиля (предзаполненную из JSON);
+    /// если JSON не парсится в поля — отказ с ошибкой, без редактирования
+    private func editS3(_ item: ServerItem) {
+        guard var fields = ShareLinkParser.FedarishaProfile.parseFields(item.configJSON) else {
+            vm.errorText = "S3-профиль не редактируется: не удалось разобрать JSON профиля"
+            return
+        }
+        fields.name = item.name
+        s3Edit = S3EditTarget(server: item, fields: fields)
     }
 
     /// Схемы share-ссылок для поля ввода и вставки из буфера (единый список,
@@ -3176,6 +3412,173 @@ private struct JSONImportSheet: View {
                     text = string
                 }
             }
+        }
+    }
+}
+
+/// Цель редактирования S3-профиля для sheet(item:): сервер + поля из его JSON
+private struct S3EditTarget: Identifiable {
+    let server: ServerItem
+    let fields: ShareLinkParser.Fields
+    var id: UUID { server.id }
+}
+
+/// Форма S3-профиля (fedarisha, Experimental): создание (editServerID == nil)
+/// и редактирование (json заменяется, id сервера сохраняется). Сборка JSON —
+/// FedarishaProfile.buildConfig (чистая функция, тестируется на Linux);
+/// сохранение — через общий путь валидации/makeSavedServer
+/// (addServerFromS3Fields / updateS3Server). Access/Secret Key — только
+/// SecureField, значения в ошибки не попадают.
+private struct S3ProfileFormSheet: View {
+    @EnvironmentObject private var vm: VM
+    @Environment(\.dismiss) private var dismiss
+
+    let editServerID: UUID?
+
+    @State private var name: String
+    @State private var endpoint: String
+    @State private var region: String
+    @State private var bucket: String
+    @State private var prefix: String
+    @State private var sessionsDir: String
+    @State private var accessKey: String
+    @State private var secretKey: String
+    @State private var idleTimeoutSec: String
+    @State private var pollIntervalMs: String
+    @State private var writeIntervalMs: String
+    @State private var maxFileSizeBytes: String
+    @State private var error: String?
+
+    init(editServerID: UUID?, fields: ShareLinkParser.Fields) {
+        self.editServerID = editServerID
+        _name = State(initialValue: fields.name)
+        _endpoint = State(initialValue: fields.endpoint)
+        _region = State(initialValue: fields.region)
+        _bucket = State(initialValue: fields.bucket)
+        _prefix = State(initialValue: fields.prefix)
+        _sessionsDir = State(initialValue: fields.sessionsDir)
+        _accessKey = State(initialValue: fields.accessKey)
+        _secretKey = State(initialValue: fields.secretKey)
+        _idleTimeoutSec = State(initialValue: String(fields.idleTimeoutSec))
+        _pollIntervalMs = State(initialValue: String(fields.pollIntervalMs))
+        _writeIntervalMs = State(initialValue: String(fields.writeIntervalMs))
+        _maxFileSizeBytes = State(initialValue: String(fields.maxFileSizeBytes))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ExperimentalBadge()
+                        Text("Протокол гоняет трафик через S3-хранилище: запросы и хранение объектов тарифицируются провайдером. Частый polling увеличивает стоимость; задержки выше обычных протоколов.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("S3 (Experimental)")
+                }
+                Section("Подключение") {
+                    TextField("Название", text: $name)
+                    TextField("Endpoint (https://…)", text: $endpoint)
+                        .keyboardType(.URL)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .font(.system(.footnote, design: .monospaced))
+                    TextField("Region", text: $region)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .font(.system(.footnote, design: .monospaced))
+                    TextField("Bucket", text: $bucket)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .font(.system(.footnote, design: .monospaced))
+                    TextField("Prefix (fedarisha/)", text: $prefix)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .font(.system(.footnote, design: .monospaced))
+                    TextField("Sessions dir (sessions)", text: $sessionsDir)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .font(.system(.footnote, design: .monospaced))
+                }
+                Section("Ключи S3") {
+                    SecureField("Access Key", text: $accessKey)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .font(.system(.footnote, design: .monospaced))
+                    SecureField("Secret Key", text: $secretKey)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .font(.system(.footnote, design: .monospaced))
+                }
+                Section("Тюнинг") {
+                    TextField("Idle timeout, сек (300)", text: $idleTimeoutSec)
+                        .keyboardType(.numberPad)
+                    TextField("Poll interval, мс (100)", text: $pollIntervalMs)
+                        .keyboardType(.numberPad)
+                    TextField("Write interval, мс (20)", text: $writeIntervalMs)
+                        .keyboardType(.numberPad)
+                    TextField("Max file size, байт (2097152)", text: $maxFileSizeBytes)
+                        .keyboardType(.numberPad)
+                }
+                if let error {
+                    Section {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle(editServerID == nil ? "S3-профиль" : "Изменение S3-профиля")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(editServerID == nil ? "Добавить" : "Сохранить") { save() }
+                }
+            }
+        }
+    }
+
+    /// Поля формы -> Fields: числовые поля парсятся, нечисловой ввод -> 0
+    /// (отлавливается валидацией)
+    private var fields: ShareLinkParser.Fields {
+        var f = ShareLinkParser.Fields()
+        f.name = name
+        f.endpoint = endpoint
+        f.region = region
+        f.bucket = bucket
+        f.prefix = prefix
+        f.sessionsDir = sessionsDir
+        f.accessKey = accessKey
+        f.secretKey = secretKey
+        func number(_ raw: String) -> Int {
+            Int(raw.trimmingCharacters(in: .whitespaces)) ?? 0
+        }
+        f.idleTimeoutSec = number(idleTimeoutSec)
+        f.pollIntervalMs = number(pollIntervalMs)
+        f.writeIntervalMs = number(writeIntervalMs)
+        f.maxFileSizeBytes = number(maxFileSizeBytes)
+        return f
+    }
+
+    private func save() {
+        let f = fields
+        if let validation = ShareLinkParser.FedarishaProfile.validate(f) {
+            error = validation
+            return
+        }
+        error = nil
+        let ok = editServerID == nil
+            ? vm.addServerFromS3Fields(f)
+            : vm.updateS3Server(serverID: editServerID!, fields: f)
+        if ok {
+            dismiss()
+        } else {
+            error = vm.errorText ?? "Не удалось сохранить S3-профиль"
         }
     }
 }

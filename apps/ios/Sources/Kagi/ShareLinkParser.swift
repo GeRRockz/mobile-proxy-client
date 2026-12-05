@@ -964,6 +964,143 @@ enum ShareLinkParser {
         return validateFedarishaConfig(root)
     }
 
+    /// Конфиг S3-профиля (fedarisha-outbound, структурно): каждая проверка
+    /// (observatory балансира, ping, TCPing) и polling — платные операции
+    /// S3-хранилища. Production-пути (автовыбор, ping) исключают такие
+    /// конфиги через этот предикат; ручной выбор/подключение разрешены.
+    static func isFedarishaConfig(_ configJSON: String) -> Bool {
+        fedarishaBadgeProtocol(configJSON) != nil
+    }
+
+    // MARK: - fedarisha: поля формы S3-профиля
+
+    /// Поля формы S3-профиля (fedarisha). Чистые данные: сборка/разбор JSON
+    /// и валидация — в FedarishaProfile, чтобы тестироваться без SwiftUI
+    /// (Linux-харнесс). accessKey/secretKey в тексты ошибок не попадают.
+    struct Fields: Equatable {
+        var name = ""
+        var endpoint = ""
+        var region = ""
+        var bucket = ""
+        var prefix = "fedarisha/"
+        var sessionsDir = "sessions"
+        var accessKey = ""
+        var secretKey = ""
+        var idleTimeoutSec = 300
+        var pollIntervalMs = 100
+        var writeIntervalMs = 20
+        var maxFileSizeBytes = 2_097_152
+    }
+
+    /// Сборка/разбор/валидация S3-профиля fedarisha: поля формы ↔ Xray-JSON.
+    enum FedarishaProfile {
+
+        /// Валидация полей формы: непустые Endpoint/Bucket/Access Key/
+        /// Secret Key, положительные числовые поля тюнинга. Ошибки
+        /// по-русски, значения ключей не печатаются. nil — поля корректны.
+        static func validate(_ f: Fields) -> String? {
+            let required: [(label: String, value: String)] = [
+                ("Endpoint", f.endpoint), ("Bucket", f.bucket),
+                ("Access Key", f.accessKey), ("Secret Key", f.secretKey),
+            ]
+            for field in required
+            where field.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Заполните поле «\(field.label)»"
+            }
+            let tuning: [(label: String, value: Int)] = [
+                ("idleTimeoutSec", f.idleTimeoutSec),
+                ("pollIntervalMs", f.pollIntervalMs),
+                ("writeIntervalMs", f.writeIntervalMs),
+                ("maxFileSizeBytes", f.maxFileSizeBytes),
+            ]
+            for field in tuning where field.value <= 0 {
+                return "Тюнинг: \(field.label) — укажите положительное число"
+            }
+            return nil
+        }
+
+        /// Поля формы -> полный Xray-конфиг (fedarisha-outbound + freedom-
+        /// direct + routing tcp,udp->proxy); TUN-inbound инъектирует
+        /// makeSavedServer. region/prefix/sessionsDir попадают в storage
+        /// только если непустые (omitempty-семантика ядра).
+        static func buildConfig(_ f: Fields) -> [String: Any] {
+            func trimmed(_ s: String) -> String {
+                s.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            var storage: [String: Any] = [
+                "type": "s3",
+                "bucket": trimmed(f.bucket),
+                "endpoint": trimmed(f.endpoint),
+                "accessKey": trimmed(f.accessKey),
+                "secretKey": trimmed(f.secretKey),
+            ]
+            if !trimmed(f.region).isEmpty { storage["region"] = trimmed(f.region) }
+            if !trimmed(f.prefix).isEmpty { storage["prefix"] = trimmed(f.prefix) }
+            if !trimmed(f.sessionsDir).isEmpty { storage["sessionsDir"] = trimmed(f.sessionsDir) }
+            let tuning: [String: Any] = [
+                "idleTimeoutSec": f.idleTimeoutSec,
+                "pollIntervalMs": f.pollIntervalMs,
+                "writeIntervalMs": f.writeIntervalMs,
+                "maxFileSizeBytes": f.maxFileSizeBytes,
+            ]
+            let outbound: [String: Any] = [
+                "tag": "proxy",
+                "protocol": "fedarisha",
+                "settings": ["storage": storage, "tuning": tuning],
+            ]
+            return [
+                "remarks": trimmed(f.name),
+                "outbounds": [
+                    outbound,
+                    ["tag": "direct", "protocol": "freedom", "settings": ["domainStrategy": "UseIPv4"]],
+                ],
+                "routing": ["rules": [
+                    ["type": "field", "network": "tcp,udp", "outboundTag": "proxy"],
+                ]],
+            ]
+        }
+
+        /// Сохранённый JSON профиля -> поля формы (редактирование).
+        /// Требует структурно корректный fedarisha-outbound: settings.storage
+        /// с type == "s3" и непустыми bucket/endpoint/accessKey/secretKey;
+        /// tuning/region/prefix/sessionsDir при отсутствии — дефолты формы.
+        /// name — из remarks (вызыватель может переопределить именем сервера).
+        /// nil — JSON не парсится в форму (редактирование недоступно).
+        static func parseFields(_ configJSON: String) -> Fields? {
+            guard let data = configJSON.data(using: .utf8),
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let outbound = ShareLinkParser.fedarishaOutbound(of: root),
+                  let settings = outbound["settings"] as? [String: Any],
+                  let storage = settings["storage"] as? [String: Any],
+                  (storage["type"] as? String) == "s3"
+            else { return nil }
+            var f = Fields()
+            for key in ["bucket", "endpoint", "accessKey", "secretKey"] {
+                guard let value = (storage[key] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty
+                else { return nil }
+                switch key {
+                case "bucket": f.bucket = value
+                case "endpoint": f.endpoint = value
+                case "accessKey": f.accessKey = value
+                default: f.secretKey = value
+                }
+            }
+            f.name = (root["remarks"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            f.region = storage["region"] as? String ?? ""
+            f.prefix = storage["prefix"] as? String ?? f.prefix
+            f.sessionsDir = storage["sessionsDir"] as? String ?? f.sessionsDir
+            if let tuning = settings["tuning"] as? [String: Any] {
+                f.idleTimeoutSec = tuning["idleTimeoutSec"] as? Int ?? f.idleTimeoutSec
+                f.pollIntervalMs = tuning["pollIntervalMs"] as? Int ?? f.pollIntervalMs
+                f.writeIntervalMs = tuning["writeIntervalMs"] as? Int ?? f.writeIntervalMs
+                f.maxFileSizeBytes = tuning["maxFileSizeBytes"] as? Int ?? f.maxFileSizeBytes
+            }
+            return f
+        }
+    }
+
     // MARK: - openflux://
 
     /// openflux://v1/<payload> (base64url(raw-deflate(JSON))) ->
