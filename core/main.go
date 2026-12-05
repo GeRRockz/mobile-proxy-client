@@ -441,24 +441,29 @@ func normalizeXHTTP(configJSON string) string {
 		if stream == nil {
 			continue
 		}
-		xhttp, _ := stream["xhttpSettings"].(map[string]any)
-		if xhttp == nil {
-			continue
-		}
-		extra, _ := xhttp["extra"].(map[string]any)
-		if extra == nil {
-			continue
-		}
-		for old, canonical := range map[string]string{
-			"sessionPlacement": "sessionIDPlacement",
-			"sessionKey":       "sessionIDKey",
-		} {
-			if v, ok := extra[old]; ok {
-				if _, exists := extra[canonical]; !exists {
-					extra[canonical] = v
+		// xhttpSettings и splithttpSettings — алиасы одного и того же
+		// SplitHTTPConfig (оба json-тега на StreamConfig в 26.9.9 и
+		// 26.11.9), обрабатываем каждый независимо.
+		for _, settingsKey := range []string{"xhttpSettings", "splithttpSettings"} {
+			xhttp, _ := stream[settingsKey].(map[string]any)
+			if xhttp == nil {
+				continue
+			}
+			extra, _ := xhttp["extra"].(map[string]any)
+			if extra == nil {
+				continue
+			}
+			for old, canonical := range map[string]string{
+				"sessionPlacement": "sessionIDPlacement",
+				"sessionKey":       "sessionIDKey",
+			} {
+				if v, ok := extra[old]; ok {
+					if _, exists := extra[canonical]; !exists {
+						extra[canonical] = v
+					}
+					delete(extra, old)
+					changed = true
 				}
-				delete(extra, old)
-				changed = true
 			}
 		}
 	}
