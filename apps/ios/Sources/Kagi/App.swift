@@ -3760,6 +3760,24 @@ struct SettingsView: View {
     /// отмене жеста (onPressingChanged false)
     @State private var versionPressed = false
 
+    /// «0.1 (прототип) · 2612060252»: версия и номер билда из Info.plist
+    /// (CFBundleShortVersionString / CFBundleVersion — билд пишет
+    /// patch-ipa.sh, нужен для отладки); фолбэк — захардкоженный текст,
+    /// если ключей нет
+    private var versionText: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = (info["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        let build = (info["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        guard !version.isEmpty else { return "0.1 (прототип)" }
+        var text = "\(version) (прототип)"
+        if !build.isEmpty {
+            text += " · \(build)"
+        }
+        return text
+    }
+
     /// Первый непустой check-url-via-proxy из подписок (пресет «Из подписки»)
     private var subCheckURL: String? {
         vm.subs.first { !$0.checkURL.isEmpty }?.checkURL
@@ -4087,7 +4105,7 @@ struct SettingsView: View {
                     diagnosticsSection
                 }
                 Section("О приложении") {
-                    LabeledContent("Версия", value: "0.1 (прототип)")
+                    LabeledContent("Версия", value: versionText)
                         .scaleEffect(versionPressed ? 0.97 : 1)
                         .background(
                             theme.accentColor.opacity(versionPressed ? 0.1 : 0),
