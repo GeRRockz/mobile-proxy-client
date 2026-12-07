@@ -7,10 +7,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -18,23 +21,50 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.gerrockz.kagi.R
+import ru.gerrockz.kagi.TunnelRepository
+import ru.gerrockz.kagi.vpn.Status
+import ru.gerrockz.kagi.vpn.VpnStatus
 
 @Composable
-fun MainScreen(modifier: Modifier = Modifier) {
+fun MainScreen(onConnectRequest: () -> Unit, modifier: Modifier = Modifier) {
+    val status by VpnStatus.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
     Column(
         modifier = modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        ConnectButton(onClick = { /* TODO(этап 6.1): запуск KagiVpnService */ })
+        when (val s = status) {
+            Status.Connecting -> CircularProgressIndicator()
+            Status.Connected -> Button(onClick = { TunnelRepository.disconnect(context) }) {
+                Text(stringResource(R.string.action_disconnect))
+            }
+            is Status.Error -> {
+                Text(
+                    text = stringResource(R.string.status_error_template, s.message),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Spacer(Modifier.height(32.dp))
+                ConnectButton(onClick = onConnectRequest)
+            }
+            else -> ConnectButton(onClick = onConnectRequest)
+        }
         Spacer(Modifier.height(32.dp))
         Text(
-            text = stringResource(R.string.status_disconnected),
+            text = when (status) {
+                Status.Connecting -> stringResource(R.string.status_connecting)
+                Status.Connected -> stringResource(R.string.status_connected)
+                else -> stringResource(R.string.status_disconnected)
+            },
             style = MaterialTheme.typography.titleMedium,
         )
         Spacer(Modifier.height(8.dp))

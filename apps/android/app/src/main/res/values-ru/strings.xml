@@ -1,5 +1,11 @@
 <resources>
     <string name="status_disconnected">Не подключено</string>
+    <string name="status_connecting">Подключение…</string>
+    <string name="status_connected">Подключено</string>
+    <string name="status_error_template">Ошибка: %1$s</string>
+    <string name="action_connect">Подключить</string>
+    <string name="action_disconnect">Отключить</string>
+    <string name="vpn_permission_denied">Разрешение на VPN не дано</string>
     <string name="node_none">Узел: не выбран</string>
     <string name="cd_connect_button">Подключиться к VPN</string>
 </resources>

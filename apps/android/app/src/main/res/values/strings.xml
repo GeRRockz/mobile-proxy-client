@@ -1,6 +1,12 @@
 <resources>
     <string name="app_name" translatable="false">Kagi</string>
     <string name="status_disconnected">Not connected</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_error_template">Error: %1$s</string>
+    <string name="action_connect">Connect</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="vpn_permission_denied">VPN permission denied</string>
     <string name="node_none">Node: none</string>
     <string name="cd_connect_button">Connect to VPN</string>
 </resources>
