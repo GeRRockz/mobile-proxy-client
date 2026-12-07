@@ -12,6 +12,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -29,12 +30,18 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.gerrockz.kagi.R
 import ru.gerrockz.kagi.TunnelRepository
+import ru.gerrockz.kagi.storage.KagiStorage
 import ru.gerrockz.kagi.vpn.Status
 import ru.gerrockz.kagi.vpn.VpnStatus
 
 @Composable
-fun MainScreen(onConnectRequest: () -> Unit, modifier: Modifier = Modifier) {
+fun MainScreen(
+    onConnectRequest: () -> Unit,
+    onOpenServers: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val status by VpnStatus.state.collectAsStateWithLifecycle()
+    val selectedNode by KagiStorage.selectedNodeStore.selected.collectAsStateWithLifecycle(initialValue = null)
     val context = LocalContext.current
 
     Column(
@@ -69,10 +76,14 @@ fun MainScreen(onConnectRequest: () -> Unit, modifier: Modifier = Modifier) {
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            text = stringResource(R.string.node_none),
+            text = selectedNode?.let { stringResource(R.string.node_selected_template, it.name) }
+                ?: stringResource(R.string.node_none),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        TextButton(onClick = onOpenServers) {
+            Text(stringResource(R.string.servers_open))
+        }
     }
 }
 

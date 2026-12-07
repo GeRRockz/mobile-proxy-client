@@ -7,6 +7,33 @@
     <string name="action_connect">Connect</string>
     <string name="action_disconnect">Disconnect</string>
     <string name="vpn_permission_denied">VPN permission denied</string>
+    <string name="error_selected_server_gone">Selected server is gone, pick another</string>
     <string name="node_none">Node: none</string>
+    <string name="node_selected_template">Node: %1$s</string>
     <string name="cd_connect_button">Connect to VPN</string>
+    <string name="servers_open">Servers</string>
+    <string name="servers_title">Servers</string>
+    <string name="servers_empty_hint">No servers yet. Tap + to add a subscription or a link.</string>
+    <string name="cd_servers_add">Add subscription or link</string>
+    <string name="cd_update_subscription">Update subscription</string>
+    <string name="cd_back">Back</string>
+    <string name="servers_tab_subscription">Subscription</string>
+    <string name="servers_tab_link">Link</string>
+    <string name="servers_add_subscription">Add subscription</string>
+    <string name="servers_add_link">Add link</string>
+    <string name="servers_hint_subscription_url">Subscription URL</string>
+    <string name="servers_hint_share_link" translatable="false">vless://, trojan://, ss://, vmess://…</string>
+    <string name="servers_action_add">Add</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_delete">Delete</string>
+    <string name="servers_manual">Manual</string>
+    <string name="servers_updated_template">Updated: %1$s</string>
+    <string name="servers_never_updated">never updated</string>
+    <string name="servers_delete_server_template">Delete server "%1$s"?</string>
+    <string name="servers_delete_subscription_template">Delete subscription "%1$s"? Its servers will also be deleted.</string>
+    <string name="servers_error_link">Could not recognize the link</string>
+    <string name="kind_xray" translatable="false">XRAY</string>
+    <string name="kind_naive" translatable="false">NAIVE</string>
+    <string name="kind_mieru" translatable="false">MIERU</string>
+    <string name="kind_openflux" translatable="false">OPENFLUX</string>
 </resources>
