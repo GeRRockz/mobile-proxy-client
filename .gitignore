@@ -22,3 +22,14 @@ ld65.out
 Antigravity.tar.gz
 *.tar.gz
 amnezia.txt
+
+# Android (apps/android)
+local.properties
+.gradle/
+*.iml
+.idea/
+apps/android/**/build/
+.cxx/
+cxx/
+externalNativeBuild/
+apps/android/.kotlin/

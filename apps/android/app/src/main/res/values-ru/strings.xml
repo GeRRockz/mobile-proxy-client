@@ -1,0 +1,5 @@
+<resources>
+    <string name="status_disconnected">Не подключено</string>
+    <string name="node_none">Узел: не выбран</string>
+    <string name="cd_connect_button">Подключиться к VPN</string>
+</resources>
