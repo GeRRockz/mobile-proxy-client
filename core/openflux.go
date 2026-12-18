@@ -325,6 +325,7 @@ type openfluxCarrierWrap struct {
 
 	mu              sync.Mutex
 	notifier        func(err error, transportName, url, html, reason string)
+	recvFn          func([]byte) // receive-колбэк конвейера сессии (живёт на обёртке, не на raw)
 	parked          bool
 	parkReason      string
 	parkUntil       time.Time
@@ -527,6 +528,10 @@ func (w *openfluxCarrierWrap) recreate() error {
 	}
 	w.mu.Lock()
 	w.Transport = raw
+	recvFn := w.recvFn
+	if recvFn != nil {
+		raw.Receive(recvFn) // свежий raw без подписки терял бы всё принятое
+	}
 	w.mu.Unlock()
 	if notifier != nil {
 		if en, ok := raw.(transport.ErrorNotifier); ok {
@@ -641,6 +646,22 @@ func (w *openfluxCarrierWrap) SetErrorNotifier(fn func(err error, transportName,
 	if en, ok := raw.(transport.ErrorNotifier); ok {
 		en.SetErrorNotifier(fn)
 	}
+}
+
+// Receive хранит колбэк конвейера сессии на обёртке и подписывает текущий
+// raw. v0.18.0 вешает receive-цепочку ДО старта носителя — в момент, когда
+// линк ещё не в сессии и колбэк ложится на raw, который needsSwap-свайп в
+// Start() затем остановит и заменит: свежий raw остаётся без колбэка и
+// молча теряет всё принятое (39 ответов exit'а до хендшейка в
+// TestOpenFluxLazyFallback). Хранение на обёртке переживает свайп:
+// recreate() переподписывает нового raw'а сам. Обновление recvFn и подписка
+// — под одним w.mu с его свайпом: параллельная подписка не может
+// перезаписаться устаревшим снимком recreate.
+func (w *openfluxCarrierWrap) Receive(fn func([]byte)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.recvFn = fn
+	w.Transport.Receive(fn)
 }
 
 // FetchCookies/ApplyCookies — cookie-provider на текущем raw (свайп
@@ -768,9 +789,11 @@ func (b openfluxBackend) DialUDP(ctx context.Context, host string, port int) (ne
 // туннель из конфига ссылки (прямой wiring: transport/registry +
 // transport.Session + transport/manager + tunnel, без их mobile):
 // transports через registry.New (LowMemory/StrictDirect, direct → dial),
-// capability IPv4/TCP/UDP + ICMP-ошибки, контекст шифрования и
-// альтернативы — по их правилу transport.KDFContexts. НЕ запускает
-// Session.Start. Ошибка любого этапа гасит частично поднятое.
+// capability IPv4/TCP/UDP + ICMP-ошибки, контекст шифрования — по их
+// правилу transport.KDFContexts (v0.18.0: primary = явный Context из
+// ссылки; при пустом — URL лучшего носителя, именующего канал, или
+// плейсхолдер). НЕ запускает Session.Start. Ошибка любого этапа гасит
+// частично поднятое.
 // openfluxBuild собирает инстанс из share-конфига. firstCarrier — имя
 // носителя, который единственный получает линк с build'а (ручной выбор:
 // сессия устанавливается ТОЛЬКО на нём; "" — лучший по приоритету).
@@ -822,13 +845,15 @@ func openfluxBuild(c share.Config, hooks *openfluxBuildHooks, firstCarrier strin
 	// зовём): их keyStore деривирует каждый кандидат фоновой
 	// crypto.deriveAlternates ПОСЛЕ хендшейка — по 32 МиБ транзитного
 	// scrypt-буфера на контекст (до 8), это и убивало расширение jetsam'ом.
-	// Наша нода выводит primary по тому же правилу KDFContexts —
-	// альтернативы не нужны; при пустом pending их код не деградирует:
+	// v0.18.0: primary = явный Context из ссылки (он же --url ноды, share
+	// несёт его как Context; при пустом — URL лучшего носителя или
+	// плейсхолдер); при пустом pending их код не деградирует:
 	// keys[0]=primary, sendKeys/open/failed корректны, deriveMore — no-op.
 
 	mgr := manager.New(sess, nil, c.Secret, kdfContext)
 	sess.SetControlHandler(mgr.DispatchControl)
-	mgr.SetPromptNotifier(func(name, url, html, reason string) {
+	// v0.18.0: PromptNotifier → CaptchaNotifier (переименование, сигнатура та же)
+	mgr.SetCaptchaNotifier(func(name, url, html, reason string) {
 		if hooks != nil && hooks.onCaptcha != nil {
 			hooks.onCaptcha(name, url, reason)
 		}

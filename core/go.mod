@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
 	github.com/enfein/mieru/v3 v3.40.0
-	github.com/p1neappleXpress/OpenFlux v0.17.1
+	github.com/p1neappleXpress/OpenFlux v0.18.0
 	github.com/xtls/xray-core v1.260204.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
@@ -97,8 +97,13 @@ require (
 	lukechampine.com/blake3 v1.5.3 // indirect
 )
 
+// OpenFlux: репозиторий переехал на github.com/OpenFluxTeam/OpenFlux
+// (тег v0.18.0, commit ae3a824a53e9), module path в их go.mod остался
+// github.com/p1neappleXpress/OpenFlux — replace ведёт модуль на новое место.
+replace github.com/p1neappleXpress/OpenFlux => github.com/OpenFluxTeam/OpenFlux v0.18.0
+
 // pion/sctp v1.11.3 + no-op SetOutboundMTU (см. third_party/pion-sctp/
-// openflux_mtu.go): OpenFlux v0.17.1 заменяет pion/sctp своим форком,
+// openflux_mtu.go): OpenFlux заменяет pion/sctp своим форком,
 // который не опубликован — без этого replace модуль не собирается.
 replace github.com/pion/sctp => ../third_party/pion-sctp
 

@@ -67,6 +67,7 @@ func openfluxTestDirectLink(t *testing.T, dial string) string {
 		Name:      "test-exit",
 		Negotiate: true,
 		Secret:    openfluxTestSecret,
+		Context:   transport.ContextPlaceholder,
 		Transports: []share.Transport{{
 			Type: "direct",
 			Dial: dial,
@@ -209,19 +210,20 @@ func TestOpenFluxSpecsContext(t *testing.T) {
 		sources[i] = transport.ContextSource{Type: s.Type, URL: s.URL, Priority: s.Priority}
 	}
 	context, alternates := transport.KDFContexts(c.Context, "", sources)
-	// v0.17+: primary ПРИКРЕПЛЁН (explicit или плейсхолдер) — URL носителей
-	// ушли в legacy-альтернативы (для старых билдов)
-	if context != transport.ContextPlaceholder {
-		t.Errorf("context = %q, want pinned placeholder %q", context, transport.ContextPlaceholder)
+	// v0.18.0: primary = URL лучшего по приоритету носителя, именующего
+	// канал (direct выше приоритетом, но его URL канал не называет);
+	// плейсхолдер — фолбэк, ушёл в альтернативы
+	if context != "https://yandex.example/doc1" {
+		t.Errorf("context = %q, want best carrier URL %q", context, "https://yandex.example/doc1")
 	}
 	found := false
 	for _, alt := range alternates {
-		if alt == "https://yandex.example/doc1" {
+		if alt == transport.ContextPlaceholder {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("doc1 URL not in legacy alternates: %v", alternates)
+		t.Errorf("placeholder not in alternates: %v", alternates)
 	}
 	if context != share.ContextOf(c) {
 		t.Errorf("context %q != share.ContextOf %q", context, share.ContextOf(c))
@@ -1072,6 +1074,7 @@ type stubCarrierTransport struct {
 	err     error
 	up      bool          // IsConnected(): контроль live в тестах экономики
 	blockCh chan struct{} // если задан: Start висит до закрытия (Stop)
+	recvFn  func([]byte)  // последняя Receive-подписка (тест свайпа raw)
 }
 
 func newStubCarrier(err error) *stubCarrierTransport {
@@ -1108,8 +1111,22 @@ func (s *stubCarrierTransport) Stop() error {
 	return nil
 }
 
-func (s *stubCarrierTransport) Send([]byte) error    { return nil }
-func (s *stubCarrierTransport) Receive(func([]byte)) {}
+func (s *stubCarrierTransport) Send([]byte) error { return nil }
+func (s *stubCarrierTransport) Receive(fn func([]byte)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recvFn = fn
+}
+// deliver подставляет записи приёмному пути: так тест эмулирует кадры,
+// прилетевшие на raw (nil-колбэк терял бы их молча — см. TestOpenFluxReceiveSurvivesRecreate).
+func (s *stubCarrierTransport) deliver(pkt []byte) {
+	s.mu.Lock()
+	fn := s.recvFn
+	s.mu.Unlock()
+	if fn != nil {
+		fn(pkt)
+	}
+}
 func (s *stubCarrierTransport) IsConnected() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1121,6 +1138,63 @@ func (s *stubCarrierTransport) counters() (int, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.starts, s.stops
+}
+
+// TestOpenFluxReceiveSurvivesRecreate: receive-колбэк конвейера сессии
+// переживает свайп raw (needsSwap → recreate) в обе стороны —
+// подписка ДО recreate попадает на свежий raw, подписка ПОСЛЕ остаётся
+// на нём же; входящие кадры нового raw доходят до подписчика (v0.18.0
+// вешает receive-цепочку ДО старта — колбэк на старом raw терял всё).
+func TestOpenFluxReceiveSurvivesRecreate(t *testing.T) {
+	old := newStubCarrier(nil)
+	w := &openfluxCarrierWrap{Transport: old, name: "vyandex", typ: "vyandex"}
+
+	// 1) подписка ДО recreate — попадает на старый raw
+	var got [][]byte
+	w.Receive(func(p []byte) { got = append(got, append([]byte(nil), p...)) })
+	old.mu.Lock()
+	signed := old.recvFn != nil
+	old.mu.Unlock()
+	if !signed {
+		t.Fatal("Receive not wired to the old raw")
+	}
+
+	// 2) recreate (needsSwap-путь): фабрика отдаёт свежий raw,
+	// recreate должен переподписать его
+	fresh := newStubCarrier(nil)
+	prevFactory := openfluxRegistryNewFn
+	defer func() { openfluxRegistryNewFn = prevFactory }()
+	openfluxRegistryNewFn = func(typ, url string, params map[string]any, opts registry.Options) (transport.Transport, error) {
+		return fresh, nil
+	}
+	w.mu.Lock()
+	w.needsSwap = true
+	w.mu.Unlock()
+	if err := w.recreate(); err != nil {
+		t.Fatalf("recreate: %v", err)
+	}
+	if w.raw() != (transport.Transport)(fresh) {
+		t.Fatal("recreate kept the old raw")
+	}
+	fresh.mu.Lock()
+	signed = fresh.recvFn != nil
+	fresh.mu.Unlock()
+	if !signed {
+		t.Fatal("fresh raw left without the receive callback (the LazyFallback bug)")
+	}
+	// входящие на новом raw доходят до подписчика
+	fresh.deliver([]byte{1, 2, 3})
+	if len(got) != 1 || got[0][0] != 1 {
+		t.Fatalf("frames after recreate: %v, want [{1 2 3}]", got)
+	}
+
+	// 3) подписка ПОСЛЕ recreate — остаётся на новом raw
+	var late [][]byte
+	w.Receive(func(p []byte) { late = append(late, append([]byte(nil), p...)) })
+	fresh.deliver([]byte{9})
+	if len(late) != 1 || late[0][0] != 9 {
+		t.Fatalf("late subscriber frames: %v, want [{9}]", late)
+	}
 }
 
 // TestOpenFluxCarrierPark: captcha-ошибка паркует носитель — немедленный
@@ -3876,6 +3950,7 @@ func TestOpenFluxLazySpecSurvivesActivation(t *testing.T) {
 	link, err := share.Encode(share.Config{
 		Negotiate: true,
 		Secret:    openfluxTestSecret,
+		Context:   transport.ContextPlaceholder,
 		Transports: []share.Transport{
 			{Type: "direct", Dial: dial, Priority: 100},
 			{Type: "boards", URL: boardsURL, Priority: 50},
@@ -4794,6 +4869,7 @@ func TestOpenFluxBackgroundActivationCompletes(t *testing.T) {
 	link, err := share.Encode(share.Config{
 		Negotiate: true,
 		Secret:    openfluxTestSecret,
+		Context:   transport.ContextPlaceholder,
 		Transports: []share.Transport{
 			{Type: "direct", Dial: dial, Priority: 100},
 			{Type: "boards", URL: "https://boards.example/d", Priority: 50},
