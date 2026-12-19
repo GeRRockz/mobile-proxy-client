@@ -538,6 +538,14 @@ func startXrayInternal(cfg string) error {
 	if parsed := map[string]any{}; json.Unmarshal([]byte(cfg), &parsed) == nil && parsed != nil {
 		tunTag = findTunInboundTag(parsed)
 		obTags = xrayOutboundTagsOf(parsed)
+		if hasFedarishaOutbound(parsed) && !containsString(obTags, "fedarisha") {
+			// fedarisha-профиль: outbound считает свой трафик сам с
+			// фиксированным тегом "fedarisha" (proxy/fedarisha/outbound.go
+			// вендоренного форка) — proxyman его не инкрементит, dial идёт
+			// мимо Handler.Dial. Тег добавляется в сумму collectTrafficStats
+			// независимо от тега outbound'а в конфиге.
+			obTags = append(obTags, "fedarisha")
+		}
 		changed := injectStatsMap(parsed)
 		if injectFedarishaLogInfo(parsed) {
 			changed = true
@@ -642,6 +650,16 @@ func xrayOutboundTagsOf(cfg map[string]any) []string {
 		}
 	}
 	return tags
+}
+
+// containsString — есть ли s в списке.
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 // stopXray останавливает запущенный экземпляр.

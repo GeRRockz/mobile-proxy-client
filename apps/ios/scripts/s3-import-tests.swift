@@ -256,15 +256,23 @@ struct S3ImportTests {
         expect(builtLog?["loglevel"] as? String == "info",
                "log.loglevel собранного конфига = info (диагностика fedarisha)")
         let builtOutbounds = builtConfig["outbounds"] as? [[String: Any]] ?? []
-        expect(builtOutbounds.count == 2, "в собранном конфиге 2 outbound'а (proxy + direct)")
-        expect(builtOutbounds.last?["protocol"] as? String == "freedom",
-               "второй outbound собранного конфига — freedom (direct)")
+        expect(builtOutbounds.count == 3, "в собранном конфиге 3 outbound'а (proxy + direct + dns-out)")
+        expect(builtOutbounds.dropFirst().first?["protocol"] as? String == "freedom",
+               "второй outbound собранного конфига — freedom (direct), оставлен")
+        expect(builtOutbounds.last?["tag"] as? String == "dns-out"
+              && builtOutbounds.last?["protocol"] as? String == "dns",
+              "третий outbound собранного конфига — dns-out (protocol dns)")
+        let builtDNS = builtConfig["dns"] as? [String: Any]
+        let builtDNSServers = builtDNS?["servers"] as? [[String: Any]] ?? []
+        expect(builtDNSServers.first?["address"] as? String == "localhost"
+              && builtDNSServers.first?["queryStrategy"] as? String == "UseIPv4",
+              "dns.servers = localhost + UseIPv4 (резолвер ОС процесса расширения)")
         let builtRules = (builtConfig["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
         expect(builtRules.count == 2, "в собранном конфиге 2 правила роутинга (DNS + общий)")
         expect(builtRules.first?["port"] as? String == "53"
-              && builtRules.first?["outboundTag"] as? String == "direct"
+              && builtRules.first?["outboundTag"] as? String == "dns-out"
               && builtRules.first?["network"] as? String == "tcp,udp",
-              "первое правило — DNS (port 53, tcp,udp) напрямую в direct")
+              "первое правило — DNS (port 53, tcp,udp) в dns-out (резолвер ОС)")
         expect(builtRules.last?["outboundTag"] as? String == "proxy"
               && builtRules.last?["network"] as? String == "tcp,udp"
               && builtRules.last?["port"] == nil,

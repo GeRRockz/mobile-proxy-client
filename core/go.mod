@@ -108,8 +108,14 @@ replace github.com/p1neappleXpress/OpenFlux => github.com/OpenFluxTeam/OpenFlux 
 replace github.com/pion/sctp => ../third_party/pion-sctp
 
 // Форк Xray с протоколом fedarisha (proxy/fedarisha), module path сохранён
-// как github.com/xtls/xray-core. Закреплён коммит 5f07791474a76e688ac3fc15a72c8b066ac06b76
+// как github.com/xtls/xray-core. База — коммит 5f07791474a76e688ac3fc15a72c8b066ac06b76
 // (release/v26.9.9-fed.2): main-ветка форка (Xray 26.11.9) сменила формат
 // VLESS/VMess outbound на плоский и ломает конфиги панели; в этой ветке жив
 // формат settings.vnext[]. reality/utls понижены до требований этой ветки.
-replace github.com/xtls/xray-core => github.com/Fedarisha/Xray-core-fedarisha v0.0.0-20260926152752-5f07791474a7
+// Вендорится в third_party/xray-core-fedarisha (прецедент: pion-sctp),
+// поверх базы — локальные патчи: proxy/fedarisha/transport/conn.go
+// holeTimeout=20s (восстановление flow-control wedge) и
+// proxy/fedarisha/outbound.go подсчёт трафика сессии
+// (outbound>>>fedarisha>>>traffic>>>uplink|downlink, т.к. fedarisha диалит
+// мимо Handler.Dial и proxyman-счётчики не инкрементятся).
+replace github.com/xtls/xray-core => ../third_party/xray-core-fedarisha

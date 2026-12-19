@@ -1025,15 +1025,21 @@ enum ShareLinkParser {
         }
 
         /// Поля формы -> полный Xray-конфиг (fedarisha-outbound + freedom-
-        /// direct + routing); TUN-inbound инъектирует makeSavedServer.
+        /// direct + dns-out + routing); TUN-inbound инъектирует makeSavedServer.
         /// region/prefix/sessionsDir попадают в storage только если непустые
         /// (omitempty-семантика ядра).
-        /// Первое правило роутинга — DNS (port 53) в direct: без него весь
-        /// tcp,udp уходит в fedarisha, включая DNS-запросы резолвера ОС —
-        /// а fedarisha сам не стартует, пока getaddrinfo (aws-sdk) не
-        /// зарезолвит endpoint S3. Петля. Freedom-outbound из процесса
-        /// расширения идёт мимо TUN, поэтому резолв endpoint и системный
-        /// DNS работают напрямую, остальной трафик — через S3.
+        /// DNS-запросы из TUN (port 53) отвечает сам Xray: правило роутинга
+        /// ведёт их в dns-outbound, чей локальный резолвер ("localhost")
+        /// вызывает getaddrinfo процесса расширения — на LTE это карьерный
+        /// DNS, доступный всегда, на Wi-Fi — роутерный. NE не заворачивает
+        /// собственный TUN-трафик обратно в туннель, поэтому localhost-
+        /// резолвер работает и в туннеле. Предыдущий вариант (freedom-форвард
+        /// port 53 на 1.1.1.1) умирает на сотовых сетях: операторы режут UDP
+        /// к чужим DNS — все домены висят, туннель при этом жив. DoH через
+        /// proxy не годится: fedarisha сам не стартует, пока getaddrinfo
+        /// (aws-sdk) не зарезолвит endpoint S3, а до поднятия сессии DoH
+        /// недоступен — bootstrap-петля. Freedom-direct оставлен: может
+        /// пригодиться (например, для тестовых/диагностических правил).
         /// log.loglevel = "info" (диагностика fedarisha): ошибки уровня
         /// Info — например «failed to open stream … PutObject» при висящей
         /// сессии — с дефолтным warning не видны в журнале туннеля.
@@ -1068,9 +1074,13 @@ enum ShareLinkParser {
                 "outbounds": [
                     outbound,
                     ["tag": "direct", "protocol": "freedom", "settings": ["domainStrategy": "UseIPv4"]],
+                    ["tag": "dns-out", "protocol": "dns"],
                 ],
+                "dns": ["servers": [
+                    ["address": "localhost", "queryStrategy": "UseIPv4"],
+                ]],
                 "routing": ["rules": [
-                    ["type": "field", "port": "53", "network": "tcp,udp", "outboundTag": "direct"],
+                    ["type": "field", "port": "53", "network": "tcp,udp", "outboundTag": "dns-out"],
                     ["type": "field", "network": "tcp,udp", "outboundTag": "proxy"],
                 ]],
             ]
