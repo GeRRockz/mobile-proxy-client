@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
 	stdnet "net"
 	"os"
 	"strings"
@@ -112,7 +113,7 @@ func trafficCounter(v *core.Instance, name string, enabled bool) stats.Counter {
 }
 
 func buildDialer(ctx context.Context, config *StorageConfig, tuning *TuningConfig) (*fedtransport.Dialer, error) {
-	store, err := buildStorage(ctx, config)
+	store, err := buildClientStorage(ctx, config)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +126,30 @@ func buildDialer(ctx context.Context, config *StorageConfig, tuning *TuningConfi
 	return dialer, nil
 }
 
+// s3InitProbeTimeout — жёсткий бюджет HeadBucket'а на клиенте. Дефолтные
+// ретраи aws-sdk к медленному/залипающему апстриму висят ~100 с и за это
+// время убивают подключение приложения (старт Xray не завершается) —
+// поэтому проба ограничена контекстом, а не надеждой на скорость S3.
+const s3InitProbeTimeout = 8 * time.Second
+
+// buildStorage — серверный путь (inbound.go): Init фатален, мёртвый бакет
+// должен ронять старт сервера.
 func buildStorage(ctx context.Context, config *StorageConfig) (fedstorage.Storage, error) {
+	return buildStorageOpts(ctx, config, false)
+}
+
+// buildClientStorage — клиентский путь (buildDialer): Init S3-стора не
+// блокирует старт Xray. Медленные S3-апстримы (HeadBucket с дефолтными
+// ретраями aws-sdk — до ~100 с на залипающем хосте) не должны удерживать
+// core.New: реальная ошибка доступа/бакета всё равно всплывёт первым
+// Upload/Download сессии, уже с полноценными ретраями и понятным текстом.
+// Для type=local Init остаётся фатальным (MkdirAll локален и дёшев,
+// недоступный localDir — реальная проблема конфига).
+func buildClientStorage(ctx context.Context, config *StorageConfig) (fedstorage.Storage, error) {
+	return buildStorageOpts(ctx, config, true)
+}
+
+func buildStorageOpts(ctx context.Context, config *StorageConfig, lenientInit bool) (fedstorage.Storage, error) {
 	if config == nil {
 		return nil, fmt.Errorf("storage config is empty")
 	}
@@ -145,6 +169,13 @@ func buildStorage(ctx context.Context, config *StorageConfig) (fedstorage.Storag
 		if config.GetBucket() == "" {
 			return nil, fmt.Errorf("s3 bucket is empty")
 		}
+		// Пустые статические креды — конфиг-ошибка, не сеть: они и раньше
+		// не работали (aws-sdk падал на HeadBucket «static credentials are
+		// empty»), проверяем явно, чтобы lenient-Init не пропускал битый
+		// профиль до первого запроса.
+		if config.GetAccessKey() == "" || config.GetSecretKey() == "" {
+			return nil, fmt.Errorf("s3 static credentials are empty")
+		}
 		store := feds3.New(feds3.Config{
 			Bucket:    config.GetBucket(),
 			Prefix:    config.GetPrefix(),
@@ -153,7 +184,7 @@ func buildStorage(ctx context.Context, config *StorageConfig) (fedstorage.Storag
 			AccessKey: config.GetAccessKey(),
 			SecretKey: config.GetSecretKey(),
 		})
-		if err := store.Init(ctx); err != nil {
+		if err := initS3Store(ctx, store, lenientInit); err != nil {
 			return nil, err
 		}
 		return store, nil
@@ -169,6 +200,23 @@ func buildStorage(ctx context.Context, config *StorageConfig) (fedstorage.Storag
 	default:
 		return nil, fmt.Errorf("unsupported storage type %q", storageType)
 	}
+}
+
+// initS3Store — Init S3-стора (HeadBucket). На сервере ошибка фатальна;
+// на клиенте (lenient) проба ограничена s3InitProbeTimeout, ошибка
+// логируется предупреждением и старт продолжается.
+func initS3Store(ctx context.Context, store *feds3.S3Store, lenient bool) error {
+	if !lenient {
+		return store.Init(ctx)
+	}
+	initCtx, cancel := context.WithTimeout(ctx, s3InitProbeTimeout)
+	err := store.Init(initCtx)
+	cancel()
+	if err == nil {
+		return nil
+	}
+	log.Printf("[fedarisha] storage init: HeadBucket failed: %v; continuing, first request will surface the error", err)
+	return nil
 }
 
 func yamuxSessionConfig() *yamux.Config {
