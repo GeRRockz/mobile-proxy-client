@@ -22,7 +22,7 @@ import (
 // Параметры диагностического сервера журнала.
 const (
 	// diagTailLimit — размер хвоста журнала, отдаваемого по HTTP.
-	diagTailLimit = 64 * 1024
+	diagTailLimit = 512 * 1024
 	// diagEmptyText — маркер пустого/отсутствующего журнала.
 	diagEmptyText = "(журнал пуст)"
 )

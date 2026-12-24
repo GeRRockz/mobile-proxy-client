@@ -106,11 +106,11 @@ enum TunnelLogStore {
         return text
     }
 
-    /// Текст файла журнала: последние ~64 КБ (длиннее — обрезаем начало:
+    /// Текст файла журнала: последние ~512 КБ (длиннее — обрезаем начало:
     /// важно место падения в хвосте). nil — файл отсутствует или пуст.
     static func read(_ url: URL?) -> String? {
         guard let url, let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
-        let limit = 64 * 1024
+        let limit = 512 * 1024
         if data.count > limit {
             let tail = data.suffix(limit)
             return "…(начало обрезано)\n" + String(decoding: tail, as: UTF8.self)

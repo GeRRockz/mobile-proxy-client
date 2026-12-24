@@ -57,6 +57,14 @@ func setXrayAssetPath(path *C.char) {
 	_ = os.Setenv("xray.location.asset", C.GoString(path))
 }
 
+// setLocalTimezone задаёт локальную таймзону Go для меток времени в логах.
+//
+//export setLocalTimezone
+func setLocalTimezone(name *C.char) {
+	defer recoverVoidLog("setLocalTimezone")
+	applyLocalTimezone(C.GoString(name))
+}
+
 // pingConfig проверяет сервер: поднимает временный инстанс Xray с конфигом
 // (inbounds заменяются на локальный socks), выполняет GET testURL через него
 // и возвращает задержку в миллисекундах. -1 при ошибке.

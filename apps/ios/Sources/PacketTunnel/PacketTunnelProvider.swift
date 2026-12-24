@@ -31,8 +31,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // стеком) должны попадать в файл, а не теряться вместе с процессом.
         // Ошибки редиректа не роняют startTunnel — просто без журнала.
         redirectStderrToLog()
+        let tzName = TimeZone.current.identifier
+        tzName.withCString { cstr in
+            setLocalTimezone(UnsafeMutablePointer(mutating: cstr))
+        }
         let iso = ISO8601DateFormatter().string(from: Date())
-        fputs("=== tunnel start \(iso) ===\n", stderr)
+        fputs("=== tunnel start \(iso) (tz: \(tzName)) ===\n", stderr)
 
         // Диагностический HTTP-сервер журнала: приложение забирает журнал с
         // 127.0.0.1, пока VPN активен (App Group при GBox-подписи недоступна,
