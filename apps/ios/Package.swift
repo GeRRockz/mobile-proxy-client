@@ -11,15 +11,18 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "GeoDataShared"
+        ),
+        .target(
             name: "Kagi",
-            dependencies: ["TunnelCore"],
+            dependencies: ["TunnelCore", "GeoDataShared"],
             linkerSettings: [
                 .linkedLibrary("resolv"),
             ]
         ),
         .target(
             name: "PacketTunnel",
-            dependencies: ["TunnelCore"],
+            dependencies: ["TunnelCore", "GeoDataShared"],
             linkerSettings: [
                 .linkedLibrary("resolv"),
             ]

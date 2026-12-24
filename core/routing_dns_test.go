@@ -413,10 +413,10 @@ func TestPrepareRUDirect(t *testing.T) {
 		t.Fatalf("rule2 must point to kagi-direct, got %v", privateRule["outboundTag"])
 	}
 
-	// (3) geosite:category-ru -> kagi-direct (ruDirect: RU напрямую)
+	// (3) RU-домены (category-ru + .ru/.su/.рф) -> kagi-direct (ruDirect: RU напрямую)
 	ruDomain := rules[2].(map[string]any)
-	if d, _ := ruDomain["domain"].([]any); len(d) != 1 || d[0] != "geosite:category-ru" {
-		t.Fatalf("rule3 must be geosite:category-ru, got %v", ruDomain["domain"])
+	if d, _ := ruDomain["domain"].([]any); len(d) != 4 || d[0] != "geosite:category-ru" || d[2] != "regexp:\\.su$" {
+		t.Fatalf("rule3 must be ru domain matchers, got %v", ruDomain["domain"])
 	}
 	if ruDomain["outboundTag"] != directTag {
 		t.Fatalf("ruDirect rule3 must point to kagi-direct, got %v", ruDomain["outboundTag"])
@@ -488,10 +488,10 @@ func TestPrepareRUProxy(t *testing.T) {
 		t.Fatalf("ruProxy rule2 must point to kagi-direct, got %v", privateRule["outboundTag"])
 	}
 
-	// (3) geosite:category-ru -> proxy (ruProxy: RU через VPN)
+	// (3) RU-домены -> proxy (ruProxy: RU через VPN)
 	ruDomain := rules[2].(map[string]any)
-	if d, _ := ruDomain["domain"].([]any); len(d) != 1 || d[0] != "geosite:category-ru" {
-		t.Fatalf("rule3 must be geosite:category-ru, got %v", ruDomain["domain"])
+	if d, _ := ruDomain["domain"].([]any); len(d) != 4 || d[0] != "geosite:category-ru" || d[2] != "regexp:\\.su$" {
+		t.Fatalf("rule3 must be ru domain matchers, got %v", ruDomain["domain"])
 	}
 	if ruDomain["outboundTag"] != "proxy" {
 		t.Fatalf("ruProxy rule3 must point to proxy, got %v", ruDomain["outboundTag"])
@@ -531,11 +531,14 @@ func TestPrepareSplitDNS(t *testing.T) {
 	if first["address"] != "77.88.8.8" {
 		t.Fatalf("first server address expected 77.88.8.8, got %v", first["address"])
 	}
-	if domains, ok := first["domains"].([]any); !ok || len(domains) != 1 || domains[0] != "geosite:category-ru" {
-		t.Fatalf("first server domains expected geosite:category-ru, got %v", first["domains"])
+	if domains, ok := first["domains"].([]any); !ok || len(domains) != 4 || domains[0] != "geosite:category-ru" {
+		t.Fatalf("first server domains expected ru domain matchers, got %v", first["domains"])
 	}
 	if first["skipFallback"] != true {
 		t.Fatalf("first server skipFallback expected true, got %v", first["skipFallback"])
+	}
+	if first["timeoutMs"] != float64(2000) {
+		t.Fatalf("first server timeoutMs expected 2000, got %v", first["timeoutMs"])
 	}
 	second := servers[1].(map[string]any)
 	if second["address"] != "https://1.1.1.1/dns-query" {
@@ -621,6 +624,18 @@ func TestPrepareSplitRU(t *testing.T) {
 	first := servers[0].(map[string]any)
 	if first["address"] != "77.88.8.8" || first["skipFallback"] != true {
 		t.Fatalf("ruDirect split: first server must be yandex with skipFallback, got %v", first)
+	}
+	// Сплит-DNS и правило RU-маршрутизации используют один и тот же список доменов.
+	ruDomainRule := rules[2].(map[string]any)
+	routeDomains, _ := ruDomainRule["domain"].([]any)
+	dnsDomains, _ := first["domains"].([]any)
+	if len(routeDomains) != len(dnsDomains) {
+		t.Fatalf("split DNS domains must match RU routing domains, got %v vs %v", dnsDomains, routeDomains)
+	}
+	for i := range routeDomains {
+		if routeDomains[i] != dnsDomains[i] {
+			t.Fatalf("split DNS domains[%d]=%v must equal routing domain %v", i, dnsDomains[i], routeDomains[i])
+		}
 	}
 }
 

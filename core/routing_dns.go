@@ -208,9 +208,10 @@ func prepareBase(cfg map[string]any, opts prepareOptions) (*preparedBase, error)
 	if split {
 		servers = append(servers, map[string]any{
 			"address":       "77.88.8.8",
-			"domains":       []any{"geosite:category-ru"},
+			"domains":       ruDomainMatchers(),
 			"skipFallback":  true,
 			"queryStrategy": "UseIPv4",
+			"timeoutMs":     2000,
 		})
 	}
 	servers = append(servers, map[string]any{"address": addr, "queryStrategy": "UseIPv4"})
@@ -269,11 +270,18 @@ func applyGlobalProxy(cfg map[string]any, opts prepareOptions) (string, error) {
 	return marshalCfg(cfg)
 }
 
+// ruDomainMatchers — общий список RU-доменов для правил маршрутизации и
+// сплит-DNS: category-ru + явные зоны .ru/.su/.рф (на случай, если в базе
+// поменяется TLD-запись, и для зон вне category-ru).
+func ruDomainMatchers() []any {
+	return []any{"geosite:category-ru", "regexp:\\.ru$", "regexp:\\.su$", "regexp:\\.xn--p1ai$"}
+}
+
 // applyRU — режимы ruDirect (RU напрямую, остальное через VPN) и
 // ruProxy (RU через VPN, остальное напрямую). Правила строго по порядку:
 // (1) TUN-DNS :53 tcp,udp -> kagi-dns-out,
 // (2) geoip:private -> kagi-direct,
-// (3) geosite:category-ru -> сторона RU,
+// (3) RU-домены (ruDomainMatchers) -> сторона RU,
 // (4) geoip:ru -> сторона RU,
 // (5) терминальное tcp,udp -> противоположная сторона.
 // Сторона RU: ruDirect -> kagi-direct, ruProxy -> proxy (балансир/первый
@@ -297,7 +305,7 @@ func applyRU(cfg map[string]any, opts prepareOptions, ruToDirect bool) (string, 
 		dnsRule(base),
 		mergeRule(map[string]any{"ip": []any{"geoip:private"}},
 			map[string]any{"outboundTag": base.directTag}),
-		mergeRule(map[string]any{"domain": []any{"geosite:category-ru"}}, ruSide),
+		mergeRule(map[string]any{"domain": ruDomainMatchers()}, ruSide),
 		mergeRule(map[string]any{"ip": []any{"geoip:ru"}}, ruSide),
 		mergeRule(map[string]any{"network": "tcp,udp"}, terminalSide),
 	}

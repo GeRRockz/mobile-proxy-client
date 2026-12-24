@@ -2,6 +2,7 @@ import NetworkExtension
 import Network
 import os.log
 import TunnelCore
+import GeoDataShared
 
 /// Передача non-Sendable значений в `Task`: доступ только внутри задачи, гонок нет.
 private struct UnsafeSendable<T>: @unchecked Sendable {
