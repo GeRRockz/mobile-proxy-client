@@ -7,6 +7,10 @@ import VisionKit
 import CryptoKit
 
 @main struct KagiApp: App {
+    /// AppDelegate ради quick actions: перехват холодного старта и
+    /// QuickActionSceneDelegate для тёплых (см. QuickActions.swift)
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -106,6 +110,10 @@ struct FetchError: Error {
     /// Активная подписка (Home / ServerPickerView); nil — все серверы
     @Published var activeSubID: UUID?
     @Published var addingSub = false
+    /// Sheet выбора сервера поверх HomeView: карточка «Сервер» на главной
+    /// и quick action «Выбрать сервер». Поднят в VM, потому что quick
+    /// action приходит в RootView, а sheet привязан к HomeView
+    @Published var showServerPicker = false
     @Published var refreshingSubID: UUID?
     @Published var errorText: String?
     /// Результаты ping-check: serverID -> миллисекунды, -1 = ошибка
@@ -168,6 +176,11 @@ struct FetchError: Error {
     }
 
     private var manager: NETunnelProviderManager?
+    /// Ожидание первичного loadManager() из init(): quick actions при
+    /// холодном старте приходят раньше его асинхронного completion —
+    /// без ожидания stopTunnel молча вышел бы по guard let mgr
+    private var managerLoadWaiters: [CheckedContinuation<Void, Never>] = []
+    private var managerLoadDone = false
     private var pingGeneration = 0
     /// Поколение асинхронного запуска: completion устаревшего старта игнорируется
     private var startGeneration = 0
@@ -392,11 +405,31 @@ struct FetchError: Error {
                 guard let self else { return }
                 if let errText {
                     self.errorText = "load error: \(errText)"
-                    return
+                } else {
+                    self.manager = box.value
+                    self.refresh()
                 }
-                self.manager = box.value
-                self.refresh()
+                // Quick actions больше не ждут первичную загрузку — независимо
+                // от исхода (после refresh() статус VPN актуален; при ошибке
+                // toggle уйдёт в start(), который создаст менеджера сам).
+                // Waiters резюмятся только здесь — повторный вызов не нужен
+                self.managerLoadDone = true
+                let waiters = self.managerLoadWaiters
+                self.managerLoadWaiters = []
+                waiters.forEach { $0.resume() }
             }
+        }
+    }
+
+    /// Ждёт завершения первичного loadManager() из init(). Вызывается из
+    /// обработки quick actions перед toggle()/reconnect(): на холодном
+    /// старте событие приходит до асинхронного completion загрузки, и без
+    /// ожидания stopTunnel молча вышел бы по guard let mgr. После
+    /// загрузки возвращается сразу.
+    func awaitManagerLoaded() async {
+        guard !managerLoadDone else { return }
+        await withCheckedContinuation { continuation in
+            managerLoadWaiters.append(continuation)
         }
     }
 
@@ -2191,6 +2224,9 @@ struct RootView: View {
     @StateObject private var vm = VM()
     @StateObject private var theme = ThemeSettings()
     @Environment(\.scenePhase) private var scenePhase
+    /// Роутер quick actions: событие может прийти до первого рендера
+    /// (холодный старт), поэтому наблюдаем общий синглтон
+    @ObservedObject private var quickActions = QuickActionRouter.shared
 
     var body: some View {
         TabView(selection: $vm.selectedTab) {
@@ -2212,11 +2248,59 @@ struct RootView: View {
             if vm.autoUpdateSubs {
                 vm.refreshStaleSubscriptions()
             }
+            // Динамические пункты меню иконки: до первого запуска показываются
+            // статичные из Info.plist, теперь заголовок toggle отражает статус
+            QuickActions.updateShortcutItems(for: vm.vpnStatus)
+            // Quick action холодного старта накоплен роутером до onAppear
+            handleQuickAction()
         }
         .onChange(of: scenePhase) { _, newPhase in
             // Возврат в .active — обновляем устаревшие подписки
-            if newPhase == .active, vm.autoUpdateSubs {
-                vm.refreshStaleSubscriptions()
+            if newPhase == .active {
+                if vm.autoUpdateSubs {
+                    vm.refreshStaleSubscriptions()
+                }
+                // Заголовок/иконка toggle-пункта могли устареть за паузу
+                QuickActions.updateShortcutItems(for: vm.vpnStatus)
+            }
+        }
+        .onChange(of: vm.vpnStatus) { _, status in
+            // «Подключить VPN» <-> «Отключить VPN» в меню иконки
+            QuickActions.updateShortcutItems(for: status)
+        }
+        .onChange(of: quickActions.pending) { _, _ in
+            handleQuickAction()
+        }
+    }
+
+    /// Выполняет накопленный quick action. consume() забирает действие
+    /// ровно один раз — повторный вызов (onChange при очистке pending)
+    /// ничего не выполняет.
+    private func handleQuickAction() {
+        guard let action = quickActions.consume() else { return }
+        Task {
+            switch action {
+            case .toggleVPN:
+                vm.selectedTab = 0
+                // На холодном старте manager ещё nil: ждём первичный
+                // loadManager(), иначе stopTunnel молча выйдет по guard
+                await vm.awaitManagerLoaded()
+                vm.toggle()
+            case .reconnect:
+                vm.selectedTab = 0
+                await vm.awaitManagerLoaded()
+                vm.reconnect()
+            case .selectServer:
+                if vm.selectedServer != nil || vm.isAutoSelected {
+                    vm.selectedTab = 0
+                    vm.showServerPicker = true
+                } else {
+                    // Как в serverCard: без серверов sheet пуст — на вкладку «Серверы»
+                    vm.selectedTab = 1
+                }
+            case .refreshSubs:
+                vm.selectedTab = 1
+                vm.refreshAllSubscriptions()
             }
         }
     }
@@ -2438,7 +2522,6 @@ struct HomeView: View {
     @EnvironmentObject private var vm: VM
     @EnvironmentObject private var theme: ThemeSettings
     @StateObject private var traffic = TrafficStatsModel()
-    @State private var showServerPicker = false
 
     private var ringColor: Color {
         if vm.isConnected { return theme.ringColor }
@@ -2471,7 +2554,7 @@ struct HomeView: View {
                 .padding(.bottom, 24)
             }
             .navigationTitle("Kagi")
-            .sheet(isPresented: $showServerPicker) {
+            .sheet(isPresented: $vm.showServerPicker) {
                 ServerPickerView()
                     .environmentObject(vm)
                     .environmentObject(theme)
@@ -2583,7 +2666,7 @@ struct HomeView: View {
     private var serverCard: some View {
         Button {
             if hasServers {
-                showServerPicker = true
+                vm.showServerPicker = true
             } else {
                 vm.selectedTab = 1
             }
