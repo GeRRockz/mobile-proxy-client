@@ -155,12 +155,12 @@ public enum GeoDataStore {
             if downloadedAt.timeIntervalSince(now) > 3600 {
                 return true
             }
-            return now.timeIntervalSince(downloadedAt) > TimeInterval(days * 86_400)
+            return now.timeIntervalSince(downloadedAt) > TimeInterval(days) * 86_400
         }
         let geoip = currentDir(base).appendingPathComponent("geoip.dat")
         if let attrs = try? FileManager.default.attributesOfItem(atPath: geoip.path),
            let mod = attrs[.modificationDate] as? Date {
-            return now.timeIntervalSince(mod) > TimeInterval(days * 86_400)
+            return now.timeIntervalSince(mod) > TimeInterval(days) * 86_400
         }
         return true
     }
@@ -169,10 +169,10 @@ public enum GeoDataStore {
         json.contains("geosite:") || json.contains("geoip:")
     }
 
-    public static func ensure(_ base: URL, needed: Bool, maxAgeDays: Int = 7) async throws -> URL {
+    public static func ensure(_ base: URL, needed: Bool, maxAgeDays: Int = 7, autoUpdate: Bool = true) async throws -> URL {
         if !needed { return currentDir(base) }
         restoreFromPreviousIfNeeded(base)
-        if isReady(base) && !isStale(base, days: maxAgeDays) { return currentDir(base) }
+        if isReady(base) && (!autoUpdate || !isStale(base, days: maxAgeDays)) { return currentDir(base) }
         do {
             try await downloadAndInstall(base)
             return currentDir(base)
@@ -198,11 +198,20 @@ public enum GeoDataStore {
     }
 
     public static func cleanupStaging(_ base: URL) {
+        #if canImport(Darwin)
         let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) else { return }
-        for item in items where item.lastPathComponent.hasPrefix("staging-") {
-            try? fm.removeItem(at: item)
+        try? withExclusiveLock(base: base) {
+            let items = try fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
+            for item in items where item.lastPathComponent.hasPrefix("staging-") {
+                let fd = open(item.path, O_RDONLY | O_DIRECTORY)
+                guard fd >= 0 else { continue }
+                defer { close(fd) }
+                if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                    try? fm.removeItem(at: item)
+                }
+            }
         }
+        #endif
     }
 
     public static func refresh(base: URL) async throws {
@@ -257,7 +266,21 @@ public enum GeoDataStore {
         }
 
         let staging = base.appendingPathComponent("staging-\(UUID().uuidString)")
+        #if canImport(Darwin)
+        // Ротация не блокируется на время загрузки, но cleanup не удалит живой staging.
+        let stagingFD: Int32 = try withExclusiveLock(base: base) {
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            let fd = open(staging.path, O_RDONLY | O_DIRECTORY)
+            if fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
+            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            if fd >= 0 { close(fd) }
+            try? fm.removeItem(at: staging)
+            throw error
+        }
+        defer { close(stagingFD) }
+        #else
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        #endif
         defer { try? fm.removeItem(at: staging) }
 
         var metas: [String: GeoDataManifest.FileMeta] = [:]
@@ -367,12 +390,12 @@ public enum GeoDataStore {
         if !FileManager.default.fileExists(atPath: lockURL.path) {
             _ = FileManager.default.createFile(atPath: lockURL.path, contents: nil)
         }
-        guard let handle = try? FileHandle(forUpdating: lockURL) else {
-            return try body()
-        }
+        let handle = try FileHandle(forUpdating: lockURL)
         defer { try? handle.close() }
         #if canImport(Darwin)
-        flock(handle.fileDescriptor, LOCK_EX)
+        guard flock(handle.fileDescriptor, LOCK_EX) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         defer { flock(handle.fileDescriptor, LOCK_UN) }
         #endif
         return try body()

@@ -8,23 +8,23 @@ import UserNotifications
 enum OpenFluxStatusClient {
 
     /// GET /openflux/status
-    static func status() async -> OpenFluxStatus? {
-        await DiagHTTP.get("/openflux/status")
+    static func status(serverID: UUID? = nil) async -> OpenFluxStatus? {
+        await DiagHTTP.get("/openflux/status", query: profileQuery(serverID))
     }
 
     /// GET /openflux/log?since=N
-    static func log(since: Int) async -> OpenFluxLogResponse? {
-        await DiagHTTP.get("/openflux/log", query: [URLQueryItem(name: "since", value: String(since))])
+    static func log(since: Int, serverID: UUID) async -> OpenFluxLogResponse? {
+        await DiagHTTP.get("/openflux/log", query: profileQuery(serverID) + [URLQueryItem(name: "since", value: String(since))])
     }
 
     /// GET /openflux/exit-ip
-    static func exitIP() async -> OpenFluxExitIP? {
-        await DiagHTTP.get("/openflux/exit-ip")
+    static func exitIP(serverID: UUID) async -> OpenFluxExitIP? {
+        await DiagHTTP.get("/openflux/exit-ip", query: profileQuery(serverID))
     }
 
     /// POST /openflux/exit-ip — запускает асинхронный замер через туннель
-    static func refreshExitIP() async -> Bool {
-        guard let request = DiagHTTP.makeRequest(path: "/openflux/exit-ip", method: "POST") else { return false }
+    static func refreshExitIP(serverID: UUID) async -> Bool {
+        guard let request = DiagHTTP.makeRequest(path: "/openflux/exit-ip", query: profileQuery(serverID), method: "POST") else { return false }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 202
         else { return false }
@@ -33,34 +33,40 @@ enum OpenFluxStatusClient {
 
     /// GET /openflux/auth-proxy — лениво поднимает remote-auth прокси (для
     /// scope=exit); nil — 404/расширение недоступно
-    static func authProxy() async -> String? {
-        let response: OpenFluxAuthProxy? = await DiagHTTP.get("/openflux/auth-proxy")
+    static func authProxy(serverID: UUID) async -> String? {
+        let response: OpenFluxAuthProxy? = await DiagHTTP.get("/openflux/auth-proxy", query: profileQuery(serverID))
         guard let addr = response?.addr, !addr.isEmpty else { return nil }
         return addr
     }
 
     /// POST /openflux/cookies — сырая cookie-строка (как из WKWebView)
     /// в живой носитель; restart=true — адаптер был parked и перезапускается
-    static func submitCookies(carrier: String, cookie: String) async -> OpenFluxSubmitResult? {
-        await post("/openflux/cookies", body: ["carrier": carrier, "cookie": cookie])
+    static func submitCookies(carrier: String, cookie: String, serverID: UUID, exitRequest: String?) async -> OpenFluxSubmitResult? {
+        var body = ["carrier": carrier, "cookie": cookie, "profileID": serverID.uuidString]
+        body["exitRequest"] = exitRequest
+        return await post("/openflux/cookies", body: body, serverID: serverID)
     }
 
     /// POST /openflux/retry — снять парковку/backoff носителя (nil — все)
-    static func retry(carrier: String?) async -> OpenFluxSubmitResult? {
+    static func retry(carrier: String?, serverID: UUID) async -> OpenFluxSubmitResult? {
         var body: [String: String] = [:]
         if let carrier {
             body["carrier"] = carrier
         }
-        return await post("/openflux/retry", body: body)
+        return await post("/openflux/retry", body: body, serverID: serverID)
     }
 
     /// POST /openflux/activate — переключиться на носитель (асинхронно, ~30с)
-    static func activate(carrier: String) async -> OpenFluxSubmitResult? {
-        await post("/openflux/activate", body: ["carrier": carrier])
+    static func activate(carrier: String, serverID: UUID) async -> OpenFluxSubmitResult? {
+        await post("/openflux/activate", body: ["carrier": carrier], serverID: serverID)
     }
 
-    private static func post(_ path: String, body: [String: String]) async -> OpenFluxSubmitResult? {
-        guard var request = DiagHTTP.makeRequest(path: path, method: "POST") else { return nil }
+    private static func profileQuery(_ serverID: UUID?) -> [URLQueryItem] {
+        serverID.map { [URLQueryItem(name: "profile", value: $0.uuidString)] } ?? []
+    }
+
+    private static func post(_ path: String, body: [String: String], serverID: UUID) async -> OpenFluxSubmitResult? {
+        guard var request = DiagHTTP.makeRequest(path: path, query: profileQuery(serverID), method: "POST") else { return nil }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let (data, response) = try? await URLSession.shared.data(for: request),

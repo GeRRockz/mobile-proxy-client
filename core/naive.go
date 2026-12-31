@@ -474,6 +474,7 @@ func naiveStop() {
 // naiveTunnelWrapper — JSON-обёртка профиля naive: {"naive":{...},"remarks":name}.
 // Секция naive — NaiveConfig (naiveStart).
 type naiveTunnelWrapper struct {
+	Routing json.RawMessage `json:"kagiRouting"`
 	Naive   json.RawMessage `json:"naive"`
 	Remarks string          `json:"remarks"`
 }
@@ -525,19 +526,27 @@ func startNaiveTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
 		return nil
 	}
 
-	raw, err := json.Marshal(tunnelSocksXrayConfig(host, port, false))
+	prepared, err := wrapperXrayConfig(host, port, false, w.Routing)
 	if err != nil {
 		naiveStop()
 		*errOut = C.CString(shortError("startNaiveTunnel: " + err.Error()))
 		return nil
 	}
-	if err := startXrayInternal(string(raw)); err != nil {
+	if err := startXrayInternal(prepared); err != nil {
 		naiveStop()
 		*errOut = C.CString(shortError("startNaiveTunnel: " + err.Error()))
 		return nil
 	}
 	*errOut = nil
 	return C.CString("ok")
+}
+
+func wrapperXrayConfig(host string, port int, udp bool, routing json.RawMessage) (string, error) {
+	raw, err := json.Marshal(tunnelSocksXrayConfig(host, port, udp))
+	if err != nil || len(routing) == 0 {
+		return string(raw), err
+	}
+	return transformXrayConfig(string(raw), string(routing))
 }
 
 // tunnelSocksXrayConfig — протокольно-нейтральный Xray-конфиг туннеля для

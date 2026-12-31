@@ -41,10 +41,10 @@ const (
 )
 
 type DarwinTun struct {
-	tunFile *os.File
-	options *Config
-	tunFd   int
-	ownsFd  bool // true for macOS (we created the fd), false for iOS (fd from system)
+	tunFile      *os.File
+	options      *Config
+	tunFd        int
+	manageRoutes bool // external utun routes belong to NetworkExtension
 
 	// Genuinely blocks Wait() until tunFd is readable, instead of the
 	// previous procyield-only busy-spin (dispatchLoop in
@@ -160,7 +160,13 @@ func NewTun(options *Config) (Tun, error) {
 			return nil, err
 		}
 
+		// os.File owns its fd even when it is closed by the finalizer.
+		fd, err = unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			return nil, err
+		}
 		if err = unix.SetNonblock(fd, true); err != nil {
+			_ = unix.Close(fd)
 			return nil, err
 		}
 
@@ -168,7 +174,6 @@ func NewTun(options *Config) (Tun, error) {
 			tunFile: os.NewFile(uintptr(fd), "utun"),
 			options: options,
 			tunFd:   fd,
-			ownsFd:  false,
 			waitKq:  newWaitKqueue(fd),
 		}, nil
 	}
@@ -192,17 +197,17 @@ func NewTun(options *Config) (Tun, error) {
 	}
 
 	return &DarwinTun{
-		tunFile: tunFile,
-		options: options,
-		tunFd:   int(tunFile.Fd()),
-		ownsFd:  true,
-		waitKq:  newWaitKqueue(int(tunFile.Fd())),
-		gateway: gateway,
+		tunFile:      tunFile,
+		options:      options,
+		tunFd:        int(tunFile.Fd()),
+		manageRoutes: true,
+		waitKq:       newWaitKqueue(int(tunFile.Fd())),
+		gateway:      gateway,
 	}, nil
 }
 
 func (t *DarwinTun) Start() error {
-	if !t.ownsFd {
+	if !t.manageRoutes {
 		return nil
 	}
 
@@ -231,12 +236,11 @@ func (t *DarwinTun) Close() error {
 	if t.waitKq != nil {
 		t.waitKq.close()
 	}
-	routeErr := t.unsetSystemRoutes()
-	if t.ownsFd {
-		return xerrors.Combine(routeErr, t.tunFile.Close())
+	var routeErr error
+	if t.manageRoutes {
+		routeErr = t.unsetSystemRoutes()
 	}
-	// iOS: don't close the fd, it's owned by NetworkExtension
-	return routeErr
+	return xerrors.Combine(routeErr, t.tunFile.Close())
 }
 
 func (t *DarwinTun) monitorRouteChanges() {

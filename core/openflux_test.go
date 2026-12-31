@@ -1041,6 +1041,69 @@ func TestOpenFluxDeferredXrayStart(t *testing.T) {
 	openfluxStop()
 }
 
+func TestOpenFluxRecoveryDistinguishesParkedAndFailed(t *testing.T) {
+	if err := startXrayInternal(xrayLoopbackTestConfig(t)); err != nil {
+		t.Fatal(err)
+	}
+	defer stopXrayInstanceOnly()
+	openfluxMu.Lock()
+	previous := openfluxA
+	a := &openfluxAdapter{state: ofStateConnecting, sharedXray: true}
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = previous
+		openfluxMu.Unlock()
+	}()
+	for _, tt := range []struct {
+		state string
+		auth  bool
+		want  int
+	}{
+		{ofStateConnecting, false, 0},
+		{ofStateDegraded, false, 0},
+		{ofStateDegraded, true, 1},
+		{ofStateParked, true, 1},
+		{ofStateFailed, false, -1},
+	} {
+		a.mu.Lock()
+		a.state = tt.state
+		a.captcha = nil
+		if tt.auth {
+			a.captcha = &openfluxCaptchaStatus{Scope: "local"}
+		}
+		a.mu.Unlock()
+		if got := int(openfluxRecoveryState()); got != tt.want {
+			t.Errorf("recovery state for %q = %d, want %d", tt.state, got, tt.want)
+		}
+	}
+	if a.restartAdapterEx("test restart") {
+		t.Fatal("an Auto adapter restarted independently of the shared Xray")
+	}
+}
+
+func TestOpenFluxExternalStopInvalidatesAdapterRestart(t *testing.T) {
+	previousStop := openfluxXrayStopInstanceFn
+	defer func() { openfluxXrayStopInstanceFn = previousStop }()
+	openfluxXrayStopInstanceFn = func() { t.Error("the obsolete adapter stopped Xray") }
+
+	a := &openfluxAdapter{state: ofStateParked, cfgJSON: "{}", stopCh: make(chan struct{})}
+	openfluxMu.Lock()
+	previous := openfluxA
+	openfluxA = a
+	openfluxMu.Unlock()
+	defer func() {
+		openfluxMu.Lock()
+		openfluxA = previous
+		openfluxMu.Unlock()
+	}()
+	openfluxStop()
+	if a.restartAdapterEx("queued restart") || openfluxCurrentAdapter() != nil {
+		t.Fatal("the obsolete adapter restarted after stop")
+	}
+}
+
 // TestOpenFluxOnConnectedNotFiredAfterStop: стоп во время connect-фазы —
 // отложенный старт Xray не срабатывает, гороутины поколения завершаются.
 func TestOpenFluxOnConnectedNotFiredAfterStop(t *testing.T) {
@@ -1117,6 +1180,7 @@ func (s *stubCarrierTransport) Receive(fn func([]byte)) {
 	defer s.mu.Unlock()
 	s.recvFn = fn
 }
+
 // deliver подставляет записи приёмному пути: так тест эмулирует кадры,
 // прилетевшие на raw (nil-колбэк терял бы их молча — см. TestOpenFluxReceiveSurvivesRecreate).
 func (s *stubCarrierTransport) deliver(pkt []byte) {
@@ -1789,17 +1853,17 @@ func TestOpenFluxSubmitCookies(t *testing.T) {
 	openfluxWaitState(t, ofStateConnected, 15*time.Second)
 
 	// неизвестный носитель → ошибка
-	if _, _, err := openfluxSubmitCookies("nope", "a=1"); err == nil || !strings.Contains(err.Error(), "not found") {
+	if _, _, err := openfluxSubmitCookies("nope", "a=1", "", ""); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("unknown carrier error = %v", err)
 	}
 	// пустой cookie → ошибка
-	if _, _, err := openfluxSubmitCookies("direct", "  "); err == nil {
+	if _, _, err := openfluxSubmitCookies("direct", "  ", "", ""); err == nil {
 		t.Fatal("empty cookie accepted")
 	}
 
 	// приём: значения вида секретов НЕ должны попасть в лог/статус
 	const cookieVal = "secret-cookie-value-42"
-	n, restarted, err := openfluxSubmitCookies("direct", "Session_id="+cookieVal+"; yandex_gid=221")
+	n, restarted, err := openfluxSubmitCookies("direct", "Session_id="+cookieVal+"; yandex_gid=221", "", "")
 	if err != nil {
 		t.Fatalf("openfluxSubmitCookies: %v", err)
 	}
@@ -1833,19 +1897,18 @@ func TestOpenFluxSubmitCookies(t *testing.T) {
 	if m := regexp.MustCompile(`"cookiesAt":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})"`).FindString(statusBlob); m == "" {
 		t.Fatalf("cookiesAt is not RFC3339 with zone: %s", statusBlob)
 	}
-	// применение — в фоне: ждём фактов в логе (accepted → offered/applied)
+	// Локальное применение идёт в фоне, без отправки exit-ноде.
 	deadline := time.Now().Add(5 * time.Second)
 	logBlob := string(openfluxLogJSON(0))
-	for {
-		if strings.Contains(logBlob, "cookies applied locally") &&
-			(strings.Contains(logBlob, "cookies offered to exit") || strings.Contains(logBlob, "exit offer failed")) {
-			break
-		}
+	for !strings.Contains(logBlob, "cookies applied locally") {
 		if time.Now().After(deadline) {
-			t.Fatalf("log has no cookies-applied/exit-offer facts: %s", logBlob)
+			t.Fatalf("log has no local cookies-applied event: %s", logBlob)
 		}
 		time.Sleep(50 * time.Millisecond)
 		logBlob = string(openfluxLogJSON(0))
+	}
+	if strings.Contains(logBlob, "cookies offered to exit") || strings.Contains(logBlob, "exit offer failed") {
+		t.Fatal("local cookie submission attempted to contact the exit")
 	}
 	if !strings.Contains(logBlob, "cookies accepted (2 cookies)") {
 		t.Fatalf("log has no cookies-accepted event: %s", logBlob)
@@ -1908,7 +1971,7 @@ func TestOpenFluxCookiesParkedRestart(t *testing.T) {
 	a.state = ofStateParked
 	a.mu.Unlock()
 
-	n, restarted, err := openfluxSubmitCookies("direct", "Session_id=abc123")
+	n, restarted, err := openfluxSubmitCookies("direct", "Session_id=abc123", "", "")
 	if err != nil {
 		t.Fatalf("openfluxSubmitCookies (parked): %v", err)
 	}
@@ -2016,7 +2079,7 @@ func TestOpenFluxRestartSerialized(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, _, err := openfluxSubmitCookies("direct", "Session_id=x"+strconv.Itoa(i)); err != nil {
+			if _, _, err := openfluxSubmitCookies("direct", "Session_id=x"+strconv.Itoa(i), "", ""); err != nil {
 				t.Errorf("submit: %v", err)
 			}
 		}()
@@ -2452,7 +2515,7 @@ func TestOpenFluxCaptchaClearing(t *testing.T) {
 
 	// submit cookies (inst=nil: offer невозможен): локальная captcha снята,
 	// exitAuth ОСТАЁТСЯ — cookies ноде не переданы, пользователь повторит
-	if _, _, err := openfluxSubmitCookies("vyandex", "Session_id=x"); err != nil {
+	if _, _, err := openfluxSubmitCookies("vyandex", "Session_id=x", "", ""); err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 	a.mu.Lock()
@@ -2546,9 +2609,32 @@ func TestOpenFluxExitAuthSurvivesLocalUp(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
+	if _, _, err := openfluxSubmitCookies("direct", "Session_id=local", "", "another-profile"); err == nil {
+		t.Fatal("accepted cookies for a different profile")
+	}
+	if _, _, err := openfluxSubmitCookies("direct", "Session_id=local", "old-exit-request", ""); err == nil {
+		t.Fatal("accepted expired exit authorization")
+	}
+	if _, _, err := openfluxSubmitCookies("direct", "Session_id=local", "", ""); err != nil {
+		t.Fatalf("local submit: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for !strings.Contains(string(openfluxLogJSON(0)), "cookies applied locally") {
+		if time.Now().After(deadline) {
+			t.Fatal("local cookies were not applied")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	a.mu.Lock()
+	exitStillPending := a.exitAuth == stExit
+	a.mu.Unlock()
+	if !exitStillPending {
+		t.Fatal("local cookies were offered to the exit")
+	}
+
 	// submit с УСПЕШНЫМ offer (loopback-сессия жива): exitAuth снят —
 	// применение в фоне, ждём
-	if _, _, err := openfluxSubmitCookies("direct", "Session_id=ok"); err != nil {
+	if _, _, err := openfluxSubmitCookies("direct", "Session_id=ok", stExit.Time.Format(time.RFC3339Nano), ""); err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 	deadline = time.Now().Add(5 * time.Second)
@@ -2564,10 +2650,13 @@ func TestOpenFluxExitAuthSurvivesLocalUp(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	if !strings.Contains(string(openfluxLogJSON(0)), "cookies offered to exit") {
+		t.Fatal("explicit exit authorization did not offer cookies")
+	}
 }
 
 // TestOpenFluxSubmitOfferFailKeepsExitAuth: падающий OfferCookies (сессия
-// без control-канала) — exitAuth остаётся, локальная captcha снята,
+// без control-канала) — exitAuth и локальная captcha сохраняются,
 // ошибка offer в логе.
 func TestOpenFluxSubmitOfferFailKeepsExitAuth(t *testing.T) {
 	storePath := filepath.Join(t.TempDir(), "cookies.json")
@@ -2612,21 +2701,21 @@ func TestOpenFluxSubmitOfferFailKeepsExitAuth(t *testing.T) {
 	a.mu.Lock()
 	a.captcha = &openfluxCaptchaStatus{Scope: "local", Carrier: "vyandex", Time: time.Now()}
 	a.exitAuth = &openfluxCaptchaStatus{Scope: "exit", Carrier: "vyandex", Time: time.Now()}
+	exitRequest := a.exitAuth.Time.Format(time.RFC3339Nano)
 	a.mu.Unlock()
 
-	if _, _, err := openfluxSubmitCookies("vyandex", "Session_id=x"); err != nil {
+	if _, _, err := openfluxSubmitCookies("vyandex", "Session_id=x", exitRequest, ""); err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 	a.mu.Lock()
 	stLocal, stExit := a.captcha, a.exitAuth
 	a.mu.Unlock()
-	if stLocal != nil {
-		t.Fatalf("local captcha not cleared: %v", stLocal)
+	if stLocal == nil {
+		t.Fatal("remote authorization must not clear local captcha")
 	}
 	if stExit == nil {
 		t.Fatal("exitAuth cleared despite failed offer")
 	}
-	_ = stExit
 	// offer — в фоне: ждём факт ошибки в логе
 	deadline := time.Now().Add(5 * time.Second)
 	for {

@@ -3,17 +3,20 @@ import UIKit
 
 // MARK: - Quick Actions (меню долгого нажатия на иконку приложения)
 
-/// Типы quick actions. Строки = UIApplicationShortcutItemType из
-/// Support/Kagi-Info.plist (статичные пункты) и из updateShortcutItems
+/// Типы quick actions из updateShortcutItems.
 enum QuickAction: Equatable {
-    case toggleVPN
+    case connectVPN
+    case disconnectVPN
     case reconnect
     case selectServer
     case refreshSubs
 
     init?(_ item: UIApplicationShortcutItem) {
         switch item.type {
-        case "ru.gerrockz.kagi.toggleVPN": self = .toggleVPN
+        case "ru.gerrockz.kagi.connectVPN": self = .connectVPN
+        case "ru.gerrockz.kagi.disconnectVPN": self = .disconnectVPN
+        case "ru.gerrockz.kagi.toggleVPN":
+            self = item.localizedTitle == "Отключить VPN" ? .disconnectVPN : .connectVPN
         case "ru.gerrockz.kagi.reconnect": self = .reconnect
         case "ru.gerrockz.kagi.selectServer": self = .selectServer
         case "ru.gerrockz.kagi.refreshSubs": self = .refreshSubs
@@ -45,8 +48,7 @@ final class QuickActionRouter: ObservableObject {
 }
 
 /// Пересборка UIApplication.shared.shortcutItems: заголовок и иконка
-/// первого пункта зависят от статуса VPN. Статичные пункты из Info.plist
-/// показываются до первого запуска приложения, затем заменяются этими.
+/// первого пункта зависят от статуса VPN.
 @MainActor
 enum QuickActions {
     /// Туннель включён или подключается/восстанавливается — пункт меню
@@ -59,7 +61,7 @@ enum QuickActions {
         let on = isOn(status)
         UIApplication.shared.shortcutItems = [
             UIApplicationShortcutItem(
-                type: "ru.gerrockz.kagi.toggleVPN",
+                type: on ? "ru.gerrockz.kagi.disconnectVPN" : "ru.gerrockz.kagi.connectVPN",
                 localizedTitle: on ? "Отключить VPN" : "Подключить VPN",
                 localizedSubtitle: nil,
                 icon: UIApplicationShortcutIcon(

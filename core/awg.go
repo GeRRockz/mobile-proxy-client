@@ -554,6 +554,7 @@ func awgStop() {
 // awgTunnelWrapper — JSON-обёртка профиля awg: {"awg":{...},"remarks":name}.
 // Секция awg — AWGLinkConfig (awgStart).
 type awgTunnelWrapper struct {
+	Routing json.RawMessage `json:"kagiRouting"`
 	AWG     json.RawMessage `json:"awg"`
 	Remarks string          `json:"remarks"`
 }
@@ -605,13 +606,13 @@ func startAwgTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
 		return nil
 	}
 
-	raw, err := json.Marshal(tunnelSocksXrayConfig(host, port, true))
+	prepared, err := wrapperXrayConfig(host, port, true, w.Routing)
 	if err != nil {
 		awgStop()
 		*errOut = C.CString(shortError("startAwgTunnel: " + err.Error()))
 		return nil
 	}
-	if err := startXrayInternal(string(raw)); err != nil {
+	if err := startXrayInternal(prepared); err != nil {
 		awgStop()
 		*errOut = C.CString(shortError("startAwgTunnel: " + err.Error()))
 		return nil

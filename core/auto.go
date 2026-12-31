@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strconv"
+	"strings"
 )
 
 // autoAdapterSpec — элемент "adapters" payload авто-туннеля: тип адаптера
@@ -66,6 +68,15 @@ func assembleAutoConfig(payloadJSON string) (string, error) {
 		return "", fmt.Errorf("xray config: %w", err)
 	}
 	outbounds, _ := cfg["outbounds"].([]any)
+	hasFallback := len(payload.Adapters) > 1
+	for _, ob := range outbounds {
+		outbound, _ := ob.(map[string]any)
+		tag, _ := outbound["tag"].(string)
+		if strings.HasPrefix(tag, "BALANCE") {
+			hasFallback = true
+			break
+		}
+	}
 
 	for i, a := range payload.Adapters {
 		var addr string
@@ -78,16 +89,12 @@ func assembleAutoConfig(payloadJSON string) (string, error) {
 		case "awg":
 			addr, err = awgStart(string(a.Config))
 		case "openflux":
-			// Фоновая ошибка Session: единственный адаптер — гасим весь
-			// туннель (onFail=stopXray, мёртвый outbound не оставляем);
-			// при других адаптерах в балансире Xray живёт (leastPing сам
-			// обходит мёртвый outbound), состояние — в /openflux/status.
-			// Отложенный старт Xray не нужен: его поднимает startAutoTunnel.
-			if len(payload.Adapters) == 1 {
-				addr, err = openfluxStartEx(string(a.Config), stopXray, nil)
-			} else {
-				addr, err = openfluxStartEx(string(a.Config), nil, nil)
+			// Xray здесь общий, его восстанавливает владелец туннеля.
+			var onFail func()
+			if runtime.GOOS != "ios" && !hasFallback {
+				onFail = stopXray
 			}
+			addr, err = openfluxStartManaged(string(a.Config), onFail, nil, true, hasFallback)
 		}
 		if err != nil {
 			stopXray()

@@ -17,6 +17,11 @@ final class OpenFluxDetailModel: ObservableObject {
     private var runID: String?
     private var pollTask: Task<Void, Never>?
     private var exitIPTask: Task<Void, Never>?
+    private let serverID: UUID
+
+    init(serverID: UUID) {
+        self.serverID = serverID
+    }
 
     func start() {
         pollTask?.cancel()
@@ -33,10 +38,17 @@ final class OpenFluxDetailModel: ObservableObject {
         pollTask = nil
         exitIPTask?.cancel()
         exitIPTask = nil
+        status = nil
+        exitIP = nil
+        entries = []
+        runID = nil
+        logCursor = 0
     }
 
     private func pollOnce() async {
-        guard let status = await OpenFluxStatusClient.status() else {
+        let response = await OpenFluxStatusClient.status(serverID: serverID)
+        guard !Task.isCancelled else { return }
+        guard let status = response else {
             unreachable = true
             return
         }
@@ -51,7 +63,7 @@ final class OpenFluxDetailModel: ObservableObject {
             logCursor = 0
             entries = []
         }
-        if let response = await OpenFluxStatusClient.log(since: logCursor) {
+        if let response = await OpenFluxStatusClient.log(since: logCursor, serverID: serverID), !Task.isCancelled {
             if let list = response.entries, !list.isEmpty {
                 entries.append(contentsOf: list)
                 if entries.count > 200 {
@@ -72,8 +84,8 @@ final class OpenFluxDetailModel: ObservableObject {
         guard !retryingCarriers.contains(key) else { return }
         retryingCarriers.insert(key)
         clearErrors(key)
-        Task { [weak self] in
-            let result = await OpenFluxStatusClient.retry(carrier: type)
+        Task { [weak self, serverID] in
+            let result = await OpenFluxStatusClient.retry(carrier: type, serverID: serverID)
             self?.retryingCarriers.remove(key)
             if let error = result?.error, !error.isEmpty {
                 self?.setAutoClearingError(error, key: key, path: \.retryErrors)
@@ -90,8 +102,8 @@ final class OpenFluxDetailModel: ObservableObject {
         guard !activatingCarriers.contains(type), !retryingCarriers.contains(type) else { return }
         activatingCarriers.insert(type)
         clearErrors(type)
-        Task { [weak self] in
-            let result = await OpenFluxStatusClient.activate(carrier: type)
+        Task { [weak self, serverID] in
+            let result = await OpenFluxStatusClient.activate(carrier: type, serverID: serverID)
             self?.activatingCarriers.remove(type)
             if let error = result?.error, !error.isEmpty {
                 self?.setAutoClearingError(error, key: type, path: \.activateErrors)
@@ -153,12 +165,13 @@ final class OpenFluxDetailModel: ObservableObject {
     }
 
     /// POST /openflux/exit-ip + опрос результата до inProgress=false (таймаут ~15с)
-    func refreshExitIP() {        guard !exitIPRefreshing else { return }
+    func refreshExitIP() {
+        guard !exitIPRefreshing else { return }
         exitIPRefreshing = true
         exitIPError = nil
-        exitIPTask = Task { [weak self] in
+        exitIPTask = Task { [weak self, serverID] in
             defer { self?.exitIPRefreshing = false }
-            let started = await OpenFluxStatusClient.refreshExitIP()
+            let started = await OpenFluxStatusClient.refreshExitIP(serverID: serverID)
             guard started else {
                 self?.exitIPError = "Замер не запущен: VPN не подключён или адаптер не отвечает"
                 return
@@ -167,7 +180,7 @@ final class OpenFluxDetailModel: ObservableObject {
                 if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if Task.isCancelled { return }
-                if let result = await OpenFluxStatusClient.exitIP() {
+                if let result = await OpenFluxStatusClient.exitIP(serverID: serverID) {
                     self?.exitIP = result
                     if result.inProgress != true { return }
                 }
@@ -181,17 +194,31 @@ struct OpenFluxDetailView: View {
     @EnvironmentObject private var vm: VM
     @EnvironmentObject private var theme: ThemeSettings
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var model = OpenFluxDetailModel()
-    @State private var showAuth = false
-    /// Прокси remote-auth для sheet (scope=exit): из captcha.proxy либо
-    /// лениво поднятый через /openflux/auth-proxy
-    @State private var authSheetProxy: String?
+    @StateObject private var model: OpenFluxDetailModel
+    @State private var authRequest: AuthRequest?
     let server: ServerItem
+
+    init(server: ServerItem) {
+        self.server = server
+        _model = StateObject(wrappedValue: OpenFluxDetailModel(serverID: server.id))
+    }
+
+    private struct AuthRequest: Identifiable {
+        let id = UUID()
+        let carrier: String
+        let startURL: URL
+        let captcha: OpenFluxCaptcha?
+        var proxy: String?
+    }
+
+    private var isActiveProfile: Bool {
+        vm.isConnected && vm.activeOpenFluxServerID == server.id
+    }
 
     var body: some View {
         NavigationStack {
             Group {
-                if vm.isConnected {
+                if isActiveProfile {
                     liveContent
                 } else if vm.isTransitioning {
                     VStack(spacing: 8) {
@@ -218,15 +245,19 @@ struct OpenFluxDetailView: View {
             OpenFluxNotifications.requestIfNeeded()
         }
         .onDisappear { model.stop() }
-        .onChange(of: vm.vpnStatus) { _, _ in syncPolling() }
-        .sheet(isPresented: $showAuth) {
+        .onChange(of: isActiveProfile) { _, _ in syncPolling() }
+        .onChange(of: vm.activeOpenFluxServerID) { _, activeID in
+            if activeID != server.id { authRequest = nil }
+        }
+        .sheet(item: $authRequest) { request in
             OpenFluxAuthSheet(
-                carrier: authCarrier,
-                startURL: authStartURL,
-                ua: model.status?.captcha?.ua,
+                carrier: request.carrier,
+                startURL: request.startURL,
+                ua: request.captcha?.ua,
                 serverID: server.id,
-                proxy: authSheetProxy,
-                scope: model.status?.captcha?.scope
+                proxy: request.proxy,
+                scope: request.captcha?.scope,
+                exitRequest: request.captcha?.time
             )
             .environmentObject(vm)
             .environmentObject(theme)
@@ -237,25 +268,22 @@ struct OpenFluxDetailView: View {
     /// поднимаем прокси через /openflux/auth-proxy; недоступен — sheet
     /// покажет предупреждение и попробует напрямую
     private func openAuth() {
+        guard isActiveProfile else { return }
         let captcha = model.status?.captcha
-        if let proxy = captcha?.proxy, !proxy.isEmpty {
-            authSheetProxy = proxy
-            showAuth = true
-            return
-        }
-        guard captcha?.scope == "exit" else {
-            authSheetProxy = nil
-            showAuth = true
-            return
-        }
+        let request = AuthRequest(
+            carrier: authCarrier, startURL: authStartURL, captcha: captcha, proxy: captcha?.proxy
+        )
         Task {
-            authSheetProxy = await OpenFluxStatusClient.authProxy()
-            showAuth = true
+            var request = request
+            if captcha?.scope == "exit", request.proxy?.isEmpty != false {
+                request.proxy = await OpenFluxStatusClient.authProxy(serverID: server.id)
+            }
+            if isActiveProfile { authRequest = request }
         }
     }
 
     private func syncPolling() {
-        if vm.isConnected {
+        if isActiveProfile {
             model.start()
         } else {
             model.stop()
@@ -267,7 +295,7 @@ struct OpenFluxDetailView: View {
             Image(systemName: "wifi.slash")
                 .font(.system(size: 40))
                 .foregroundStyle(.secondary)
-            Text("VPN выключен")
+            Text(vm.isConnected ? "Подключён другой профиль" : "VPN выключен")
                 .font(.headline)
             Text("Статус носителей, капча и exit IP доступны только при подключённом VPN. Подключитесь к этому серверу на главной вкладке.")
                 .font(.subheadline)
@@ -318,24 +346,24 @@ struct OpenFluxDetailView: View {
     }
 
     private func retryCarrier(_ carrier: OpenFluxCarrier) {
+        guard isActiveProfile else { return }
         model.retry(carrier: carrier)
     }
 
     private func retryAll() {
+        guard isActiveProfile else { return }
         model.retry(carrier: nil)
     }
 
     /// Переключение доступно на не-активном носителе без ошибки парковки
     /// (reserve/up/connecting); parked/failed/captcha — сначала retry/cookies
     private func canActivate(_ carrier: OpenFluxCarrier) -> Bool {
-        Self.canSwitchCarrier(carrier)
-    }
-
-    static func canSwitchCarrier(_ carrier: OpenFluxCarrier) -> Bool {
-        carrier.state == "reserve" || carrier.state == "up" || carrier.state == "connecting"
+        isActiveProfile && vm.activeServerID != VM.autoServerID
+            && (carrier.state == "reserve" || carrier.state == "up" || carrier.state == "connecting")
     }
 
     private func activateCarrier(_ carrier: OpenFluxCarrier) {
+        guard canActivate(carrier) else { return }
         model.activate(carrier: carrier)
     }
 
@@ -481,7 +509,9 @@ struct OpenFluxDetailView: View {
 
     private var carriersSection: some View {
         Section {
-            Text("⇄ — сделать активным · ⟳ — разбудить резерв")
+            Text(vm.activeServerID == VM.autoServerID
+                ? "⟳ — разбудить резерв. Выбор носителя доступен при подключении к профилю напрямую."
+                : "⇄ — сделать активным · ⟳ — разбудить резерв")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .listRowBackground(Color.clear)
@@ -489,7 +519,10 @@ struct OpenFluxDetailView: View {
                 .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 0, trailing: 16))
             if let carriers = model.status?.carriers, !carriers.isEmpty {
                 ForEach(carriers) { carrier in
-                    CarrierRow(model: model, carrier: carrier)
+                    CarrierRow(
+                        model: model, carrier: carrier, canActivate: canActivate(carrier),
+                        activate: activateCarrier, retry: retryCarrier
+                    )
                         .swipeActions(edge: .trailing) {
                             if canActivate(carrier) {
                                 Button {
@@ -613,7 +646,7 @@ struct OpenFluxDetailView: View {
                     .foregroundStyle(.red)
             }
             Button {
-                model.refreshExitIP()
+                if isActiveProfile { model.refreshExitIP() }
             } label: {
                 if model.exitIPRefreshing {
                     HStack(spacing: 8) {
@@ -766,6 +799,9 @@ private struct CarrierRow: View {
     @ObservedObject var model: OpenFluxDetailModel
     @EnvironmentObject private var theme: ThemeSettings
     let carrier: OpenFluxCarrier
+    let canActivate: Bool
+    let activate: @MainActor (OpenFluxCarrier) -> Void
+    let retry: @MainActor (OpenFluxCarrier) -> Void
 
     private var retryKey: String {
         OpenFluxDetailModel.carrierKey(carrier) ?? carrier.id
@@ -802,7 +838,7 @@ private struct CarrierRow: View {
                 Text(OpenFluxDetailView.shortTime(carrier.updated) ?? "")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
-                if OpenFluxDetailView.canSwitchCarrier(carrier) {
+                if canActivate {
                     switchButton
                 }
                 retryButton
@@ -850,7 +886,7 @@ private struct CarrierRow: View {
     /// Хит-зона 32×32 с contentShape: без неё тап по ⇄ попадает в соседний ⟳
     private var switchButton: some View {
         Button {
-            model.activate(carrier: carrier)
+            activate(carrier)
         } label: {
             if model.activatingCarriers.contains(retryKey) {
                 ProgressView()
@@ -871,7 +907,7 @@ private struct CarrierRow: View {
 
     private var retryButton: some View {
         Button {
-            model.retry(carrier: carrier)
+            retry(carrier)
         } label: {
             if model.retryingCarriers.contains(retryKey) {
                 ProgressView()

@@ -581,6 +581,7 @@ func mieruStop() {
 // mieruTunnelWrapper — JSON-обёртка профиля mieru: {"mieru":{...},"remarks":name}.
 // Секция mieru — MieruConfig (mieruStart).
 type mieruTunnelWrapper struct {
+	Routing json.RawMessage `json:"kagiRouting"`
 	Mieru   json.RawMessage `json:"mieru"`
 	Remarks string          `json:"remarks"`
 }
@@ -632,13 +633,13 @@ func startMieruTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
 		return nil
 	}
 
-	raw, err := json.Marshal(tunnelSocksXrayConfig(host, port, true))
+	prepared, err := wrapperXrayConfig(host, port, true, w.Routing)
 	if err != nil {
 		mieruStop()
 		*errOut = C.CString(shortError("startMieruTunnel: " + err.Error()))
 		return nil
 	}
-	if err := startXrayInternal(string(raw)); err != nil {
+	if err := startXrayInternal(prepared); err != nil {
 		mieruStop()
 		*errOut = C.CString(shortError("startMieruTunnel: " + err.Error()))
 		return nil

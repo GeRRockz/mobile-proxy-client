@@ -44,13 +44,13 @@ build-core-ios:
 build-core-android:
 	./core/scripts/build-android.sh
 
-# patch-ipa.sh удаляет исходный apps/ios/xtool/NETest.ipa и пишет apps/ios/xtool/NETest-<дата>.ipa
+# patch-ipa.sh удаляет исходный apps/ios/xtool/Kagi.ipa и пишет apps/ios/xtool/Kagi-<дата>.ipa
 build-ios: build-core-ios
 	rm -rf apps/ios/Frameworks/TunnelCore.xcframework
 	mkdir -p apps/ios/Frameworks
 	cp -R build/ios/TunnelCore.xcframework apps/ios/Frameworks/
 	cd apps/ios && xtool dev build --ipa
-	cd apps/ios && ./scripts/patch-ipa.sh xtool/NETest.ipa
+	cd apps/ios && ./scripts/patch-ipa.sh xtool/Kagi.ipa
 
 map:
 	$(REPOMAP) map . --tokens $(TOKENS)

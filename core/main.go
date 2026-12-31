@@ -675,6 +675,8 @@ func containsString(list []string, s string) bool {
 //export stopXray
 func stopXray() {
 	defer recoverVoidLog("stopXray")
+	openfluxCoreMu.Lock()
+	defer openfluxCoreMu.Unlock()
 	naiveStop()
 	mieruStop()
 	awgStop()

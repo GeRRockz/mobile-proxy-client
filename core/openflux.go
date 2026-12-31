@@ -34,7 +34,8 @@ import (
 // OpenFluxConfig — секция "openflux" обёртки: {"url":"openflux://v1/..."}.
 // Саму ссылку разбирает ТОЛЬКО share.Decode (base64/deflate — их код).
 type OpenFluxConfig struct {
-	URL string `json:"url"`
+	URL       string `json:"url"`
+	ProfileID string `json:"profileID,omitempty"`
 	// Cookies — сидирование cookie-store при старте (Swift подкладывает
 	// сохранённые cookies носителей, чтобы капчу можно было пройти ДО
 	// подъёма расширения): {"vyandex":"name1=v1; name2=v2"} — формат
@@ -993,7 +994,7 @@ func openfluxAdapterIs(a *openfluxAdapter) bool {
 }
 
 // failNow — внешняя (не Session) ошибка после старта: failed + локальный
-// cleanup адаптера (Xray гасит вызывающий через stopXray).
+// cleanup адаптера.
 func (a *openfluxAdapter) failNow(reason string) {
 	a.mu.Lock()
 	if a.stopped {
@@ -1021,11 +1022,20 @@ var openfluxXrayStartFn = startXrayInternal
 // стартом нового поколения адаптера (SOCKS-порт меняется).
 var openfluxXrayStopInstanceFn = stopXrayInstanceOnly
 
+// Синхронизирует отложенный запуск Xray с остановкой туннеля и рестартом адаптера.
+var openfluxCoreMu sync.Mutex
+
 // openfluxStartXrayWhenConnected — отложенный старт Xray (onConnected
 // адаптера): вызывается ИЗ watchLoop после первого connected, но поколение
 // и состояние могли смениться в окне между — перепроверяем. TUN-fd
 // (setTunFd) живёт, пока живо расширение: отложенный старт валиден.
 func openfluxStartXrayWhenConnected(a *openfluxAdapter, socksAddr string) {
+	openfluxStartXrayWithRouting(a, socksAddr, nil)
+}
+
+func openfluxStartXrayWithRouting(a *openfluxAdapter, socksAddr string, routing json.RawMessage) {
+	openfluxCoreMu.Lock()
+	defer openfluxCoreMu.Unlock()
 	// поколение/состояние могли смениться между connected и вызовом
 	if !openfluxAdapterIs(a) || openfluxAdapterState() != ofStateConnected {
 		return
@@ -1033,30 +1043,26 @@ func openfluxStartXrayWhenConnected(a *openfluxAdapter, socksAddr string) {
 	host, portStr, err := net.SplitHostPort(socksAddr)
 	if err != nil {
 		a.failNow("socks addr: " + err.Error())
-		stopXray()
 		return
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil {
 		a.failNow("socks port: " + err.Error())
-		stopXray()
 		return
 	}
-	raw, err := json.Marshal(tunnelSocksXrayConfig(host, port, true))
+	prepared, err := wrapperXrayConfig(host, port, true, routing)
 	if err != nil {
 		a.failNow("xray config: " + err.Error())
-		stopXray()
 		return
 	}
-	if err := openfluxXrayStartFn(string(raw)); err != nil {
+	if err := openfluxXrayStartFn(prepared); err != nil {
 		a.failNow("xray: " + err.Error())
-		stopXray()
 		return
 	}
 	// гонка: стоп/фейл в окне между проверкой и стартом — не оставляем
 	// Xray с мёртвым outbound
 	if !openfluxAdapterIs(a) || openfluxAdapterState() == ofStateFailed {
-		stopXray()
+		stopXrayInstanceOnly()
 	}
 }
 
@@ -1128,7 +1134,7 @@ func parseCookieHeader(header string) map[string]string {
 // запаркованы по captcha/login),cookies сохраняются и адаптер
 // рестартует целиком: build подхватит jar ДО старта. Возвращает (applied,
 // restarted, err); значения cookies наружу не отдаёт — только счётчик.
-func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
+func openfluxSubmitCookies(carrier, cookieHeader, exitRequest, profileID string) (int, bool, error) {
 	jar := parseCookieHeader(cookieHeader)
 	if len(jar) == 0 {
 		return 0, false, errors.New("cookies not parsed")
@@ -1139,8 +1145,40 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 	if a == nil {
 		return 0, false, errors.New("adapter not running")
 	}
+	if a.profileID != profileID {
+		return 0, false, errors.New("OpenFlux profile changed")
+	}
 
 	a.mu.Lock()
+	if exitRequest != "" {
+		inst, request := a.inst, a.exitAuth
+		a.mu.Unlock()
+		if inst == nil || request == nil || request.Carrier != carrier || request.Time.Format(time.RFC3339Nano) != exitRequest {
+			return 0, false, errors.New("exit authorization request is no longer active")
+		}
+		go func() {
+			if !openfluxAdapterIs(a) {
+				return
+			}
+			a.mu.Lock()
+			current := a.inst == inst && a.exitAuth == request
+			a.mu.Unlock()
+			if !current {
+				return
+			}
+			if err := inst.mgr.OfferCookies(carrier, jar); err != nil {
+				a.logf("cookies", carrier, "exit offer failed: %s", openfluxSanitize(err.Error(), a.secret))
+				return
+			}
+			a.logf("cookies", carrier, "cookies offered to exit")
+			a.mu.Lock()
+			if a.exitAuth == request {
+				a.clearExitAuthLocked(carrier)
+			}
+			a.mu.Unlock()
+		}()
+		return len(jar), false, nil
+	}
 	cs := a.carriers[carrier]
 	if cs == nil {
 		a.mu.Unlock()
@@ -1157,7 +1195,7 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 		return 0, false, fmt.Errorf("cookie store: %w", err)
 	}
 	// применение — в ФОНЕ (хендлер не должен блокироваться: ApplyCookies
-	// носителей может ходить в сеть, OfferCookies — в control-канал;
+	// носителей может ходить в сеть;
 	// поколение проверяем — за время применения адаптер может смениться)
 	if inst != nil {
 		go func(a *openfluxAdapter, inst *openfluxInstance) {
@@ -1182,24 +1220,12 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 					a.logf("carrier", wakeCookie.name, "activate failed (cookies): %s", openfluxSanitize(err.Error(), a.secret))
 				}
 			}
-			// И ПЕРЕДАЁМ EXIT-НОДЕ (OfferCookies): приватный документ может
-			// открывать нода — её носителю нужны те же cookies. Ошибка
-			// (нет control-канала/пира) не фатальна: exit повторит
-			// AuthRequired; успешный offer гасит exitAuth.
-			if err := inst.mgr.OfferCookies(carrier, jar); err != nil {
-				a.logf("cookies", carrier, "exit offer failed: %s", openfluxSanitize(err.Error(), a.secret))
-			} else {
-				a.logf("cookies", carrier, "cookies offered to exit")
-				a.mu.Lock()
-				a.clearExitAuthLocked(carrier)
-				a.mu.Unlock()
-			}
 			a.logf("cookies", carrier, "cookies applied locally")
 		}(a, inst)
 	}
 
 	// синхронно — только быстрая бухгалтерия (хендлер отвечает сразу);
-	// факты применения/offer приходят в лог из гороутины выше
+	// факт применения приходит в лог из гороутины выше
 	a.mu.Lock()
 	cs.HasCookies = true
 	cs.CookiesAt = time.Now()
@@ -1212,6 +1238,9 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 	a.mu.Unlock()
 
 	if parkedAdapter {
+		if a.sharedXray {
+			return len(jar), true, a.requestSharedRestart()
+		}
 		// сессия мертва: рестарт целиком (cookies подхватятся из store)
 		go a.restartAdapter()
 		return len(jar), true, nil
@@ -1223,9 +1252,10 @@ func openfluxSubmitCookies(carrier, cookieHeader string) (int, bool, error) {
 // делает новую попытку (≤30 с по их расписанию). Для parked-адаптера
 // (мёртвая сессия) — полный рестарт.
 func openfluxRetry(carrier string) error {
-	openfluxMu.Lock()
-	a := openfluxA
-	openfluxMu.Unlock()
+	return openfluxCurrentAdapter().retry(carrier)
+}
+
+func (a *openfluxAdapter) retry(carrier string) error {
 	if a == nil {
 		return errors.New("adapter not running")
 	}
@@ -1233,7 +1263,10 @@ func openfluxRetry(carrier string) error {
 	state := a.state
 	inst := a.inst
 	a.mu.Unlock()
-	if state == ofStateParked {
+	if state == ofStateParked || (state == ofStateFailed && a.sharedXray) {
+		if a.sharedXray {
+			return a.requestSharedRestart()
+		}
 		go a.restartAdapter()
 		return nil
 	}
@@ -1324,11 +1357,15 @@ var (
 // connected состояние degraded дольше openfluxManualNoTrafficTimeout —
 // рестарт в авто-режиме с событием «manual switch rolled back».
 func openfluxActivate(carrier string) error {
-	openfluxMu.Lock()
-	a := openfluxA
-	openfluxMu.Unlock()
+	return openfluxCurrentAdapter().activate(carrier)
+}
+
+func (a *openfluxAdapter) activate(carrier string) error {
 	if a == nil {
 		return errors.New("adapter not running")
+	}
+	if a.sharedXray {
+		return errors.New("manual carrier switching is unavailable in Auto; connect to this OpenFlux profile directly")
 	}
 	a.mu.Lock()
 	cs := a.carriers[carrier]
@@ -1361,6 +1398,10 @@ func openfluxActivate(carrier string) error {
 	}
 	// липкий выбор + рестарт сессии на цели
 	openfluxMu.Lock()
+	if openfluxA != a {
+		openfluxMu.Unlock()
+		return errors.New("OpenFlux profile changed")
+	}
 	openfluxManualChoice = carrier
 	openfluxMu.Unlock()
 	a.logf("carrier", carrier, "manual activate: %s (session restart on target)", carrier)
@@ -1399,11 +1440,22 @@ func (a *openfluxAdapter) restartAdapterManual(carrier string) {
 	if a.restartAdapterEx("manual switch: restarting session on " + carrier) {
 		return
 	}
-	openfluxMu.Lock()
-	openfluxManualChoice = ""
-	openfluxMu.Unlock()
+	if !a.clearManualChoice("") {
+		return
+	}
 	a.logf("carrier", carrier, "manual switch failed: target unavailable, rolling back to auto")
 	a.restartAdapterEx("manual switch rollback: restarting in auto mode")
+}
+
+func (a *openfluxAdapter) clearManualChoice(rollbackNote string) bool {
+	openfluxMu.Lock()
+	defer openfluxMu.Unlock()
+	if openfluxA != a {
+		return false
+	}
+	openfluxManualChoice = ""
+	openfluxManualRollbackNote = rollbackNote
+	return true
 }
 
 // manualSwitchWatchdog — страховка ручного переключения (запускается в
@@ -1442,9 +1494,7 @@ func (a *openfluxAdapter) manualSwitchWatchdog(inst *openfluxInstance, choice st
 				reason = c.LastError
 			}
 			a.mu.Unlock()
-			openfluxMu.Lock()
-			openfluxManualChoice = ""
-			openfluxMu.Unlock()
+			a.clearManualChoice("")
 			if reason != "" {
 				a.logf("carrier", choice, "manual switch failed: %s not up within %s: %s", choice, openfluxActivateTimeout, reason)
 			} else {
@@ -1471,12 +1521,10 @@ func (a *openfluxAdapter) manualSwitchWatchdog(inst *openfluxInstance, choice st
 			a.manualSwitchWasActive = false
 		}
 		a.mu.Unlock()
-		openfluxMu.Lock()
-		openfluxManualChoice = ""
 		// событие переживёт рестарт (новый адаптер залогирует)
-		openfluxManualRollbackNote = event
-		openfluxMu.Unlock()
-		go a.restartAdapterEx("manual switch rollback: restarting in auto mode")
+		if a.clearManualChoice(event) {
+			go a.restartAdapterEx("manual switch rollback: restarting in auto mode")
+		}
 	}
 	degradedSince := time.Time{}
 	st := inst.sess.Stats()
@@ -1517,11 +1565,24 @@ func (a *openfluxAdapter) restartAdapter() {
 	a.restartAdapterEx("restarting adapter (cookies/parked)")
 }
 
+func (a *openfluxAdapter) requestSharedRestart() error {
+	if runtime.GOOS != "ios" {
+		return errors.New("reconnect the VPN to restart the OpenFlux adapter in Auto")
+	}
+	a.mu.Lock()
+	a.sharedRestartRequested = true
+	a.mu.Unlock()
+	return nil
+}
+
 // restartAdapterEx — общий путь рестарта (сериализация openfluxRestartMu,
 // поколенческая защита, ужатый лимит памяти на connect-фазу). reason —
 // текст события. Возвращает true, если рестарт выполнен (новый адаптер
 // поднят); false — коалесцирован/поколение сменилось/не удался.
 func (a *openfluxAdapter) restartAdapterEx(reason string) bool {
+	if a.sharedXray {
+		return false
+	}
 	openfluxRestartMu.Lock()
 	if openfluxRestartInFlight {
 		openfluxRestartMu.Unlock()
@@ -1535,6 +1596,8 @@ func (a *openfluxAdapter) restartAdapterEx(reason string) bool {
 		openfluxRestartInFlight = false
 		openfluxRestartMu.Unlock()
 	}()
+	openfluxCoreMu.Lock()
+	defer openfluxCoreMu.Unlock()
 
 	a.mu.Lock()
 	cfg, onFail, onConnectedCB := a.cfgJSON, a.onFail, a.onConnectedCB
@@ -1557,6 +1620,7 @@ func (a *openfluxAdapter) restartAdapterEx(reason string) bool {
 	// рестарт = connect-фаза: ужатый лимит (scrypt-пики build'а)
 	openfluxTightMemLimit()
 	if _, err := openfluxStartEx(cfg, onFail, onConnectedCB); err != nil {
+		openfluxRestoreMemLimit()
 		// новый адаптер не создан — логируем в старый (жив как объект статуса)
 		a.logf("restart", "", "restart failed: %s", openfluxSanitize(err.Error(), a.secret))
 		return false
@@ -1659,15 +1723,19 @@ type openfluxAdapter struct {
 	captcha      *openfluxCaptchaStatus // локальная капча (notifier)
 	exitAuth     *openfluxCaptchaStatus // AuthRequired от exit-ноды
 
-	inst          *openfluxInstance
-	srv           *socks5Server
-	socksAddr     string
-	secret        string
-	cfgJSON       string                                     // конфиг адаптера (рестарт после cookies на мёртвой сессии)
-	onFail        func()                                     // после окончательной ошибки старта (startOpenFluxTunnel: stopXray)
-	onConnected   func()                                     // единожды при первом connected (startOpenFluxTunnel: отложенный старт Xray)
-	onConnectedCB func(a *openfluxAdapter, socksAddr string) // исходный колбэк (для рестарта)
-	stopCh        chan struct{}
+	inst                   *openfluxInstance
+	srv                    *socks5Server
+	socksAddr              string
+	secret                 string
+	profileID              string
+	sharedXray             bool
+	hasFallback            bool
+	sharedRestartRequested bool
+	cfgJSON                string                                     // конфиг адаптера (рестарт после cookies на мёртвой сессии)
+	onFail                 func()                                     // после окончательной ошибки старта (startOpenFluxTunnel: stopXray)
+	onConnected            func()                                     // единожды при первом connected (startOpenFluxTunnel: отложенный старт Xray)
+	onConnectedCB          func(a *openfluxAdapter, socksAddr string) // исходный колбэк (для рестарта)
+	stopCh                 chan struct{}
 
 	cookieStore *transport.CookieStore
 	carrierKeys map[string]string // имя носителя → ключ jar'а в store
@@ -1837,11 +1905,16 @@ func (a *openfluxAdapter) recordCaptcha(name, url, reason string) {
 // OfferCookies при submit). Локальный носитель не паркуем.
 func (a *openfluxAdapter) recordExitAuth(name, url, reason string) {
 	a.mu.Lock()
+	url = openfluxSanitize(url, a.secret)
+	if previous := a.exitAuth; previous != nil && previous.Carrier == name && previous.URL == url && previous.Reason == reason {
+		a.mu.Unlock()
+		return
+	}
 	inst := a.inst
 	a.exitAuth = &openfluxCaptchaStatus{
 		Scope:   "exit",
 		Carrier: name,
-		URL:     openfluxSanitize(url, a.secret),
+		URL:     url,
 		Reason:  reason,
 		UA:      openfluxCarrierUA[a.carrierTypeOf(name)],
 		Time:    time.Now(),
@@ -1951,13 +2024,10 @@ func (a *openfluxAdapter) connectLoop(inst *openfluxInstance) {
 			if inst0 != nil {
 				inst0.close()
 			}
-			openfluxMu.Lock()
-			openfluxManualChoice = ""
-			// событие переживёт рестарт (openfluxStartEx залогирует)
-			openfluxManualRollbackNote = event
-			openfluxMu.Unlock()
 			a.logf("carrier", manual, "%s", event)
-			go a.restartAdapterEx("manual switch rollback: restarting in auto mode")
+			if a.clearManualChoice(event) {
+				go a.restartAdapterEx("manual switch rollback: restarting in auto mode")
+			}
 			return
 		}
 		// Parked («все капча, ждём cookies») — только если НИ У ОДНОГО
@@ -1976,15 +2046,14 @@ func (a *openfluxAdapter) connectLoop(inst *openfluxInstance) {
 		a.srv, a.inst = nil, nil
 		a.mu.Unlock()
 		openfluxRestoreMemLimit()
-		if !parked && a.onFailGuarded() {
-			// stopXray выполнен: гасит Xray и адаптер (идемпотентно)
-			return
-		}
 		if srv != nil {
 			srv.stop()
 		}
 		if inst0 != nil {
 			inst0.close()
+		}
+		if !parked {
+			a.onFailGuarded()
 		}
 		return
 	}
@@ -2471,12 +2540,16 @@ func openfluxRestartCarrierInSession(inst *openfluxInstance, name string) error 
 
 // openfluxStartEx поднимает адаптер: синхронно — разбор ссылки, Session +
 // carriers + Manager + gVisor-туннель + SOCKS listener; Session.Start —
-// фоновой гороутиной. onFail (nil для auto-режима) вызывается при
+// фоновой гороутиной. onFail вызывается при
 // окончательной ошибке фонового старта. onConnected (nil, если отложенный
 // старт Xray не нужен) вызывается ЕДИНЖДЫ при первом переходе в connected —
 // startOpenFluxTunnel стартует Xray только тут, чтобы scrypt-пик хендшейка
 // не складывался с памятью Xray.
 func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openfluxAdapter, socksAddr string)) (string, error) {
+	return openfluxStartManaged(cfgJSON, onFail, onConnected, false, false)
+}
+
+func openfluxStartManaged(cfgJSON string, onFail func(), onConnected func(*openfluxAdapter, string), sharedXray, hasFallback bool) (string, error) {
 	var cfg OpenFluxConfig
 	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
 		return "", fmt.Errorf("json unmarshal: %w", err)
@@ -2516,6 +2589,9 @@ func openfluxStartEx(cfgJSON string, onFail func(), onConnected func(a *openflux
 		carriers:      make(map[string]*openfluxCarrierStatus),
 		carrierKeys:   make(map[string]string),
 		secret:        secret,
+		profileID:     cfg.ProfileID,
+		sharedXray:    sharedXray,
+		hasFallback:   hasFallback,
 		cfgJSON:       cfgJSON,
 		onFail:        onFail,
 		onConnectedCB: onConnected,
@@ -2643,9 +2719,12 @@ func openfluxStart(cfgJSON string) (string, error) {
 func openfluxStop() {
 	openfluxMu.Lock()
 	a := openfluxA
+	// Внутренний рестарт проверяет принадлежность после получения openfluxCoreMu.
+	openfluxA = nil
 	// стоп пользователем: ручной выбор (если остался) не тянем в
 	// следующий старт — он авто
 	openfluxManualChoice = ""
+	openfluxManualRollbackNote = ""
 	openfluxMu.Unlock()
 	if a == nil {
 		return
@@ -2888,10 +2967,17 @@ type openfluxStatusCounters struct {
 	CarrierStarts uint64 `json:"carrierStarts"`
 }
 
-func openfluxStatusJSON() []byte {
+func openfluxCurrentAdapter() *openfluxAdapter {
 	openfluxMu.Lock()
-	a := openfluxA
-	openfluxMu.Unlock()
+	defer openfluxMu.Unlock()
+	return openfluxA
+}
+
+func openfluxStatusJSON() []byte {
+	return openfluxCurrentAdapter().statusJSON()
+}
+
+func (a *openfluxAdapter) statusJSON() []byte {
 	if a == nil {
 		return mustJSON(map[string]any{"schema": 1, "state": ofStateStopped, "error": "adapter not started"})
 	}
@@ -2929,6 +3015,7 @@ func openfluxStatusJSON() []byte {
 	}
 
 	// снимок адаптера — под a.mu; сериализация — после разблокировки
+	a.mu.Lock()
 	status := openfluxStatus{
 		Schema:     1,
 		State:      a.state,
@@ -2944,7 +3031,6 @@ func openfluxStatusJSON() []byte {
 		SocksAddr: a.socksAddr,
 		ExitIP:    a.exitIP,
 	}
-	a.mu.Lock()
 	status.Error = a.startErr
 	// липкий ручной выбор (/openflux/activate) — в блок session: бейдж
 	// «выбран вручную» в UI (пусто — выбора нет)
@@ -3012,9 +3098,10 @@ func docRank(s string) int {
 // вытесненные из буфера записи плюс пропущенные запросом (since старше
 // самой старой записи буфера).
 func openfluxLogJSON(since int64) []byte {
-	openfluxMu.Lock()
-	a := openfluxA
-	openfluxMu.Unlock()
+	return openfluxCurrentAdapter().logJSON(since)
+}
+
+func (a *openfluxAdapter) logJSON(since int64) []byte {
 	if a == nil {
 		return mustJSON(map[string]any{"entries": []openfluxLogEntry{}, "next": 0})
 	}
@@ -3202,9 +3289,10 @@ func openfluxExitIPFetch(socksAddr string) (string, string, error) {
 // openfluxExitIPRefresh запускает асинхронный запрос exit-IP ЧЕРЕЗ адаптер
 // (SOCKS5-фронтенд → gVisor → сессия), не системным http напрямую.
 func openfluxExitIPRefresh() {
-	openfluxMu.Lock()
-	a := openfluxA
-	openfluxMu.Unlock()
+	openfluxCurrentAdapter().refreshExitIP()
+}
+
+func (a *openfluxAdapter) refreshExitIP() {
 	if a == nil {
 		return
 	}
@@ -3251,9 +3339,10 @@ func openfluxExitIPRefresh() {
 // работает через туннель — имеет смысл при живой сессии). Пустая строка
 // и ошибка — когда поднимать нечего.
 func openfluxAuthProxyAddr() (string, error) {
-	openfluxMu.Lock()
-	a := openfluxA
-	openfluxMu.Unlock()
+	return openfluxCurrentAdapter().authProxyAddr()
+}
+
+func (a *openfluxAdapter) authProxyAddr() (string, error) {
 	if a == nil {
 		return "", errors.New("adapter not running")
 	}
@@ -3272,9 +3361,10 @@ func openfluxAuthProxyAddr() (string, error) {
 
 // openfluxExitIPJSON — кэшированный результат {ip,time,error,inProgress}.
 func openfluxExitIPJSON() []byte {
-	openfluxMu.Lock()
-	a := openfluxA
-	openfluxMu.Unlock()
+	return openfluxCurrentAdapter().exitIPJSON()
+}
+
+func (a *openfluxAdapter) exitIPJSON() []byte {
 	if a == nil {
 		return mustJSON(map[string]any{"ip": "", "time": time.Time{}, "error": "adapter not started", "inProgress": false})
 	}
@@ -3356,6 +3446,7 @@ func mustJSON(v any) []byte {
 // openfluxTunnelWrapper — JSON-обёртка профиля openflux:
 // {"openflux":{...},"remarks":name}. Секция openflux — OpenFluxConfig.
 type openfluxTunnelWrapper struct {
+	Routing  json.RawMessage `json:"kagiRouting"`
 	OpenFlux json.RawMessage `json:"openflux"`
 	Remarks  string          `json:"remarks"`
 }
@@ -3366,9 +3457,8 @@ type openfluxTunnelWrapper struct {
 // scrypt-пик хендшейка (32 МиБ транзитно) не должен складываться с памятью
 // уже поднятого Xray (jetsam в Network Extension). TUN-fd из setTunFd живёт,
 // пока живо расширение, отложенный старт его подхватывает. Состояния — в
-// /openflux/status: connecting до фактического старта Xray. Окончательная
-// ошибка фонового старта (или старта Xray) гасит весь туннель через
-// stopXray (живой VPN с мёртвым outbound не оставляем).
+// /openflux/status: connecting до фактического старта Xray. На iOS
+// PacketTunnel отслеживает готовность и повторяет запуск при ошибке.
 // wrapperJSON — обёртка {"openflux":{"url":"openflux://v1/..."},"remarks":name}.
 // Возвращает "ok" при успехе; при ошибке — nil и текст в errOut
 // (освобождается через freeString).
@@ -3382,9 +3472,11 @@ func startOpenFluxTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
 		if r := recover(); r != nil {
 			logPanic("startOpenFluxTunnel", r)
 			stopXray() // паника обходит штатный cleanup — гасим полу-поднятое
-			openfluxRestoreMemLimit()
 			*errOut = C.CString(panicErr(r))
 			ret = nil
+		}
+		if ret == nil {
+			openfluxRestoreMemLimit()
 		}
 	}()
 	var w openfluxTunnelWrapper
@@ -3397,11 +3489,14 @@ func startOpenFluxTunnel(wrapperJSON *C.char, errOut **C.char) (ret *C.char) {
 		return nil
 	}
 
-	// onFail = stopXray: фоновая ошибка старта гасит всё (Xray ещё не
-	// поднят — stopXray чистит адаптер); onConnected — отложенный старт Xray
-	_, err := openfluxStartEx(string(w.OpenFlux), stopXray, openfluxStartXrayWhenConnected)
+	var onFail func()
+	if runtime.GOOS != "ios" {
+		onFail = stopXray
+	}
+	_, err := openfluxStartEx(string(w.OpenFlux), onFail, func(a *openfluxAdapter, socksAddr string) {
+		openfluxStartXrayWithRouting(a, socksAddr, w.Routing)
+	})
 	if err != nil {
-		openfluxRestoreMemLimit()
 		*errOut = C.CString(shortError("startOpenFluxTunnel: " + err.Error()))
 		return nil
 	}
@@ -3421,6 +3516,48 @@ func openfluxAdapterState() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.state
+}
+
+// openfluxRecoveryState reports failure (-1), handshake in progress (0), or
+// a usable/parked tunnel (1). Parked authorization needs the app to stay available.
+//
+//export openfluxRecoveryState
+func openfluxRecoveryState() C.int {
+	openfluxRestartMu.Lock()
+	restarting := openfluxRestartInFlight
+	openfluxRestartMu.Unlock()
+	if restarting {
+		return 0
+	}
+	a := openfluxCurrentAdapter()
+	if a == nil {
+		return -1
+	}
+	a.mu.Lock()
+	state, hasFallback, restart := a.state, a.hasFallback, a.sharedRestartRequested
+	inst := a.inst
+	needsAuth := a.captcha != nil || a.exitAuth != nil
+	a.mu.Unlock()
+	if restart {
+		return -1
+	}
+	if state == ofStateParked || (hasFallback && xrayRunning() == 1) {
+		return 1
+	}
+	switch state {
+	case ofStateFailed, ofStateStopped:
+		return -1
+	case ofStateConnected, ofStateDegraded:
+		if inst != nil && inst.sess.IsConnected() {
+			return xrayRunning()
+		}
+		if needsAuth {
+			return 1
+		}
+		return 0
+	default:
+		return 0
+	}
 }
 
 //export startOpenFlux
@@ -3444,5 +3581,7 @@ func startOpenFlux(configJSON *C.char, errOut **C.char) (ret *C.char) {
 //export stopOpenFlux
 func stopOpenFlux() {
 	defer recoverVoidLog("stopOpenFlux")
+	openfluxCoreMu.Lock()
+	defer openfluxCoreMu.Unlock()
 	openfluxStop()
 }

@@ -33,7 +33,7 @@
 См. `SETUP.md` — шаги по установке xtool, сборке ядра и сборке IPA. Кратко:
 
 - iOS-ядро: `make build-core-ios` → XCFramework в `build/ios/`.
-- Полный IPA: `make build-ios` (ядро + копирование XCFramework + `xtool dev build --ipa` + `patch-ipa.sh`; требует xtool и Darwin SDK; `patch-ipa.sh` заменяет исходный `xtool/NETest.ipa` на `NETest-<дата>.ipa`).
+- Полный IPA: `make build-ios` (ядро + копирование XCFramework + `xtool dev build --ipa` + `patch-ipa.sh`; требует xtool и Darwin SDK; `patch-ipa.sh` заменяет исходный `xtool/Kagi.ipa` на `Kagi-<дата>.ipa`).
 - Android: `cd apps/android && ./gradlew assembleDebug` (нужны JDK и Android SDK).
 
 ## Тесты

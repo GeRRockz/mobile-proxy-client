@@ -74,8 +74,8 @@ cp -r build/ios/TunnelCore.xcframework apps/ios/Frameworks/
 ```bash
 cd apps/ios
 xtool dev build --ipa          # НЕ release: release-конфиг swiftbuild собирает пустые dylib/артефакты
-./scripts/patch-ipa.sh xtool/NETest.ipa
-# результат: xtool/NETest-<дата>.ipa (с иконкой CFBundleIcons и уникальной версией)
+./scripts/patch-ipa.sh xtool/Kagi.ipa
+# результат: xtool/Kagi-<дата>.ipa (с иконкой CFBundleIcons и уникальной версией)
 ```
 
 ## 8. Подпись и установка

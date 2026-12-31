@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,6 +90,20 @@ func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var path string
 	switch r.URL.Path {
+	case "/session-events":
+		if logPath == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		data, err := diagReadTail(filepath.Join(filepath.Dir(logPath), "kagi-session-events.json"), 8*1024)
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(data)
+		return
 	case "/traffic":
 		// та же семантика, что coreTrafficStats: накопительные байты
 		// TUN-инбаунда работающего инстанса; хендлер неблокирующий
@@ -161,7 +176,11 @@ func diagOpenFluxPost(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
 	case "/openflux/exit-ip":
-		openfluxExitIPRefresh()
+		if a, ok := diagOpenFluxAdapter(w, r); ok {
+			a.refreshExitIP()
+		} else {
+			return
+		}
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte(`{"started":true}`))
 	case "/openflux/cookies":
@@ -206,8 +225,10 @@ func diagReadBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, 
 // cookie). Значения cookies в ответе/логе не отдаются.
 func diagOpenFluxCookies(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Carrier string `json:"carrier"`
-		Cookie  string `json:"cookie"`
+		Carrier     string `json:"carrier"`
+		Cookie      string `json:"cookie"`
+		ExitRequest string `json:"exitRequest"`
+		ProfileID   string `json:"profileID"`
 	}
 	body, ok := diagReadBody(w, r, diagCookiesLimit)
 	if !ok {
@@ -223,7 +244,7 @@ func diagOpenFluxCookies(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(mustJSON(map[string]string{"error": "carrier and cookie are required"}))
 		return
 	}
-	n, restarted, err := openfluxSubmitCookies(req.Carrier, req.Cookie)
+	n, restarted, err := openfluxSubmitCookies(req.Carrier, req.Cookie, req.ExitRequest, req.ProfileID)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write(mustJSON(map[string]string{"error": err.Error()}))
@@ -257,7 +278,11 @@ func diagOpenFluxActivate(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(mustJSON(map[string]string{"error": "carrier is required"}))
 		return
 	}
-	if err := openfluxActivate(req.Carrier); err != nil {
+	a, ok := diagOpenFluxAdapter(w, r)
+	if !ok {
+		return
+	}
+	if err := a.activate(req.Carrier); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write(mustJSON(map[string]string{"error": err.Error()}))
 		return
@@ -283,7 +308,11 @@ func diagOpenFluxRetry(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := openfluxRetry(req.Carrier); err != nil {
+	a, ok := diagOpenFluxAdapter(w, r)
+	if !ok {
+		return
+	}
+	if err := a.retry(req.Carrier); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write(mustJSON(map[string]string{"error": err.Error()}))
 		return
@@ -295,11 +324,15 @@ func diagOpenFluxRetry(w http.ResponseWriter, r *http.Request) {
 // diagOpenFluxGet — GET /openflux/* (токен уже проверен вызывающим).
 func diagOpenFluxGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	a, ok := diagOpenFluxAdapter(w, r)
+	if !ok {
+		return
+	}
 	switch r.URL.Path {
 	case "/openflux/status":
-		_, _ = w.Write(openfluxStatusJSON())
+		_, _ = w.Write(a.statusJSON())
 	case "/openflux/auth-proxy":
-		addr, err := openfluxAuthProxyAddr()
+		addr, err := a.authProxyAddr()
 		if err != nil {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write(mustJSON(map[string]string{"error": err.Error()}))
@@ -308,12 +341,23 @@ func diagOpenFluxGet(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(mustJSON(map[string]string{"addr": addr}))
 	case "/openflux/log":
 		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
-		_, _ = w.Write(openfluxLogJSON(since))
+		_, _ = w.Write(a.logJSON(since))
 	case "/openflux/exit-ip":
-		_, _ = w.Write(openfluxExitIPJSON())
+		_, _ = w.Write(a.exitIPJSON())
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+func diagOpenFluxAdapter(w http.ResponseWriter, r *http.Request) (*openfluxAdapter, bool) {
+	a := openfluxCurrentAdapter()
+	profile := r.URL.Query().Get("profile")
+	if profile != "" && (a == nil || a.profileID != profile) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write(mustJSON(map[string]string{"error": "OpenFlux profile changed"}))
+		return nil, false
+	}
+	return a, true
 }
 
 // startDiagServerImpl — логика диагностического сервера без cgo (тестируемая

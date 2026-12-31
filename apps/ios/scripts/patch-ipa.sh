@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Патчит собранный xtool IPA: добавляет CFBundleIcons в Info.plist приложения.
-# Использование: ./scripts/patch-ipa.sh xtool/NETest.ipa
+# Использование: ./scripts/patch-ipa.sh xtool/Kagi.ipa
 set -euo pipefail
 
 IPA="$1"

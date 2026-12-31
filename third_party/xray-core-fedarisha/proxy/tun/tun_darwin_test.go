@@ -3,12 +3,41 @@
 package tun
 
 import (
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/platform"
 	"golang.org/x/sys/unix"
 )
+
+func TestExternalDarwinTunKeepsProviderFD(t *testing.T) {
+	var pipe [2]int
+	if err := unix.Pipe(pipe[:]); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(pipe[0])
+	defer unix.Close(pipe[1])
+	t.Setenv(platform.TunFdKey, strconv.Itoa(pipe[0]))
+	tun, err := NewTun(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := tun.(*DarwinTun).tunFd
+	if fd == pipe[0] {
+		t.Fatal("NewTun adopted the provider's original descriptor")
+	}
+	if err := tun.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != unix.EBADF {
+		t.Fatalf("duplicate must be closed, got %v", err)
+	}
+	if _, err := unix.FcntlInt(uintptr(pipe[0]), unix.F_GETFD, 0); err != nil {
+		t.Fatalf("provider descriptor no longer usable: %v", err)
+	}
+}
 
 func TestSelectDarwinGatewayDefault(t *testing.T) {
 	gateway, err := selectDarwinGateway(nil)

@@ -8,6 +8,7 @@ import WebKit
 /// yandex-доменов и отправляет их в туннель (POST /openflux/cookies).
 struct OpenFluxAuthSheet: View {
     @EnvironmentObject private var theme: ThemeSettings
+    @EnvironmentObject private var vm: VM
     let carrier: String
     let startURL: URL
     /// User-Agent из status.captcha: SmartCaptcha-кука привязана к UA ядра —
@@ -20,6 +21,7 @@ struct OpenFluxAuthSheet: View {
     let proxy: String?
     /// scope капчи: "exit" — проверка нужна серверу, "local"/nil — локально
     let scope: String?
+    let exitRequest: String?
 
     @Environment(\.dismiss) private var dismiss
     @State private var cookieString = ""
@@ -30,6 +32,7 @@ struct OpenFluxAuthSheet: View {
     @State private var savedForLater = false
     /// Подтверждение отправки при пустых cookies («Отправить всё равно»/«Отмена»)
     @State private var confirmEmptySubmit = false
+    @State private var confirmExitSubmit = false
     /// Навигация WebView: загрузка идёт / последняя ошибка загрузки
     @State private var loading = false
     @State private var loadError: String?
@@ -71,6 +74,10 @@ struct OpenFluxAuthSheet: View {
                 titleVisibility: .visible
             ) {
                 Button("Отправить всё равно") { submit() }
+                Button("Отмена", role: .cancel) {}
+            }
+            .confirmationDialog("Передать сессионные cookies Яндекса выходной ноде?", isPresented: $confirmExitSubmit, titleVisibility: .visible) {
+                Button("Передать cookies ноде") { submit() }
                 Button("Отмена", role: .cancel) {}
             }
         }
@@ -182,7 +189,9 @@ struct OpenFluxAuthSheet: View {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 40))
                     .foregroundStyle(Theme.connected)
-                Text("Cookies применены — носитель \(result.carrier ?? carrier) разблокирован")
+                Text(scope == "exit"
+                    ? "Cookies приняты для передачи выходной ноде"
+                    : "Cookies применены — носитель \(result.carrier ?? carrier) разблокирован")
                     .font(.subheadline)
                     .multilineTextAlignment(.center)
             }
@@ -211,7 +220,13 @@ struct OpenFluxAuthSheet: View {
     /// «Готово»: при пустых cookies — подтверждение, иначе сразу отправка
     private func finish() {
         guard !submitting else { return }
-        if cookieString.isEmpty {
+        if scope == "exit" {
+            guard let exitRequest, !exitRequest.isEmpty, !cookieString.isEmpty else {
+                result = OpenFluxSubmitResult(error: "Для передачи ноде нужен действующий запрос и сессионные cookies")
+                return
+            }
+            confirmExitSubmit = true
+        } else if cookieString.isEmpty {
             confirmEmptySubmit = true
         } else {
             submit()
@@ -220,11 +235,21 @@ struct OpenFluxAuthSheet: View {
 
     private func submit() {
         guard !submitting else { return }
+        guard vm.activeOpenFluxServerID == serverID else {
+            result = OpenFluxSubmitResult(error: "Активный профиль OpenFlux изменился")
+            return
+        }
         submitting = true
         Task {
-            let submitted = await OpenFluxStatusClient.submitCookies(carrier: carrier, cookie: cookieString)
+            let submitted = await OpenFluxStatusClient.submitCookies(
+                carrier: carrier, cookie: cookieString, serverID: serverID, exitRequest: scope == "exit" ? exitRequest : nil
+            )
             submitting = false
             if submitted == nil {
+                guard scope != "exit" else {
+                    result = OpenFluxSubmitResult(error: "Нода недоступна. Повторите проверку после подключения")
+                    return
+                }
                 OpenFluxPendingCookies.save(serverID: serverID, carrier: carrier, cookie: cookieString)
                 savedForLater = true
             } else {
