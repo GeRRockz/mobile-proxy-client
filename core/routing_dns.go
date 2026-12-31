@@ -8,6 +8,9 @@ import "C"
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -39,6 +42,46 @@ type prepareOptions struct {
 	Mode             string              `json:"mode"`
 	ProxyBalancerTag string              `json:"proxyBalancerTag"`
 	ManagedDNS       *managedDNSSettings `json:"managedDNS"`
+	CustomRules      []customRoutingRule `json:"customRules"`
+}
+
+type customRoutingRule struct {
+	Value  string `json:"value"`
+	Target string `json:"target"`
+}
+
+func (r customRoutingRule) matcher() map[string]any {
+	if r.Target != "proxy" && r.Target != "direct" {
+		return nil
+	}
+	value := strings.ToLower(strings.TrimSpace(r.Value))
+	if address, err := netip.ParseAddr(value); err == nil && address.Zone() == "" {
+		return map[string]any{"ip": []any{address.String()}}
+	}
+	if address, raw, ok := strings.Cut(value, "/"); ok {
+		if bits, err := strconv.Atoi(raw); err == nil {
+			// Приводим и старые префиксы с ведущими нулями к форме Xray.
+			if prefix, err := netip.ParsePrefix(address + "/" + strconv.Itoa(bits)); err == nil {
+				return map[string]any{"ip": []any{prefix.Masked().String()}}
+			}
+		}
+		return nil
+	}
+	value = strings.TrimSuffix(value, ".")
+	if len(value) > 253 || !strings.ContainsAny(value, "abcdefghijklmnopqrstuvwxyz") {
+		return nil
+	}
+	for _, label := range strings.Split(value, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return nil
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return nil
+			}
+		}
+	}
+	return map[string]any{"domain": []any{"domain:" + value}}
 }
 
 type managedDNSSettings struct {
@@ -91,24 +134,132 @@ func transformXrayConfig(configJSON, optionsJSON string) (string, error) {
 	// Переписывание routing/DNS (kagi-dns-out через proxy) возвращает
 	// DNS-петлю — fedarisha не может подняться без DNS. Профиль несёт
 	// собственный routing (port 53 -> direct первым, остальное -> proxy),
-	// поэтому конфиг возвращается как есть при любом mode.
-	if hasFedarishaOutbound(cfg) {
-		return configJSON, nil
+	// поэтому сохраняем конфиг и DNS, добавляя только пользовательские правила.
+	fedarisha := hasFedarishaOutbound(cfg)
+	if mode == "panel" || fedarisha {
+		if len(opts.CustomRules) == 0 {
+			return configJSON, nil
+		}
+		return applyPanelRules(cfg, opts, fedarisha)
 	}
 
-	switch mode {
-	case "panel":
-		// Конфиг панели не трогаем (парсинг уже валиден).
-		return configJSON, nil
-	case "globalProxy":
+	if mode == "globalProxy" {
 		return applyGlobalProxy(cfg, opts)
-	case "ruDirect":
-		return applyRU(cfg, opts, true)
-	case "ruProxy":
-		return applyRU(cfg, opts, false)
-	default:
-		return "", fmt.Errorf("unknown routing mode: %s", mode)
 	}
+	if mode == "ruDirect" || mode == "ruProxy" {
+		return applyRU(cfg, opts, mode == "ruDirect")
+	}
+	return "", fmt.Errorf("unknown routing mode: %s", mode)
+}
+
+func applyPanelRules(cfg map[string]any, opts prepareOptions, fedarisha bool) (string, error) {
+	routing, _ := cfg["routing"].(map[string]any)
+	if routing == nil {
+		routing = map[string]any{}
+		cfg["routing"] = routing
+	}
+	outbounds, _ := cfg["outbounds"].([]any)
+	rules, _ := routing["rules"].([]any)
+	var firstRule map[string]any
+	if len(rules) > 0 {
+		firstRule, _ = rules[0].(map[string]any)
+	}
+	firstOutbound, _ := firstRule["outboundTag"].(string)
+	protectedDNS := fedarisha
+	usedTags := map[string]bool{}
+	for _, raw := range outbounds {
+		if ob, ok := raw.(map[string]any); ok {
+			tag, _ := ob["tag"].(string)
+			usedTags[tag] = true
+			if tag != "" && tag == firstOutbound && routingOutboundProtocol(ob) == "dns" {
+				protectedDNS = true
+			}
+		}
+	}
+	base := &preparedBase{routing: routing, tunTag: findTunInboundTag(cfg)}
+	for _, rule := range opts.CustomRules {
+		if rule.matcher() == nil {
+			continue
+		}
+		if rule.Target == "proxy" && base.proxyTarget == nil {
+			proxy, err := findProxyTarget(outbounds, routing, opts.ProxyBalancerTag)
+			if err != nil {
+				// Импортированный профиль может иметь прокси без явного тега.
+				for _, raw := range outbounds {
+					ob, _ := raw.(map[string]any)
+					if !isRoutingProxyOutbound(ob) {
+						continue
+					}
+					tag := uniqueTag("kagi-proxy", usedTags)
+					ob["tag"] = tag
+					usedTags[tag] = true
+					proxy = map[string]any{"outboundTag": tag}
+					break
+				}
+				if proxy == nil {
+					return "", err
+				}
+			}
+			base.proxyTarget = proxy
+		}
+		if rule.Target == "direct" && base.directTag == "" {
+			base.directTag = uniqueTag("kagi-direct", usedTags)
+			cfg["outbounds"] = append(outbounds, map[string]any{"protocol": "freedom", "tag": base.directTag})
+		}
+	}
+	insert := 0
+	if protectedDNS && fmt.Sprint(firstRule["port"]) == "53" {
+		insert = 1
+	}
+	insertCustomRoutingRules(cfg, base, opts.CustomRules, rules, insert)
+	return marshalCfg(cfg)
+}
+
+func insertCustomRoutingRules(cfg map[string]any, base *preparedBase, custom []customRoutingRule, rules []any, index int) {
+	customRules := make([]any, 0, len(custom))
+	needsSniffing := false
+	for _, item := range custom {
+		match := item.matcher()
+		if match == nil {
+			continue
+		}
+		needsSniffing = needsSniffing || match["domain"] != nil
+		if base.tunTag != "" {
+			match["inboundTag"] = []any{base.tunTag}
+		}
+		target := base.proxyTarget
+		if item.Target == "direct" {
+			target = map[string]any{"outboundTag": base.directTag}
+		}
+		customRules = append(customRules, mergeRule(match, target))
+	}
+	if needsSniffing {
+		inbounds, _ := cfg["inbounds"].([]any)
+		for _, raw := range inbounds {
+			inbound, _ := raw.(map[string]any)
+			if base.tunTag == "" || inbound["tag"] != base.tunTag {
+				continue
+			}
+			sniffing, _ := inbound["sniffing"].(map[string]any)
+			if sniffing == nil {
+				sniffing = map[string]any{"routeOnly": true}
+				inbound["sniffing"] = sniffing
+			}
+			overrides, _ := sniffing["destOverride"].([]any)
+			for _, protocol := range []string{"http", "tls", "quic"} {
+				if !slices.ContainsFunc(overrides, func(value any) bool {
+					name, _ := value.(string)
+					return name == protocol
+				}) {
+					overrides = append(overrides, protocol)
+				}
+			}
+			sniffing["enabled"] = true
+			sniffing["destOverride"] = overrides
+		}
+	}
+	result := append(append([]any{}, rules[:index]...), customRules...)
+	base.routing["rules"] = append(result, rules[index:]...)
 }
 
 // preparedBase — общий результат prepareBase: теги добавленных outbound'ов,
@@ -163,7 +314,8 @@ func prepareBase(cfg map[string]any, opts prepareOptions) (*preparedBase, error)
 	for _, obAny := range outbounds {
 		if !inserted {
 			if ob, ok := obAny.(map[string]any); ok {
-				if proto, _ := ob["protocol"].(string); proto == "freedom" || proto == "blackhole" {
+				switch routingOutboundProtocol(ob) {
+				case "direct", "freedom", "block", "blackhole":
 					newOutbounds = append(newOutbounds, dnsOut, direct)
 					inserted = true
 				}
@@ -265,7 +417,7 @@ func applyGlobalProxy(cfg map[string]any, opts prepareOptions) (string, error) {
 		map[string]any{"network": "tcp,udp"},
 		base.proxyTarget,
 	)
-	base.routing["rules"] = []any{dnsRule(base), terminal}
+	insertCustomRoutingRules(cfg, base, opts.CustomRules, []any{dnsRule(base), terminal}, 1)
 	base.routing["domainStrategy"] = "AsIs"
 	return marshalCfg(cfg)
 }
@@ -301,7 +453,7 @@ func applyRU(cfg map[string]any, opts prepareOptions, ruToDirect bool) (string, 
 		terminalSide = map[string]any{"outboundTag": base.directTag}
 	}
 
-	base.routing["rules"] = []any{
+	rules := []any{
 		dnsRule(base),
 		mergeRule(map[string]any{"ip": []any{"geoip:private"}},
 			map[string]any{"outboundTag": base.directTag}),
@@ -309,6 +461,7 @@ func applyRU(cfg map[string]any, opts prepareOptions, ruToDirect bool) (string, 
 		mergeRule(map[string]any{"ip": []any{"geoip:ru"}}, ruSide),
 		mergeRule(map[string]any{"network": "tcp,udp"}, terminalSide),
 	}
+	insertCustomRoutingRules(cfg, base, opts.CustomRules, rules, 1)
 	base.routing["domainStrategy"] = "IPIfNonMatch"
 	return marshalCfg(cfg)
 }
@@ -398,7 +551,7 @@ func hasFedarishaOutbound(cfg map[string]any) bool {
 		if ob == nil {
 			continue
 		}
-		if proto, _ := ob["protocol"].(string); proto == "fedarisha" {
+		if routingOutboundProtocol(ob) == "fedarisha" {
 			return true
 		}
 	}
@@ -466,10 +619,7 @@ func findProxyTarget(outbounds []any, routing map[string]any, balancerTag string
 	}
 	for _, obAny := range outbounds {
 		ob, _ := obAny.(map[string]any)
-		if ob == nil {
-			continue
-		}
-		if proto, _ := ob["protocol"].(string); proto == "freedom" || proto == "blackhole" || proto == "dns" {
+		if !isRoutingProxyOutbound(ob) {
 			continue
 		}
 		if tag, _ := ob["tag"].(string); tag != "" {
@@ -477,6 +627,20 @@ func findProxyTarget(outbounds []any, routing map[string]any, balancerTag string
 		}
 	}
 	return nil, fmt.Errorf("no proxy outbound found")
+}
+
+func routingOutboundProtocol(outbound map[string]any) string {
+	proto, _ := outbound["protocol"].(string)
+	return strings.ToLower(strings.TrimSpace(proto))
+}
+
+func isRoutingProxyOutbound(outbound map[string]any) bool {
+	switch routingOutboundProtocol(outbound) {
+	case "", "direct", "freedom", "block", "blackhole", "dns", "loopback":
+		return false
+	default:
+		return true
+	}
 }
 
 func uniqueTag(base string, used map[string]bool) string {

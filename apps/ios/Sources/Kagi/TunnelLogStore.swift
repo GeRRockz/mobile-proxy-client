@@ -1,4 +1,5 @@
 import Foundation
+import GeoDataShared
 
 /// Общий HTTP-клиент диагностического сервера расширения
 /// (127.0.0.1:diagPort, ?token=, таймаут 3с) — журнал, статус OpenFlux,
@@ -65,6 +66,16 @@ enum TunnelLogStore {
     /// Журнал предыдущего запуска (ротация при старте туннеля).
     static var previousURL: URL? {
         appGroupContainer?.appendingPathComponent("kagi-tunnel-stderr.old.log")
+    }
+
+    static func sessionEvents(allowHTTP: Bool) async -> [TunnelSessionEvent]? {
+        if let url = appGroupContainer?.appendingPathComponent(TunnelSessionEvent.fileName),
+           let data = try? Data(contentsOf: url),
+           let result = try? JSONDecoder().decode([TunnelSessionEvent].self, from: data) {
+            return result
+        }
+        guard allowHTTP else { return nil }
+        return await DiagHTTP.get("/session-events", timeout: 1)
     }
 
     /// Токен диагностического сервера: генерируется один раз, хранится в

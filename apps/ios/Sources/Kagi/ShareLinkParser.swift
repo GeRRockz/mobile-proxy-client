@@ -418,6 +418,20 @@ enum ShareLinkParser {
         return SavedServer(name: name, json: jsonString, desc: desc)
     }
 
+    static func subscriptionConfigKey(_ json: String) -> (config: String, presentation: [String?]) {
+        guard var root = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+        else { return (json, []) }
+        let remarks = root.removeValue(forKey: "remarks") as? String
+        var description: String?
+        if var meta = root["meta"] as? [String: Any] {
+            description = meta.removeValue(forKey: "serverDescription") as? String
+            root["meta"] = meta.isEmpty ? nil : meta
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+        else { return (json, []) }
+        return (String(decoding: data, as: UTF8.self), [remarks, description])
+    }
+
     /// remarks панели: первая строка — имя, вторая (и далее) — описание.
     /// Строки триммим, пустые отбрасываем
     private static func splitRemarks(_ remarks: String?) -> (name: String, desc: String?) {
@@ -435,11 +449,31 @@ enum ShareLinkParser {
     static func parseXrayConfigArray(_ array: [[String: Any]]) -> [SavedServer] {
         var items: [SavedServer] = []
         for config in array {
+            guard isSubscriptionConfig(config) else { continue }
             if let server = makeSavedServer(config, fallbackName: "Сервер \(items.count + 1)") {
                 items.append(server)
             }
         }
         return items
+    }
+
+    private static func isSubscriptionConfig(_ config: [String: Any]) -> Bool {
+        if let naive = config["naive"] as? [String: Any] {
+            guard let port = naive["port"] as? Int, (1...65535).contains(port) else { return false }
+            return ["server", "username", "password"].allSatisfy {
+                (naive[$0] as? String)?.isEmpty == false
+            }
+        }
+        for (key, schemes) in [("mieru", ["mieru://", "mierus://"]), ("awg", ["vpn://"]), ("openflux", ["openflux://"])] {
+            if let wrapper = config[key] as? [String: Any] {
+                guard let url = wrapper["url"] as? String else { return false }
+                return schemes.contains { url.lowercased().hasPrefix($0) && url.count > $0.count }
+            }
+        }
+        guard let outbounds = config["outbounds"] as? [[String: Any]], !outbounds.isEmpty,
+              outbounds.allSatisfy({ ($0["protocol"] as? String)?.isEmpty == false })
+        else { return false }
+        return validateFedarishaConfig(config) == nil
     }
 
     // MARK: - vless://
@@ -906,22 +940,33 @@ enum ShareLinkParser {
     /// встретиться в remarks и других полях. nil — fedarisha нет.
     static func fedarishaOutbound(of config: [String: Any]) -> [String: Any]? {
         guard let outbounds = config["outbounds"] as? [[String: Any]] else { return nil }
-        return outbounds.first { ($0["protocol"] as? String) == "fedarisha" }
+        return outbounds.first { outboundProtocol($0) == "fedarisha" }
     }
 
     /// Бейдж-протокол fedarisha-конфига: "s3", если в outbounds структурно
-    /// есть protocol == "fedarisha", иначе nil. Дешёвый префильтр по подстроке
-    /// (protocolName зовётся при отрисовке списка серверов — JSON парсим,
-    /// только когда "fedarisha" встретилась в тексте); структурная проверка
-    /// после него отсекает ложные срабатывания ("fedarisha" в remarks и
-    /// других полях).
+    /// есть protocol == "fedarisha", иначе nil. Структурная проверка
+    /// отсекает совпадения в remarks и других полях.
     static func fedarishaBadgeProtocol(_ configJSON: String) -> String? {
-        guard configJSON.contains("fedarisha") else { return nil }
+        guard configJSON.range(of: "fedarisha", options: .caseInsensitive) != nil else { return nil }
         guard let data = configJSON.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               fedarishaOutbound(of: root) != nil
         else { return nil }
         return "s3"
+    }
+
+    static func wrapperType(in config: [String: Any]) -> String? {
+        ["naive", "mieru", "awg", "openflux"].first { config[$0] is [String: Any] }
+    }
+
+    static func outboundProtocol(_ outbound: [String: Any]) -> String {
+        (outbound["protocol"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func firstProxyOutbound(in config: [String: Any]) -> [String: Any]? {
+        (config["outbounds"] as? [[String: Any]])?.first {
+            !["", "direct", "freedom", "block", "blackhole", "dns", "loopback"].contains(outboundProtocol($0))
+        }
     }
 
     /// Валидация fedarisha-профиля (структурно, через JSONSerialization).

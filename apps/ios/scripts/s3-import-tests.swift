@@ -176,10 +176,50 @@ struct S3ImportTests {
         expectEqual(ShareLinkParser.fedarishaBadgeProtocol(jsonString(reordered)), "s3",
                     "fedarisha вторым outbound'ом детектируется как \"s3\"")
 
+        var upperFedarisha = fedOutbound
+        upperFedarisha["protocol"] = "FEDARISHA"
+        reordered["outbounds"] = [directOutbound, upperFedarisha]
+        expect(ShareLinkParser.isFedarishaConfig(jsonString(reordered)),
+               "FEDARISHA в верхнем регистре исключён из проверок S3")
+
+        let infra: [[String: Any]] = [
+            ["protocol": "DIRECT"], ["protocol": "freedom"], ["protocol": "block"],
+            ["protocol": "BLACKHOLE"], ["protocol": "DNS"], ["protocol": "loopback"], [:],
+        ]
+        expect(ShareLinkParser.firstProxyOutbound(in: ["outbounds": infra]) == nil,
+               "служебные outbounds не входят в Авто")
+        let mixed: [String: Any] = ["outbounds": infra + [["protocol": "vless", "tag": "vpn"]]]
+        expectEqual(ShareLinkParser.firstProxyOutbound(in: mixed)?["tag"] as? String, "vpn",
+                    "Авто выбирает vless после служебных outbounds")
+        let namedXray: [String: Any] = [
+            "remarks": "naive",
+            "outbounds": [["protocol": "vless", "tag": "awg"]],
+            "meta": ["mieru": ["url": "mieru://example"]],
+        ]
+        expect(ShareLinkParser.wrapperType(in: namedXray) == nil,
+               "названия и теги адаптеров внутри Xray не задают тип профиля")
+        expectEqual(ShareLinkParser.wrapperType(in: ["remarks": "naive", "openflux": ["url": "openflux://example"]]),
+                    "openflux", "объект адаптера верхнего уровня задаёт тип профиля")
+
+        var displayProfile = mixed
+        displayProfile["remarks"] = "Новое название"
+        displayProfile["meta"] = ["serverDescription": "Новое описание"]
+        let oldKey = ShareLinkParser.subscriptionConfigKey(jsonString(mixed))
+        let displayKey = ShareLinkParser.subscriptionConfigKey(jsonString(displayProfile))
+        expect(oldKey.config == displayKey.config && oldKey.presentation != displayKey.presentation,
+               "переименование и описание учитываются отдельно от конфига подключения")
+        displayProfile["outbounds"] = [["protocol": "trojan", "tag": "vpn"]]
+        expect(oldKey.config != ShareLinkParser.subscriptionConfigKey(jsonString(displayProfile)).config,
+               "смена протокола обновляет ключ конфига")
+
         // makeSavedServer пропускает fedarisha-конфиг как есть (замена только
         // inbounds на TUN) — путь импорта JSON
         let saved = ShareLinkParser.makeSavedServer(validFedConfig, fallbackName: "fallback")
         expect(saved != nil, "makeSavedServer сериализует fedarisha-конфиг")
+        expect(ShareLinkParser.parseXrayConfigArray([[:]]).isEmpty,
+               "пустой объект не заменяет список серверов подписки")
+        expect(ShareLinkParser.parseXrayConfigArray([[:], validFedConfig]).count == 1,
+               "валидный конфиг из подписки сохраняется")
         if let saved,
            let data = saved.json.data(using: .utf8),
            let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {

@@ -53,6 +53,110 @@ func TestPreparePanelNoChange(t *testing.T) {
 	}
 }
 
+func TestPrepareCustomRoutingRules(t *testing.T) {
+	const options = `"customRules":[
+		{"target":"direct","value":"Example.COM."},
+		{"target":"proxy","value":"203.0.113.42/24"},
+		{"target":"direct","value":"https://example.com"},
+		{"target":"direct","value":"203.0.113.42/33"}
+	]`
+	for _, tt := range []struct {
+		name        string
+		config      string
+		mode        string
+		firstCustom int
+		ruleCount   int
+	}{
+		{"panel", testConfig, "panel", 0, 3},
+		{"RU with DNS and GeoData", testConfig, "ruDirect", 1, 7},
+		{"S3 retains DNS bootstrap", fedarishaRoutingTestConfig, "ruDirect", 1, 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := transformXrayConfig(tt.config, fmt.Sprintf(`{"mode":%q,%s}`, tt.mode, options))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := mustParse(t, out)
+			rules := cfg["routing"].(map[string]any)["rules"].([]any)
+			if len(rules) != tt.ruleCount {
+				t.Fatalf("unexpected rules: %v", rules)
+			}
+			if tt.firstCustom > 0 && rules[0].(map[string]any)["port"] != "53" {
+				t.Fatalf("DNS must remain first: %v", rules[0])
+			}
+			domain := rules[tt.firstCustom].(map[string]any)
+			ip := rules[tt.firstCustom+1].(map[string]any)
+			if !reflect.DeepEqual(domain["domain"], []any{"domain:example.com"}) || domain["outboundTag"] != "kagi-direct" {
+				t.Fatalf("domain exception was not normalized or routed: %v", domain)
+			}
+			if !reflect.DeepEqual(ip["ip"], []any{"203.0.113.0/24"}) || ip["outboundTag"] != "proxy" {
+				t.Fatalf("CIDR was not normalized or routed: %v", ip)
+			}
+			firstInbound := cfg["inbounds"].([]any)[0].(map[string]any)
+			if sniffing, _ := firstInbound["sniffing"].(map[string]any); sniffing["enabled"] != true {
+				t.Fatalf("domain rules require sniffing: %v", firstInbound)
+			}
+			if tt.name == "RU with DNS and GeoData" {
+				if got := rules[tt.firstCustom+2].(map[string]any)["ip"]; !reflect.DeepEqual(got, []any{"geoip:private"}) {
+					t.Fatalf("custom rules must precede GeoData: %v", got)
+				}
+			} else if !reflect.DeepEqual(cfg["dns"], mustParse(t, tt.config)["dns"]) {
+				t.Fatalf("panel DNS must be preserved: %v", cfg["dns"])
+			}
+		})
+	}
+}
+
+func TestPrepareWrapperKeepsDNSBeforeCustomRules(t *testing.T) {
+	options := json.RawMessage(`{"mode":"panel","customRules":[{"target":"direct","value":"0.0.0.0/0"}]}`)
+	out, err := wrapperXrayConfig("127.0.0.1", 1080, false, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := mustParse(t, out)["routing"].(map[string]any)["rules"].([]any)
+	if len(rules) != 4 {
+		t.Fatalf("unexpected wrapper rules: %v", rules)
+	}
+	dns := rules[0].(map[string]any)
+	direct := rules[1].(map[string]any)
+	if dns["port"] != "53" || dns["outboundTag"] != "dns-out" {
+		t.Fatalf("the DNS rule must precede the direct catch-all: %v", dns)
+	}
+	if !reflect.DeepEqual(direct["ip"], []any{"0.0.0.0/0"}) || direct["outboundTag"] != "kagi-direct" {
+		t.Fatalf("the custom route must follow the DNS rule: %v", direct)
+	}
+}
+
+func TestPrepareCustomProxyDoesNotUseDirectAlias(t *testing.T) {
+	const options = `{"mode":"panel","customRules":[{"target":"proxy","value":"example.com"}]}`
+	const direct = `{"protocol":"DIRECT","tag":"direct"}`
+	for _, tt := range []struct {
+		name, outbounds, wantTag string
+	}{
+		{"tagged proxy", direct + `,{"protocol":"vless","tag":"proxy"}`, "proxy"},
+		{"untagged proxy", direct + `,{"protocol":"vless"}`, "kagi-proxy"},
+		{"direct only", direct, ""},
+		{"infrastructure only", direct + `,{"protocol":"block","tag":"block"},{"protocol":"loopback","tag":"loop"},{"tag":"empty"}`, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := transformXrayConfig(`{"outbounds":[`+tt.outbounds+`]}`, options)
+			if tt.wantTag == "" {
+				if err == nil {
+					t.Fatal("proxy rule must fail when only infrastructure outbounds exist")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules := mustParse(t, out)["routing"].(map[string]any)["rules"].([]any)
+			if got := rules[0].(map[string]any)["outboundTag"]; got != tt.wantTag {
+				t.Fatalf("proxy rule points to %v, want %s", got, tt.wantTag)
+			}
+		})
+	}
+}
+
 func TestPrepareGlobalProxyPlain(t *testing.T) {
 	out, err := transformXrayConfig(testConfig, `{"mode":"globalProxy"}`)
 	if err != nil {

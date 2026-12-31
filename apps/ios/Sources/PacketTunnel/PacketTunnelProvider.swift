@@ -11,15 +11,14 @@ private struct UnsafeSendable<T>: @unchecked Sendable {
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let log = OSLog(subsystem: "ru.gerrockz.kagi", category: "tunnel")
-    // Доступ к состоянию ниже — из системных колбэков NE либо из serial restartQueue
-    nonisolated(unsafe) private var savedConfig: String?
-    private let pathMonitor = NWPathMonitor()
-    private let pathMonitorQueue = DispatchQueue(label: "ru.gerrockz.kagi.path")
+    // Состояние туннеля и вызовы запуска/остановки ядра защищены restartQueue.
     private let restartQueue = DispatchQueue(label: "ru.gerrockz.kagi.restart")
-    nonisolated(unsafe) private var pendingRestartWork: DispatchWorkItem?
-    /// Отсортированные имена интерфейсов последнего пути; nil — первое событие ещё не пришло
-    nonisolated(unsafe) private var lastPathInterfaces: [String]?
-    nonisolated(unsafe) private var lastPathSatisfied = false
+    private var startID: UUID?
+    private var pathMonitor: NWPathMonitor?
+    private var pendingRestartWork: DispatchWorkItem?
+    private var lastPath: NWPath?
+    private var sessionEvents: [TunnelSessionEvent] = []
+    private var recoveryStartedAt: DispatchTime?
 
     override func startTunnel(
         options: [String: NSObject]?,
@@ -57,7 +56,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         
-        savedConfig = config
+        let startID = UUID()
+        restartQueue.sync { self.startID = startID }
 
         // Блокировка IPv6 (тумблер в приложении, ключ blockIPv6 = !ipv6Enabled):
         // ставится ДО start-функций ядра (setIPv6Block идемпотентен). При
@@ -68,7 +68,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // из providerConfiguration.
         let blockIPv6 = (protocolConfiguration as? NETunnelProviderProtocol)?
             .providerConfiguration?["blockIPv6"] as? Bool ?? false
-        setIPv6Block(blockIPv6 ? 1 : 0)
+        let geoAutoUpdate = (protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration?["geoAutoUpdate"] as? Bool ?? true
+        let geoUpdateInterval = (protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration?["geoUpdateIntervalDays"] as? Int ?? 7
+        let wrapperNeedsGeoData = (protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration?["wrapperNeedsGeoData"] as? Bool ?? false
+        let needsGeoData = wrapperNeedsGeoData || GeoDataStore.configNeedsGeoData(config)
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.0.0.1")
         let ipv4 = NEIPv4Settings(addresses: ["10.0.0.2"], subnetMasks: ["255.255.255.0"])
@@ -103,100 +109,61 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             os_log("utun fd = %d", log: self.log, type: .default, fd)
 
-            setTunFd(fd)
-
-            // Start monitoring network path changes (синхронно, до запуска ядра в Task)
-            self.pathMonitor.pathUpdateHandler = { [weak self] _ in
-                self?.handleNetworkPathChange()
-            }
-            self.pathMonitor.start(queue: self.pathMonitorQueue)
-
-            // completionHandler не Sendable — упаковываем для передачи в Task
             let work = UnsafeSendable(value: completionHandler)
+            let providerBox = UnsafeSendable(value: self)
             Task {
-                let handler = work.value
                 let logger = Logger(subsystem: "ru.gerrockz.kagi", category: "tunnel")
-                // Resolve base and ensure geo data
+                var assetPath: String?
                 if let base = GeoDataStore.resolveBase() {
-                    let needed = GeoDataStore.configNeedsGeoData(config)
                     do {
-                        let dir = try await GeoDataStore.ensure(base, needed: needed)
-                        if needed {
-                            dir.path.withCString { cstr in
-                                setXrayAssetPath(UnsafeMutablePointer(mutating: cstr))
-                            }
+                        let dir = try await GeoDataStore.ensure(
+                            base, needed: needsGeoData, maxAgeDays: min(90, max(1, geoUpdateInterval)), autoUpdate: geoAutoUpdate
+                        )
+                        if needsGeoData {
+                            assetPath = dir.path
                         }
                     } catch {
                         logger.error("geo data error: \(String(describing: error), privacy: .public)")
-                        handler(NSError(domain:"ru.gerrockz.kagi", code:2, userInfo:[NSLocalizedDescriptionKey:"Не удалось загрузить геобазы: \(error.localizedDescription)"]))
+                        work.value(NSError(domain:"ru.gerrockz.kagi", code:2, userInfo:[NSLocalizedDescriptionKey:"Не удалось загрузить геобазы: \(error.localizedDescription)"]))
                         return
                     }
-                } else if GeoDataStore.configNeedsGeoData(config) {
+                } else if needsGeoData {
                     logger.error("no base available for geo data")
-                    handler(NSError(domain:"ru.gerrockz.kagi", code:2, userInfo:[NSLocalizedDescriptionKey:"Не удалось загрузить геобазы: нет доступного контейнера"]))
+                    work.value(NSError(domain:"ru.gerrockz.kagi", code:2, userInfo:[NSLocalizedDescriptionKey:"Не удалось загрузить геобазы: нет доступного контейнера"]))
                     return
                 }
 
-                // Конфиг: payload авто-туннеля (проверяем ПЕРВОЙ — payload
-                // содержит и ключи "naive"/"mieru"/"awg"/"openflux" секций
-                // adapters), обёртка профиля или обычный Xray-конфиг
-                let isAutoTunnel = config.contains("\"autoTunnel\"")
-                let isNaive = config.contains("\"naive\"")
-                let isMieru = config.contains("\"mieru\"")
-                let isAwg = config.contains("\"awg\"")
-                let isOpenFlux = config.contains("\"openflux\"")
-
-                let errStr: String? = config.withCString { cstr in
-                    let err: UnsafeMutablePointer<CChar>?
-                    if isAutoTunnel {
-                        var errOut: UnsafeMutablePointer<CChar>? = nil
-                        let res = startAutoTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
-                        if let res { freeString(res) }
-                        err = errOut
-                    } else if isNaive || isMieru || isAwg || isOpenFlux {
-                        var errOut: UnsafeMutablePointer<CChar>? = nil
-                        let res: UnsafeMutablePointer<CChar>?
-                        if isMieru {
-                            res = startMieruTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
-                        } else if isAwg {
-                            res = startAwgTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
-                        } else if isOpenFlux {
-                            res = startOpenFluxTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
-                        } else {
-                            res = startNaiveTunnel(UnsafeMutablePointer(mutating: cstr), &errOut)
+                let provider = providerBox.value
+                let startError: Error? = provider.restartQueue.sync {
+                    guard provider.startID == startID else { return CancellationError() }
+                    setTunFd(fd)
+                    setIPv6Block(blockIPv6 ? 1 : 0)
+                    if let assetPath {
+                        assetPath.withCString { cstr in
+                            setXrayAssetPath(UnsafeMutablePointer(mutating: cstr))
                         }
-                        if let res { freeString(res) }
-                        err = errOut
-                    } else {
-                        err = startXray(UnsafeMutablePointer(mutating: cstr))
                     }
-                    guard let err else { return nil }
-                    defer { freeString(err) }
-                    return String(cString: err)
+                    if let errStr = provider.startCore(config: config) {
+                        logger.error("startXray failed: \(String(errStr.prefix(200)), privacy: .public)")
+                        return NSError(
+                            domain: "ru.gerrockz.kagi", code: 3,
+                            userInfo: [NSLocalizedDescriptionKey: errStr]
+                        )
+                    }
+                    provider.logCoreStarted()
+                    provider.sessionEvents = []
+                    provider.recoveryStartedAt = nil
+                    provider.recordEvent(TunnelSessionEvent(.started))
+                    let monitor = NWPathMonitor()
+                    monitor.pathUpdateHandler = { [weak provider] path in
+                        guard let provider, provider.startID == startID else { return }
+                        provider.handleNetworkPathChange(path, config: config)
+                    }
+                    provider.pathMonitor = monitor
+                    monitor.start(queue: provider.restartQueue)
+                    return nil
                 }
-
-                if let errStr {
-                    logger.error("startXray failed: \(String(errStr.prefix(200)), privacy: .public)")
-                    handler(NSError(
-                        domain: "ru.gerrockz.kagi", code: 3,
-                        userInfo: [NSLocalizedDescriptionKey: errStr]
-                    ))
-                    return
-                }
-
-                let version: String = {
-                    guard let v = xrayVersion() else { return "unknown" }
-                    defer { freeString(v) }
-                    return String(cString: v)
-                }()
-                logger.notice("xray started, version \(version, privacy: .public)")
-                let memStats: String = {
-                    guard let s = coreMemStats() else { return "unknown" }
-                    defer { freeString(s) }
-                    return String(cString: s)
-                }()
-                logger.notice("core mem stats: \(memStats, privacy: .public)")
-                handler(nil)
+                work.value(startError)
             }
         }
     }
@@ -207,67 +174,164 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         os_log("stopTunnel reason=%d", log: log, type: .default, reason.rawValue)
         fputs("=== tunnel stop reason=\(reason.rawValue) ===\n", stderr)
-        stopXray()
-        pathMonitor.cancel()
-        savedConfig = nil
-        pendingRestartWork?.cancel()
-        pendingRestartWork = nil
+        restartQueue.sync {
+            startID = nil
+            pathMonitor?.cancel()
+            pathMonitor = nil
+            lastPath = nil
+            pendingRestartWork?.cancel()
+            pendingRestartWork = nil
+            stopXray()
+            reasserting = false
+            recoveryStartedAt = nil
+            if let last = sessionEvents.last, last.kind != .stopped {
+                recordEvent(TunnelSessionEvent(.stopped))
+            }
+        }
         completionHandler()
     }
 
-    private func handleNetworkPathChange() {
-        // Вызывается с очереди pathMonitor: дебаунс через work item на serial restartQueue
-        pendingRestartWork?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            guard let config = self.savedConfig else { return }
-            // Проверяем, нужно ли перезапускать
-            if self.shouldRestartXray(config: config) {
-                self.restartXray(config: config)
+    private func handleNetworkPathChange(_ path: NWPath, config: String) {
+        dispatchPrecondition(condition: .onQueue(restartQueue))
+        let previousPath = lastPath
+        lastPath = path
+        guard let previousPath else {
+            if path.status == .satisfied, usesOpenFlux(config) {
+                scheduleRecoveryWork(after: 1) {
+                    $0.checkOpenFlux(config: config, retryDelay: 1, deadline: .now() + 60)
+                }
             }
+            return
         }
-        pendingRestartWork = item
-        restartQueue.asyncAfter(deadline: .now() + 1, execute: item)
+        guard previousPath != path else { return }
+
+        let from = Self.linkType(previousPath)
+        let to = Self.linkType(path)
+        if from != .offline || to != .offline {
+            recordEvent(TunnelSessionEvent(to == .offline ? .networkLost : .networkChanged, from: from, to: to))
+        }
+        if recoveryStartedAt == nil { recoveryStartedAt = .now() }
+
+        // Запоминаем и короткие провалы сети, откладываем только сам перезапуск.
+        pendingRestartWork?.cancel()
+        pendingRestartWork = nil
+        if path.status == .satisfied {
+            scheduleRestart(config: config, delay: 1)
+        } else {
+            reasserting = true
+        }
     }
 
-    private func shouldRestartXray(config: String) -> Bool {
-        let path = pathMonitor.currentPath
-        let satisfied = path.status == .satisfied
-        // Отсортированные имена интерфейсов — ключ сравнения путей
-        let interfaceNames = path.availableInterfaces.map(\.name).sorted()
-        // Первое событие (при start монитора) — только запоминаем путь
-        let isFirstEvent = lastPathInterfaces == nil
-        // Перезапуск при смене набора интерфейсов или при переходе на satisfied-сеть
-        let shouldRestart = satisfied
-            && !isFirstEvent
-            && (interfaceNames != lastPathInterfaces || !lastPathSatisfied)
-        lastPathInterfaces = interfaceNames
-        lastPathSatisfied = satisfied
-        return shouldRestart
+    private func scheduleRestart(config: String, delay: TimeInterval) {
+        scheduleRecoveryWork(after: delay) { provider in
+            provider.reasserting = true
+            let retryDelay = min(delay * 2, 30)
+            if !provider.restartXray(config: config) {
+                provider.scheduleRestart(config: config, delay: retryDelay)
+            } else if provider.usesOpenFlux(config) {
+                provider.checkOpenFlux(config: config, retryDelay: retryDelay, deadline: .now() + 60)
+            } else {
+                provider.finishRecovery()
+            }
+        }
     }
-    
-    private func restartXray(config: String) {
+
+    private func checkOpenFlux(config: String, retryDelay: TimeInterval, deadline: DispatchTime) {
+        switch openfluxRecoveryState() {
+        case 1:
+            finishRecovery()
+            scheduleRecoveryWork(after: 5) {
+                $0.checkOpenFlux(config: config, retryDelay: 1, deadline: .now() + 60)
+            }
+        case 0 where DispatchTime.now() < deadline:
+            reasserting = true
+            scheduleRecoveryWork(after: 1) {
+                $0.checkOpenFlux(config: config, retryDelay: retryDelay, deadline: deadline)
+            }
+        default:
+            reasserting = true
+            scheduleRestart(config: config, delay: retryDelay)
+        }
+    }
+
+    private func finishRecovery() {
+        reasserting = false
+        guard let started = recoveryStartedAt else { return }
+        recoveryStartedAt = nil
+        let seconds = (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000_000
+        recordEvent(TunnelSessionEvent(.recovered, seconds: Int(seconds)))
+    }
+
+    private static func linkType(_ path: NWPath) -> TunnelSessionEvent.Link {
+        guard path.status == .satisfied else { return .offline }
+        if path.usesInterfaceType(.wifi) { return .wifi }
+        if path.usesInterfaceType(.cellular) { return .cellular }
+        if path.usesInterfaceType(.wiredEthernet) { return .ethernet }
+        return .other
+    }
+
+    private func recordEvent(_ event: TunnelSessionEvent) {
+        dispatchPrecondition(condition: .onQueue(restartQueue))
+        sessionEvents.append(event)
+        if sessionEvents.count > TunnelSessionEvent.limit { sessionEvents.removeFirst() }
+        guard let directory = Self.tunnelStderrURL()?.deletingLastPathComponent(),
+              let data = try? JSONEncoder().encode(sessionEvents)
+        else { return }
+        var url = directory.appendingPathComponent(TunnelSessionEvent.fileName)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        var attributes = URLResourceValues()
+        attributes.isExcludedFromBackup = true
+        try? url.setResourceValues(attributes)
+    }
+
+    private func scheduleRecoveryWork(after delay: TimeInterval, _ action: @escaping (PacketTunnelProvider) -> Void) {
+        assert(pendingRestartWork == nil)
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingRestartWork = nil
+            guard self.lastPath?.status == .satisfied else { return }
+            action(self)
+        }
+        pendingRestartWork = item
+        restartQueue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func usesOpenFlux(_ config: String) -> Bool {
+        guard let root = (try? JSONSerialization.jsonObject(with: Data(config.utf8))) as? [String: Any]
+        else { return false }
+        if root["autoTunnel"] as? Bool == true {
+            let adapters = root["adapters"] as? [[String: Any]]
+            return adapters?.contains { $0["type"] as? String == "openflux" } == true
+        }
+        return root["openflux"] is [String: Any]
+    }
+
+    private func restartXray(config: String) -> Bool {
         os_log("restarting xray due to network change", log: log, type: .default)
         fputs("--- restart begin ---\n", stderr)
 
-        // Гасим всё одним stopXray(): он в ядре вызывает naiveStop()/mieruStop()/
-        // awgStop()/openfluxStop() перед остановкой Xray, т.е. корректно
-        // останавливает и адаптеры обёрток, и сам инстанс. Отдельные профильные
-        // stop-вызовы не нужны (и без stopXray Xray оставался бы жив — старт
-        // обёртки падал бы с "xray is already running"). Запуск ниже по-прежнему
-        // ветвится по типу конфига.
+        // stopXray также останавливает адаптеры перед повторным запуском.
         stopXray()
+        if let errStr = startCore(config: config) {
+            let brief = String(errStr.prefix(200))
+            os_log("startXray failed: %{public}@", log: log, type: .error, brief)
+            fputs("--- restart failed: \(brief) ---\n", stderr)
+            return false
+        }
+        fputs("--- restart accepted ---\n", stderr)
+        logCoreStarted()
+        return true
+    }
 
-        // Перезапуск с тем же конфигом; C-API потокобезопасен, Swift-состояние не мутируется
-        // Конфиг: payload авто-туннеля (проверяем ПЕРВОЙ — payload содержит и
-        // ключи "naive"/"mieru"/"awg"/"openflux" секций adapters), обёртка
-        // профиля или обычный Xray-конфиг
-        let isAutoTunnel = config.contains("\"autoTunnel\"")
-        let isNaive = config.contains("\"naive\"")
-        let isMieru = config.contains("\"mieru\"")
-        let isAwg = config.contains("\"awg\"")
-        let isOpenFlux = config.contains("\"openflux\"")
-        let errStr: String? = config.withCString { cstr in
+    private func startCore(config: String) -> String? {
+        // Auto-профиль проверяем первым: он может содержать обёртки в adapters.
+        let root = (try? JSONSerialization.jsonObject(with: Data(config.utf8))) as? [String: Any]
+        let isAutoTunnel = root?["autoTunnel"] as? Bool == true
+        let isNaive = root?["naive"] is [String: Any]
+        let isMieru = root?["mieru"] is [String: Any]
+        let isAwg = root?["awg"] is [String: Any]
+        let isOpenFlux = root?["openflux"] is [String: Any]
+        return config.withCString { cstr in
             let err: UnsafeMutablePointer<CChar>?
             if isAutoTunnel {
                 var errOut: UnsafeMutablePointer<CChar>? = nil
@@ -295,13 +359,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             defer { freeString(err) }
             return String(cString: err)
         }
-        if let errStr {
-            let brief = String(errStr.prefix(200))
-            os_log("startXray failed: %{public}@", log: log, type: .error, brief)
-            fputs("--- restart failed: \(brief) ---\n", stderr)
-            return
-        }
-        fputs("--- restart ok ---\n", stderr)
+    }
+
+    private func logCoreStarted() {
         let version: String = {
             guard let v = xrayVersion() else { return "unknown" }
             defer { freeString(v) }

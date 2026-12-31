@@ -5,6 +5,7 @@ import TunnelCore
 import UniformTypeIdentifiers
 import VisionKit
 import CryptoKit
+import GeoDataShared
 
 @main struct KagiApp: App {
     /// AppDelegate ради quick actions: перехват холодного старта и
@@ -44,24 +45,15 @@ struct ServerItem: Identifiable {
     let configJSON: String
     let desc: String?
 
-    /// Протокол для бейджа: "naive"/"mieru"/"awg"/"openflux" для обёрток, "s3"
-    /// для fedarisha (структурно), иначе первый outbound != freedom/blackhole.
+    /// Протокол для бейджа: тип обёртки, S3 или протокол первого прокси.
     var protocolName: String {
-        if configJSON.contains("\"naive\"") { return "naive" }
-        if configJSON.contains("\"mieru\"") { return "mieru" }
-        if configJSON.contains("\"awg\"") { return "awg" }
-        if configJSON.contains("\"openflux\"") { return "openflux" }
-        if let s3 = ShareLinkParser.fedarishaBadgeProtocol(configJSON) { return s3 }
-        guard let data = configJSON.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let outbounds = root["outbounds"] as? [[String: Any]] else { return "xray" }
-        for ob in outbounds {
-            let p = (ob["protocol"] as? String) ?? ""
-            if p != "freedom" && p != "blackhole" && !p.isEmpty {
-                return p == "hysteria" || p == "hysteria2" ? "hy2" : p
-            }
-        }
-        return "xray"
+        guard let root = (try? JSONSerialization.jsonObject(with: Data(configJSON.utf8))) as? [String: Any]
+        else { return "xray" }
+        if let type = ShareLinkParser.wrapperType(in: root) { return type }
+        if ShareLinkParser.fedarishaOutbound(of: root) != nil { return "s3" }
+        guard let outbound = ShareLinkParser.firstProxyOutbound(in: root) else { return "xray" }
+        let proto = ShareLinkParser.outboundProtocol(outbound)
+        return proto == "hysteria" || proto == "hysteria2" ? "hy2" : proto
     }
 }
 
@@ -101,6 +93,8 @@ struct FetchError: Error {
     @Published var pendingReconnect = false
     /// id сервера, чей конфиг реально работает в туннеле; nil — туннель не поднят/не наш
     @Published private(set) var activeServerID: UUID?
+    @Published private(set) var activeOpenFluxServerID: UUID?
+    private var activeAutoSubID: UUID?
     /// Армер автоперезапуска: ставится только в reconnect(), ждёт .disconnected
     @Published private var restartAfterStop = false
     @Published var subs: [Subscription] = [] {
@@ -123,6 +117,8 @@ struct FetchError: Error {
     /// Ошибки обновления подписок: subID -> человекочитаемый текст.
     /// Подписка и её серверы при любой ошибке остаются как были
     @Published var subErrors: [UUID: String] = [:]
+    @Published private(set) var subChanges: [UUID: SubscriptionChanges] = [:]
+    @Published private var pendingSubUpdates: [UUID: UUID] = [:]
     @Published var pinging = false
     /// Серверы, для которых сейчас идёт одиночный пинг (pingServer)
     @Published var pingingIDs: Set<UUID> = []
@@ -233,7 +229,7 @@ struct FetchError: Error {
             subID: subID,
             name: "Авто",
             configJSON: "",
-            desc: "автовыбор: \(activeServers.count) серверов"
+            desc: "серверов в подписке: \(activeServers.count)"
         )
     }
 
@@ -316,6 +312,10 @@ struct FetchError: Error {
         }
         // id сервера работающего (последнего запущенного) конфига — переживает перезапуск приложения
         activeServerID = UserDefaults.standard.string(forKey: "activeServerID")
+            .flatMap { UUID(uuidString: $0) }
+        activeAutoSubID = UserDefaults.standard.string(forKey: "activeAutoSubID")
+            .flatMap { UUID(uuidString: $0) }
+        activeOpenFluxServerID = UserDefaults.standard.string(forKey: "activeOpenFluxServerID")
             .flatMap { UUID(uuidString: $0) }
         NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange, object: nil, queue: .main
@@ -459,8 +459,8 @@ struct FetchError: Error {
         addingSub = true
         errorText = nil
         Task {
+            defer { self.addingSub = false }
             let result = await self.fetchSubscriptionData(url: url)
-            self.addingSub = false
             switch result {
             case .failure(let error):
                 self.errorText = error.message
@@ -478,7 +478,7 @@ struct FetchError: Error {
                     announce: headers.announce,
                     checkURL: headers.checkURL,
                     lastUpdated: Date(),
-                    updateIntervalHours: headers.updateIntervalHours > 0 ? headers.updateIntervalHours : 24,
+                    updateIntervalHours: Self.subscriptionIntervalHours(headers.updateIntervalHours),
                     trafficUsed: Self.trafficField(headers.trafficUsed),
                     trafficTotal: Self.trafficField(headers.trafficTotal),
                     expireAt: Self.expireField(headers.trafficExpire),
@@ -699,7 +699,7 @@ struct FetchError: Error {
         guard refreshingSubID == nil, !subs.isEmpty else { return }
         let staleIDs = subs.filter { sub in
             guard !sub.url.isEmpty else { return false }
-            let interval = sub.updateIntervalHours > 0 ? sub.updateIntervalHours : 24
+            let interval = Self.subscriptionIntervalHours(sub.updateIntervalHours)
             if let last = sub.lastUpdated {
                 return Date().timeIntervalSince(last) > TimeInterval(interval * 3600)
             }
@@ -718,9 +718,8 @@ struct FetchError: Error {
     private func refreshSubscriptionAsync(_ id: UUID) async {
         // Спиннер снимается на любом пути выхода, включая ошибки и удаление
         // подписки во время загрузки
-        defer { refreshingSubID = nil }
-        guard let index = subs.firstIndex(where: { $0.id == id }) else { return }
-        let url = subs[index].url
+        defer { if refreshingSubID == id { refreshingSubID = nil } }
+        guard let url = subs.first(where: { $0.id == id })?.url else { return }
         // Подписки без URL («Вручную») не обновляются
         guard !url.isEmpty else { return }
         guard Self.normalizedSubURL(url) != nil else {
@@ -731,54 +730,76 @@ struct FetchError: Error {
         subErrors[id] = nil
         let result = await fetchSubscriptionData(url: url)
         // Подписка могла быть удалена во время загрузки
-        guard let index = subs.firstIndex(where: { $0.id == id }) else { return }
+        guard refreshingSubID == id else { return }
         switch result {
         case .failure(let error):
             // Сеть/таймаут/HTTP-ошибка: список серверов не трогаем
             subErrors[id] = error.message
         case .success(let headers, let data):
             let items = await Self.parseSubscriptionDataAsync(data)
+            guard refreshingSubID == id,
+                  let index = subs.firstIndex(where: { $0.id == id })
+            else { return }
             guard !items.isEmpty else {
                 // Пустой/битый ответ (HTML вместо подписки и т.п.) не затирает список
                 subErrors[id] = "Панель вернула нечитаемый ответ — серверы не изменены"
                 return
             }
             var sub = subs[index]
-            // Сохраняем id серверов, чтобы выбор и пинги пережили обновление.
-            // Проход 1: точное совпадение json; проход 2: по имени. id не переиспользуются.
+            let oldKeys = sub.servers.map { ShareLinkParser.subscriptionConfigKey($0.json) }
+            let newKeys = items.map { ShareLinkParser.subscriptionConfigKey($0.json) }
+            let oldConfigs = oldKeys.map { $0.config }
+            let newConfigs = newKeys.map { $0.config }
+            // Сначала сопоставляем конфиги, затем имена. Не переиспользуем id.
             var usedOldIDs = Set<UUID>()
             var newItems = items
-            // Проход 1: новым серверам с точным совпадением json — с незанятым старым id.
-            // Ограничение: при дублирующемся json у старых серверов oldIDByJSON хранит
-            // только первый id — допустимо; уникальные конфиги переносятся корректно.
-            let oldIDByJSON = Dictionary(
-                sub.servers.map { ($0.json, $0.id) },
-                uniquingKeysWith: { first, _ in first }
-            )
+            var oldByJSON = Dictionary(grouping: sub.servers.indices.reversed()) { oldConfigs[$0] }
             for i in newItems.indices {
-                guard let oldID = oldIDByJSON[newItems[i].json],
-                      !usedOldIDs.contains(oldID) else { continue }
+                let key = newConfigs[i]
+                guard var matches = oldByJSON.removeValue(forKey: key), !matches.isEmpty else { continue }
+                let match = matches.lastIndex { sub.servers[$0].name == newItems[i].name }
+                    ?? matches.index(before: matches.endIndex)
+                let oldID = sub.servers[matches.remove(at: match)].id
+                oldByJSON[key] = matches
                 newItems[i].id = oldID
                 usedOldIDs.insert(oldID)
             }
-            // Проход 2: оставшимся — по имени, тоже без переиспользования id
-            let remainingOld = sub.servers.filter { !usedOldIDs.contains($0.id) }
-            let oldIDByName = Dictionary(
-                remainingOld.map { ($0.name, $0.id) },
-                uniquingKeysWith: { first, _ in first }
-            )
+            let remainingOld = sub.servers.reversed().filter { !usedOldIDs.contains($0.id) }
+            var oldByName = Dictionary(grouping: remainingOld, by: \.name)
             for i in newItems.indices where !usedOldIDs.contains(newItems[i].id) {
-                guard let oldID = oldIDByName[newItems[i].name],
-                      !usedOldIDs.contains(oldID) else { continue }
-                newItems[i].id = oldID
-                usedOldIDs.insert(oldID)
+                guard let old = oldByName[newItems[i].name]?.popLast() else { continue }
+                newItems[i].id = old.id
+                usedOldIDs.insert(old.id)
+            }
+            let oldIndexByID = Dictionary(zip(sub.servers.map(\.id), sub.servers.indices), uniquingKeysWith: { first, _ in first })
+            var changedConfigs: Set<UUID> = []
+            var changed = 0
+            for (i, item) in newItems.enumerated() {
+                guard let j = oldIndexByID[item.id] else { continue }
+                let old = sub.servers[j]
+                let configChanged = oldConfigs[j] != newConfigs[i]
+                if configChanged { changedConfigs.insert(item.id) }
+                if configChanged || newKeys[i].presentation != oldKeys[j].presentation
+                    || item.name != old.name || item.desc != old.desc { changed += 1 }
+            }
+            subChanges[id] = SubscriptionChanges(
+                added: newItems.count - usedOldIDs.count,
+                removed: sub.servers.count - usedOldIDs.count,
+                changed: changed
+            )
+            let runningID = starting ? selectedID : activeServerID
+            let runningAutoSub = starting ? activeSubID : activeAutoSubID
+            if (isConnected || isTransitioning || starting),
+               (runningID == Self.autoServerID && (runningAutoSub == nil || runningAutoSub == id)
+                && oldConfigs != newConfigs || runningID.map(changedConfigs.contains) == true) {
+                pendingSubUpdates[id] = UUID()
             }
             sub.title = headers.title
             sub.info = headers.info
             sub.announce = headers.announce
             sub.checkURL = headers.checkURL
             sub.lastUpdated = Date()
-            sub.updateIntervalHours = headers.updateIntervalHours > 0 ? headers.updateIntervalHours : 24
+            sub.updateIntervalHours = Self.subscriptionIntervalHours(headers.updateIntervalHours)
             sub.trafficUsed = Self.trafficField(headers.trafficUsed)
             sub.trafficTotal = Self.trafficField(headers.trafficTotal)
             sub.expireAt = Self.expireField(headers.trafficExpire)
@@ -810,6 +831,8 @@ struct FetchError: Error {
             refreshingSubID = nil
         }
         subErrors[id] = nil
+        subChanges[id] = nil
+        pendingSubUpdates[id] = nil
         pingGeneration += 1
         for sid in removedIDs {
             pings[sid] = nil
@@ -821,6 +844,22 @@ struct FetchError: Error {
             setActiveSub(subs.first?.id)
         }
         validateSelection()
+    }
+
+    struct SubscriptionChanges {
+        let added: Int
+        let removed: Int
+        let changed: Int
+
+        var title: String {
+            if added + removed + changed == 0 { return "Серверы без изменений" }
+            return "Добавлено \(added) · удалено \(removed) · изменено \(changed)"
+        }
+    }
+
+    func canApplySubscriptionUpdate(_ id: UUID) -> Bool {
+        guard isConnected, !starting, selectedID == activeServerID, pendingSubUpdates[id] != nil else { return false }
+        return isAutoSelected ? activeAutoSubID == nil || activeAutoSubID == id : selectedServer?.subID == id
     }
 
     /// Выбор «Авто» валиден, пока есть серверы; реальный сервер — пока он существует.
@@ -900,6 +939,10 @@ struct FetchError: Error {
         return "Ошибка загрузки: \(error.localizedDescription)"
     }
 
+    private static func subscriptionIntervalHours(_ hours: Int) -> Int {
+        hours > 0 ? min(hours, 365 * 24) : 24
+    }
+
     /// Заголовки profile-title / subscription-userinfo / announce /
     /// profile-update-interval из ответа сервера подписок
     private static func parseSubscriptionHeaders(_ response: HTTPURLResponse?) -> SubscriptionHeaders {
@@ -942,11 +985,12 @@ struct FetchError: Error {
             params[key] = value
         }
         guard params["upload"] != nil || params["download"] != nil else { return nil }
-        let upload = params["upload"].flatMap { Int64($0) } ?? 0
-        let download = params["download"].flatMap { Int64($0) } ?? 0
+        let upload = max(0, params["upload"].flatMap { Int64($0) } ?? 0)
+        let download = max(0, params["download"].flatMap { Int64($0) } ?? 0)
         let total = params["total"].flatMap { Int64($0) } ?? 0
         let expire = params["expire"].flatMap { Int64($0) } ?? 0
-        return (upload + download, total, expire)
+        let (used, overflow) = upload.addingReportingOverflow(download)
+        return (overflow ? Int64.max : used, total, expire)
     }
 
     /// 0 из заголовка = поле не задано -> nil (omitempty-семантика модели)
@@ -1009,23 +1053,12 @@ struct FetchError: Error {
     }
 
     static func userInfoLine(_ raw: String?) -> String {
-        guard let raw else { return "" }
-        var params: [String: String] = [:]
-        for part in raw.split(separator: ";") {
-            guard let eq = part.firstIndex(of: "=") else { continue }
-            let key = String(part[part.startIndex..<eq]).trimmingCharacters(in: .whitespaces)
-            let value = String(part[part.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            params[key] = value
-        }
-        guard params["download"] != nil || params["upload"] != nil else { return "" }
-        let used = (params["download"].flatMap { Int64($0) } ?? 0)
-            + (params["upload"].flatMap { Int64($0) } ?? 0)
+        guard let (used, total, expire) = userInfoNumbers(raw) else { return "" }
         let usedGB = Double(used) / 1_073_741_824
-        let total = params["total"].flatMap { Int64($0) } ?? 0
         var line = total > 0
             ? String(format: "%.1f ГБ из %.0f ГБ", usedGB, Double(total) / 1_073_741_824)
             : String(format: "%.1f ГБ использовано · безлимит", usedGB)
-        if let expire = params["expire"].flatMap({ Int64($0) }), expire > 0 {
+        if expire > 0 {
             let df = DateFormatter()
             df.dateFormat = "dd.MM.yyyy"
             line += " · до " + df.string(from: Date(timeIntervalSince1970: Double(expire)))
@@ -1150,34 +1183,44 @@ struct FetchError: Error {
         return items
     }
 
-    /// Из каждого конфига берёт первый outbound с protocol != "freedom"/"blackhole"
-    /// и перезаписывает tag на "BALANCE-<порядковый номер>".
-    /// Outbound'ы адаптеров (naive/mieru/awg/openflux) сюда не попадают — их дописывает
-    /// ядро в startAutoTunnel (BALANCE-A*); s3 (fedarisha) отфильтрован выше
-    /// (buildAutoConfig) — в балансир не попадает.
-    private static func collectBalancerOutbounds(from configs: [[String: Any]]) -> [[String: Any]] {
-        var result: [[String: Any]] = []
-        for config in configs {
-            guard let outbounds = config["outbounds"] as? [[String: Any]] else { continue }
-            guard let outbound = outbounds.first(where: {
-                let proto = $0["protocol"] as? String ?? ""
-                return proto != "freedom" && proto != "blackhole"
-            }) else { continue }
-            var copy = outbound
-            copy["tag"] = "BALANCE-\(result.count + 1)"
-            result.append(copy)
+    struct AutoCandidate: Identifiable {
+        let server: ServerItem
+        let kind: Kind
+        var id: UUID { server.id }
+
+        enum Kind {
+            case adapter(String, [String: Any])
+            case xray([String: Any], [String: Any]?)
+            case excluded(String)
         }
-        return result
+
+        var exclusion: String? {
+            switch kind {
+            case .excluded(let reason): return reason
+            case .xray(_, .none): return "Нет прокси в конфиге"
+            default: return nil
+            }
+        }
     }
 
-    /// Тип-обёртка конфига сервера: "naive"/"mieru"/"awg"/"openflux" по первому
-    /// совпадению ключа, nil — обычный Xray-конфиг.
-    private static func wrapperType(of configJSON: String) -> String? {
-        if configJSON.contains("\"naive\"") { return "naive" }
-        if configJSON.contains("\"mieru\"") { return "mieru" }
-        if configJSON.contains("\"awg\"") { return "awg" }
-        if configJSON.contains("\"openflux\"") { return "openflux" }
-        return nil
+    var autoCandidates: [AutoCandidate] {
+        var seenWrappers: Set<String> = []
+        return activeServers.map { server in
+            let kind: AutoCandidate.Kind
+            if let root = (try? JSONSerialization.jsonObject(with: Data(server.configJSON.utf8))) as? [String: Any] {
+                if ShareLinkParser.fedarishaOutbound(of: root) != nil {
+                    kind = .excluded("Проверки S3 могут быть платными")
+                } else if let type = ShareLinkParser.wrapperType(in: root), let section = root[type] as? [String: Any] {
+                    kind = seenWrappers.insert(type).inserted
+                        ? .adapter(type, section) : .excluded("В «Авто» участвует один сервер этого протокола")
+                } else {
+                    kind = .xray(root, ShareLinkParser.firstProxyOutbound(in: root))
+                }
+            } else {
+                kind = .excluded("Некорректный JSON")
+            }
+            return AutoCandidate(server: server, kind: kind)
+        }
     }
 
     /// Авто-конфиг: база — JSON первого Xray-сервера (если Xray-серверов нет,
@@ -1194,23 +1237,32 @@ struct FetchError: Error {
     /// S3-серверы (fedarisha) не участвуют: observatory балансира пингует
     /// каждый outbound — это платные S3-запросы (см. isFedarishaConfig).
     /// Любая ошибка парсинга/сборки -> nil; nil и при пустом наборе серверов.
-    func buildAutoConfig() -> (xray: String, adapters: [[String: Any]], cookieServerIDs: [UUID])? {
-        guard !activeServers.isEmpty else { return nil }
+    func buildAutoConfig() -> (xray: String, adapters: [[String: Any]], cookieServerIDs: [UUID], openFluxServerID: UUID?)? {
+        let candidates = autoCandidates
 
         // Обёртки: первый сервер каждого типа (адаптеры синглтоны), секция
         // config — вложенный объект {"naive":{...}} обёртки сервера;
         // openflux — сюда же вливаются pending-cookies этого сервера
         var adapters: [[String: Any]] = []
         var cookieServerIDs: [UUID] = []
-        var seenWrapperTypes: Set<String> = []
-        for item in activeServers {
-            guard let type = Self.wrapperType(of: item.configJSON),
-                  !seenWrapperTypes.contains(type),
-                  let data = item.configJSON.data(using: .utf8),
-                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  var section = root[type] as? [String: Any]
-            else { continue }
-            seenWrapperTypes.insert(type)
+        var openFluxServerID: UUID?
+        var xrayBase: [String: Any]?
+        var balanceOutbounds: [[String: Any]] = []
+        for candidate in candidates {
+            if case let .xray(root, outbound) = candidate.kind {
+                if var outbound {
+                    if xrayBase == nil { xrayBase = root }
+                    outbound["tag"] = "BALANCE-\(balanceOutbounds.count + 1)"
+                    balanceOutbounds.append(outbound)
+                }
+                continue
+            }
+            guard case .adapter(let type, var section) = candidate.kind else { continue }
+            let item = candidate.server
+            if type == "openflux" {
+                openFluxServerID = item.id
+                section["profileID"] = item.id.uuidString
+            }
             if type == "openflux", let pending = OpenFluxPendingCookies.load(serverID: item.id) {
                 var cookies = section["cookies"] as? [String: String] ?? [:]
                 cookies[pending.carrier] = pending.cookie
@@ -1220,24 +1272,11 @@ struct FetchError: Error {
             adapters.append(["type": type, "config": section])
         }
 
-        // Xray-серверы — конфиги без типа-обёртки; s3 (fedarisha) исключён
-        // (isFedarishaConfig): каждая проверка observatory — платные операции S3
-        let xrayServers = activeServers.filter {
-            Self.wrapperType(of: $0.configJSON) == nil
-                && !ShareLinkParser.isFedarishaConfig($0.configJSON)
-        }
-        let configs: [[String: Any]] = xrayServers.compactMap { item in
-            guard let data = item.configJSON.data(using: .utf8) else { return nil }
-            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        }
-        let balanceOutbounds = Self.collectBalancerOutbounds(from: configs)
         if balanceOutbounds.isEmpty && adapters.isEmpty { return nil }
 
         var base: [String: Any]
-        if let first = xrayServers.first,
-           let baseData = first.configJSON.data(using: .utf8),
-           let parsed = (try? JSONSerialization.jsonObject(with: baseData)) as? [String: Any] {
-            base = parsed
+        if let xrayBase {
+            base = xrayBase
         } else {
             // только обёртки: синтетическая база (tun обязателен — prepareConfig
             // привязывает правила маршрутизации к тегу tun-инбаунда)
@@ -1266,8 +1305,8 @@ struct FetchError: Error {
         var rest: [[String: Any]] = []
         if let outbounds = base["outbounds"] as? [[String: Any]] {
             for outbound in outbounds {
-                let proto = outbound["protocol"] as? String ?? ""
-                if proto == "freedom" || proto == "blackhole" {
+                let proto = ShareLinkParser.outboundProtocol(outbound)
+                if ["direct", "freedom", "block", "blackhole"].contains(proto) {
                     rest.append(outbound)
                 } else if let tag = outbound["tag"] as? String {
                     removedTags.insert(tag)
@@ -1281,7 +1320,7 @@ struct FetchError: Error {
         var usedTags: Set<String> = Set(rest.compactMap { $0["tag"] as? String })
         for i in rest.indices {
             guard let tag = rest[i]["tag"] as? String, tag.hasPrefix("BALANCE") else { continue }
-            let canonical = (rest[i]["protocol"] as? String) == "blackhole" ? "block" : "direct"
+            let canonical = ["block", "blackhole"].contains(ShareLinkParser.outboundProtocol(rest[i])) ? "block" : "direct"
             var newName = canonical
             var n = 2
             while usedTags.contains(newName) {
@@ -1379,7 +1418,7 @@ struct FetchError: Error {
         guard let data = try? JSONSerialization.data(withJSONObject: base),
               let json = String(data: data, encoding: .utf8)
         else { return nil }
-        return (json, adapters, cookieServerIDs)
+        return (json, adapters, cookieServerIDs, openFluxServerID)
     }
 
     /// Сброс результатов пинга: id серверов после обновления подписки могут смениться
@@ -1408,7 +1447,7 @@ struct FetchError: Error {
             // Выбор расходится с реально работающим конфигом: при живом
             // туннеле переподключаемся сами (starting-защита внутри reconnect);
             // во время перехода — дождёмся события статуса в refresh()
-            pendingReconnect = id != activeServerID
+            pendingReconnect = id != activeServerID || (isAutoSelected && activeSubID != activeAutoSubID)
             if pendingReconnect, isConnected {
                 reconnect()
             }
@@ -1423,6 +1462,7 @@ struct FetchError: Error {
     /// Сделать подписку активной (Home / ServerPickerView) и сохранить выбор;
     /// если выбранный сервер не принадлежит ей — берём первый сервер этой подписки
     func setActiveSub(_ id: UUID?) {
+        let changed = activeSubID != id
         activeSubID = id
         if let id {
             UserDefaults.standard.set(id.uuidString, forKey: "activeSubID")
@@ -1430,7 +1470,7 @@ struct FetchError: Error {
             UserDefaults.standard.removeObject(forKey: "activeSubID")
         }
         guard let id, let sub = subs.first(where: { $0.id == id }) else { return }
-        if selectedID == nil
+        if sub.servers.isEmpty || selectedID == nil
             || (selectedID != Self.autoServerID
                 && !sub.servers.contains(where: { $0.id == selectedID }))
         {
@@ -1438,6 +1478,9 @@ struct FetchError: Error {
         }
         // Пустая активная подписка: выбор «Авто» сбрасывается (autoServer == nil)
         validateSelection()
+        if changed, isAutoSelected {
+            setSelected(Self.autoServerID)
+        }
     }
 
     /// Свёрнуть/развернуть секцию подписки (ServersView)
@@ -1723,19 +1766,21 @@ struct FetchError: Error {
     /// TCPing: RTT до TCP-порта (мс), без ядра. Таймаут 4 с.
     /// NWConnection живёт на одной очереди; continuation resume'ится один раз.
     nonisolated private static func tcpPing(address: String, port: Int) async -> (Int, String?) {
-        await withCheckedContinuation { continuation in
+        guard let rawPort = UInt16(exactly: port), rawPort > 0,
+              let endpointPort = NWEndpoint.Port(rawValue: rawPort)
+        else { return (-1, "TCPing: некорректный порт") }
+        return await withCheckedContinuation { continuation in
             let state = TcpPingState()
             state.continuation = continuation
-            let queue = DispatchQueue.global(qos: .userInitiated)
+            let queue = DispatchQueue(label: "ru.gerrockz.kagi.tcpPing", qos: .userInitiated)
             queue.async {
                 let connection = NWConnection(
                     host: NWEndpoint.Host(address),
-                    port: NWEndpoint.Port(rawValue: UInt16(port))!,
+                    port: endpointPort,
                     using: .tcp
                 )
                 // NWConnection non-Sendable: замыкания-обработчики живут на той же очереди
                 let box = UnsafeBox(value: connection)
-                connection.start(queue: queue)
                 connection.stateUpdateHandler = { connState in
                     switch connState {
                     case .ready:
@@ -1746,6 +1791,7 @@ struct FetchError: Error {
                         break
                     }
                 }
+                connection.start(queue: queue)
                 queue.asyncAfter(deadline: .now() + 4) {
                     Self.finishTcpPing(state: state, ms: -1, connection: box.value)
                 }
@@ -1792,7 +1838,11 @@ struct FetchError: Error {
             pendingReconnect = false
             restartAfterStop = false
             activeServerID = nil
-            UserDefaults.standard.removeObject(forKey: "activeServerID")
+            activeOpenFluxServerID = nil
+            activeAutoSubID = nil
+            for key in ["activeServerID", "activeOpenFluxServerID", "activeAutoSubID"] {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
             stopTunnel()
         } else {
             start()
@@ -1819,7 +1869,7 @@ struct FetchError: Error {
     /// армим автоперезапуск и останавливаем, иначе просто стартуем
     func reconnect() {
         if starting { return }
-        if isConnected {
+        if isConnected || vpnStatus == .reasserting {
             restartAfterStop = true
             stopTunnel()
         } else {
@@ -1855,7 +1905,11 @@ struct FetchError: Error {
         editedDuringStart = false
         // До успеха активного конфига нет
         activeServerID = nil
-        UserDefaults.standard.removeObject(forKey: "activeServerID")
+        activeOpenFluxServerID = nil
+        activeAutoSubID = nil
+        for key in ["activeServerID", "activeOpenFluxServerID", "activeAutoSubID"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
         var config: String
         let name: String
         // payload авто-туннеля с адаптерами: его Xray-часть подготовлена
@@ -1865,6 +1919,12 @@ struct FetchError: Error {
         // Серверы, чьи pending-cookies OpenFlux влиты в конфиг: после
         // успешного старта сохранённое удаляем (сид уже в расширении)
         var pendingCookieServerIDs: [UUID] = []
+        let autoSubID = isAutoSelected ? activeSubID : nil
+        let applyingSubID = isAutoSelected ? autoSubID : selectedServer?.subID
+        let applyingSubUpdates = pendingSubUpdates.filter { applyingSubID == nil || $0.key == applyingSubID }
+        let wrapperType: String?
+        let openFluxServerID: UUID?
+        var wrapperNeedsGeoData = false
         if isAutoSelected {
             // Активная подписка только из s3: авто честно отказывается, а не
             // собирает пустой конфиг (s3 не участвует в автовыборе — платные
@@ -1879,6 +1939,8 @@ struct FetchError: Error {
                 return
             }
             name = "Авто"
+            wrapperType = nil
+            openFluxServerID = auto.openFluxServerID
             pendingCookieServerIDs = auto.cookieServerIDs
             if auto.adapters.isEmpty {
                 // авто без обёрток — обычная строка Xray-конфига
@@ -1912,11 +1974,15 @@ struct FetchError: Error {
             }
             config = server.configJSON
             name = server.name
+            let root = (try? JSONSerialization.jsonObject(with: Data(config.utf8))) as? [String: Any]
+            wrapperType = root.flatMap { ShareLinkParser.wrapperType(in: $0) }
+            openFluxServerID = wrapperType == "openflux" ? server.id : nil
             // Pending-cookies OpenFlux: обёртка получает поле "cookies"
             // (собраны в WebView, когда туннель был недоступен)
-            if let pending = OpenFluxPendingCookies.load(serverID: server.id) {
-                config = Self.injectOpenFluxCookies(config, pending: pending)
-                pendingCookieServerIDs = [server.id]
+            if let openFluxServerID {
+                let pending = OpenFluxPendingCookies.load(serverID: openFluxServerID)
+                config = Self.bindOpenFluxProfile(config, serverID: openFluxServerID, pending: pending)
+                if pending != nil { pendingCookieServerIDs = [server.id] }
             }
         }
         // Режимы с гео-правилами (RU-режимы, globalProxy+splitDNS) требуют геобаз в App Group
@@ -1926,20 +1992,31 @@ struct FetchError: Error {
             return
         }
         // «Свой сервер» DNS: пустой адрес даст глухую ошибку резолвинга в ядре — ловим до запуска
-        if routingDNS.remoteDNSPreset == "custom",
+        if routingDNS.mode != "panel", routingDNS.remoteDNSPreset == "custom",
            routingDNS.customDNSAddress.trimmingCharacters(in: .whitespaces).isEmpty {
             errorText = "Укажите адрес DNS-сервера"
             return
         }
-        // Маршрутизация/DNS: трансформируем конфиг ядром (prepareXrayConfig).
-        // Профили-обёртки ({"naive":{...}} / {"mieru":{...}} / {"awg":{...}} /
-        // {"openflux":{...}}) не трогаем: ядро само построит Xray-конфиг из
-        // обёртки (startNaiveTunnel / startMieruTunnel / startAwgTunnel /
-        // startOpenFluxTunnel внутри туннеля).
-        // Payload авто-туннеля тоже не трогаем: его Xray-часть уже
-        // подготовлена до упаковки (см. выше).
-        if !isAutoPayload && !config.contains("\"naive\"") && !config.contains("\"mieru\"")
-            && !config.contains("\"awg\"") && !config.contains("\"openflux\"") {
+        // У обёрток Xray-конфиг строится после запуска локального SOCKS.
+        if !isAutoPayload, wrapperType != nil {
+            if routingDNS.mode != "panel" || !routingDNS.customRules.isEmpty {
+                guard let data = config.data(using: .utf8),
+                      var wrapper = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                else {
+                    errorText = "Некорректная конфигурация сервера"
+                    return
+                }
+                wrapper["kagiRouting"] = Self.routingOptions(routingDNS, isAuto: false)
+                guard let prepared = try? JSONSerialization.data(withJSONObject: wrapper),
+                      let json = String(data: prepared, encoding: .utf8)
+                else {
+                    errorText = "Не удалось подготовить конфиг маршрутизации"
+                    return
+                }
+                config = json
+                wrapperNeedsGeoData = routingDNS.needsGeoData
+            }
+        } else if !isAutoPayload {
             let prepared = Self.prepareConfig(config, routingDNS: routingDNS, isAuto: isAutoSelected)
             if let err = prepared.error {
                 errorText = err
@@ -1960,6 +2037,9 @@ struct FetchError: Error {
             "config": config,
             "diagToken": TunnelLogStore.diagToken,
             "blockIPv6": !routingDNS.ipv6Enabled,
+            "geoAutoUpdate": routingDNS.geoAutoUpdate,
+            "geoUpdateIntervalDays": routingDNS.geoUpdateIntervalDays,
+            "wrapperNeedsGeoData": wrapperNeedsGeoData,
         ]
         mgr.protocolConfiguration = proto
         mgr.localizedDescription = "Kagi"
@@ -1992,11 +2072,14 @@ struct FetchError: Error {
                             self.errorText = nil
                             self.restartAfterStop = false
                             self.activeServerID = serverID
-                            if let serverID {
-                                UserDefaults.standard.set(serverID.uuidString, forKey: "activeServerID")
-                            } else {
-                                UserDefaults.standard.removeObject(forKey: "activeServerID")
+                            self.activeOpenFluxServerID = openFluxServerID
+                            self.activeAutoSubID = autoSubID
+                            for (id, revision) in applyingSubUpdates where self.pendingSubUpdates[id] == revision {
+                                self.pendingSubUpdates[id] = nil
                             }
+                            UserDefaults.standard.set(serverID?.uuidString, forKey: "activeServerID")
+                            UserDefaults.standard.set(openFluxServerID?.uuidString, forKey: "activeOpenFluxServerID")
+                            UserDefaults.standard.set(autoSubID?.uuidString, forKey: "activeAutoSubID")
                             // Cookies засеяны в cookie-store расширения при
                             // старте адаптера — дубли при повторном старте
                             // не страшны, сохранённое убираем
@@ -2010,6 +2093,7 @@ struct FetchError: Error {
                             // (editedDuringStart). refresh() по connected
                             // сам переподключит к актуальному конфигу
                             self.pendingReconnect = self.selectedID != serverID
+                                || (self.isAutoSelected && self.activeSubID != autoSubID)
                                 || self.editedDuringStart
                             self.manager = box.value
                             self.refresh()
@@ -2025,17 +2109,21 @@ struct FetchError: Error {
 
     /// Влить pending-cookies в обёртку {"openflux":{…}} как поле
     /// "cookies": {"<carrier>":"<строка>"}; при ошибке — исходный конфиг
-    private static func injectOpenFluxCookies(
+    private static func bindOpenFluxProfile(
         _ configJSON: String,
-        pending: (carrier: String, cookie: String)
+        serverID: UUID,
+        pending: (carrier: String, cookie: String)?
     ) -> String {
         guard let data = configJSON.data(using: .utf8),
               var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               var openflux = root["openflux"] as? [String: Any]
         else { return configJSON }
-        var cookies = openflux["cookies"] as? [String: String] ?? [:]
-        cookies[pending.carrier] = pending.cookie
-        openflux["cookies"] = cookies
+        openflux["profileID"] = serverID.uuidString
+        if let pending {
+            var cookies = openflux["cookies"] as? [String: String] ?? [:]
+            cookies[pending.carrier] = pending.cookie
+            openflux["cookies"] = cookies
+        }
         root["openflux"] = openflux
         guard let out = try? JSONSerialization.data(withJSONObject: root),
               let json = String(data: out, encoding: .utf8)
@@ -2045,16 +2133,21 @@ struct FetchError: Error {
 
     /// Маршрутизация/DNS: применяет prepareXrayConfig к собранному конфигу.
     /// Возвращает (config, error): при ошибке config — исходный, error — текст.
+    private static func routingOptions(_ routingDNS: RoutingDNSSettings, isAuto: Bool) -> [String: Any] {
+        var options: [String: Any] = ["mode": routingDNS.mode]
+        if isAuto { options["proxyBalancerTag"] = "balance" }
+        options["customRules"] = routingDNS.customRules.map(\.config)
+        options["managedDNS"] = ["preset": routingDNS.remoteDNSPreset, "customAddress": routingDNS.customDNSAddress, "split": routingDNS.splitDNS]
+        return options
+    }
+
     private static func prepareConfig(
         _ config: String,
         routingDNS: RoutingDNSSettings,
         isAuto: Bool
     ) -> (config: String, error: String?) {
-        guard routingDNS.mode != "panel" else { return (config, nil) }
-        var options: [String: Any] = ["mode": routingDNS.mode]
-        if isAuto { options["proxyBalancerTag"] = "balance" }
-        options["managedDNS"] = ["preset": routingDNS.remoteDNSPreset, "customAddress": routingDNS.customDNSAddress, "split": routingDNS.splitDNS]
-        guard let data = try? JSONSerialization.data(withJSONObject: options),
+        guard routingDNS.mode != "panel" || !routingDNS.customRules.isEmpty else { return (config, nil) }
+        guard let data = try? JSONSerialization.data(withJSONObject: routingOptions(routingDNS, isAuto: isAuto)),
               let optionsJSON = String(data: data, encoding: .utf8)
         else { return (config, "Не удалось подготовить конфиг маршрутизации") }
 
@@ -2280,12 +2373,14 @@ struct RootView: View {
         guard let action = quickActions.consume() else { return }
         Task {
             switch action {
-            case .toggleVPN:
+            case .connectVPN, .disconnectVPN:
                 vm.selectedTab = 0
                 // На холодном старте manager ещё nil: ждём первичный
                 // loadManager(), иначе stopTunnel молча выйдет по guard
                 await vm.awaitManagerLoaded()
-                vm.toggle()
+                vm.refresh()
+                let canStop = vm.isConnected || vm.isTransitioning
+                if (action == .disconnectVPN) == canStop { vm.toggle() }
             case .reconnect:
                 vm.selectedTab = 0
                 await vm.awaitManagerLoaded()
@@ -2521,7 +2616,9 @@ struct MetricCard<Content: View>: View {
 struct HomeView: View {
     @EnvironmentObject private var vm: VM
     @EnvironmentObject private var theme: ThemeSettings
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var traffic = TrafficStatsModel()
+    @State private var sessionEvents: [TunnelSessionEvent] = []
 
     private var ringColor: Color {
         if vm.isConnected { return theme.ringColor }
@@ -2562,6 +2659,16 @@ struct HomeView: View {
             .onAppear { syncTraffic() }
             .onDisappear { traffic.stop() }
             .onChange(of: vm.vpnStatus) { _, _ in syncTraffic() }
+            .task(id: scenePhase == .active ? vm.vpnStatus : nil) {
+                guard scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    if let events = await TunnelLogStore.sessionEvents(allowHTTP: vm.isConnected), !Task.isCancelled {
+                        sessionEvents = Array(events.suffix(TunnelSessionEvent.limit))
+                    }
+                    guard vm.isConnected || vm.isTransitioning else { break }
+                    try? await Task.sleep(for: .seconds(4))
+                }
+            }
         }
     }
 
@@ -2602,6 +2709,17 @@ struct HomeView: View {
                             : .default,
                         value: vm.isTransitioning
                     )
+                if vm.isConnected || vm.isTransitioning {
+                    ForEach(sessionEvents.indices, id: \.self) { index in
+                        let event = sessionEvents[index]
+                        Circle()
+                            .fill(event.kind == .networkLost ? Color.orange : ringColor)
+                            .frame(width: 5, height: 5)
+                            .offset(y: -104)
+                            .rotationEffect(.degrees(Double(index) * 8 + 4))
+                            .accessibilityHidden(true)
+                    }
+                }
                 VStack(spacing: 6) {
                     Image(systemName: "power")
                         .font(.system(size: 44, weight: .medium))
@@ -2637,30 +2755,47 @@ struct HomeView: View {
     }
 
     private var sessionCard: some View {
-        MetricCard(title: "Сессия", icon: "clock") {
-            VStack(alignment: .leading, spacing: 4) {
-                if vm.isConnected, let since = vm.connectedAt {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(Theme.sessionDuration(context.date.timeIntervalSince(since)))
-                            .font(.system(.title3, design: .monospaced).weight(.semibold))
-                            .monospacedDigit()
-                    }
-                } else {
-                    Text("—")
-                        .font(.title3.weight(.semibold))
+        NavigationLink {
+            List {
+                if sessionEvents.isEmpty {
+                    Text("Событий пока нет")
                         .foregroundStyle(.secondary)
                 }
-                if let up = traffic.sessionUplink, let down = traffic.sessionDownlink {
-                    Text("↑ \(Theme.bytesText(Int64(up))) · ↓ \(Theme.bytesText(Int64(down)))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Трафик считается при подключении")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                ForEach(sessionEvents.reversed()) { event in
+                    LabeledContent(event.sessionTitle) {
+                        Text(event.time, style: .time)
+                    }
+                }
+            }
+            .navigationTitle("История сессии")
+        } label: {
+            MetricCard(title: "Сессия", icon: "clock") {
+                VStack(alignment: .leading, spacing: 4) {
+                    if vm.isConnected, let since = vm.connectedAt {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(Theme.sessionDuration(context.date.timeIntervalSince(since)))
+                                .font(.system(.title3, design: .monospaced).weight(.semibold))
+                                .monospacedDigit()
+                        }
+                    } else {
+                        Text("—")
+                            .font(.system(.title3, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let up = traffic.sessionUplink, let down = traffic.sessionDownlink {
+                        Text("↑ \(Theme.bytesText(Int64(up))) · ↓ \(Theme.bytesText(Int64(down)))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Трафик считается при подключении")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
             }
         }
+        .buttonStyle(.plain)
+        .accessibilityHint("Открывает историю сессии")
     }
 
     private var serverCard: some View {
@@ -2803,6 +2938,33 @@ struct HomeView: View {
 
 }
 
+private extension TunnelSessionEvent {
+    var sessionTitle: String {
+        switch kind {
+        case .started: return "Туннель запущен"
+        case .stopped: return "Туннель остановлен"
+        case .networkLost: return "Сеть недоступна"
+        case .networkChanged:
+            guard let from, let to, from != to else { return "Сеть изменилась" }
+            return "\(from.title) → \(to.title)"
+        case .recovered:
+            return seconds.map { "Туннель восстановлен за \($0) с" } ?? "Туннель восстановлен"
+        }
+    }
+}
+
+private extension TunnelSessionEvent.Link {
+    var title: String {
+        switch self {
+        case .wifi: return "Wi-Fi"
+        case .cellular: return "Сотовая сеть"
+        case .ethernet: return "Ethernet"
+        case .other: return "Другая сеть"
+        case .offline: return "Нет сети"
+        }
+    }
+}
+
 // MARK: - Выбор сервера
 
 struct ServerPickerView: View {
@@ -2844,6 +3006,9 @@ struct ServerPickerView: View {
                                         .foregroundStyle(theme.accentColor)
                                 }
                             }
+                        }
+                        NavigationLink("Кто в «Авто»?") {
+                            AutoCompositionView()
                         }
                     }
                 }
@@ -2967,6 +3132,44 @@ struct ServerPickerView: View {
         }
         fields.name = item.name
         s3Edit = S3EditTarget(server: item, fields: fields)
+    }
+}
+
+private struct AutoCompositionView: View {
+    @EnvironmentObject private var vm: VM
+
+    var body: some View {
+        let candidates = vm.autoCandidates
+        let included = candidates.filter { $0.exclusion == nil }
+        let excluded = candidates.filter { $0.exclusion != nil }
+        List {
+            Section {
+                if included.isEmpty {
+                    Text("В этой подписке нет серверов для автовыбора")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(included) { candidate in
+                    Text(candidate.server.name)
+                }
+            } header: {
+                Text("Участвуют · \(included.count)")
+            } footer: {
+                Text("Состав при следующем подключении")
+            }
+            if !excluded.isEmpty {
+                Section("Исключены · \(excluded.count)") {
+                    ForEach(excluded) { candidate in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(candidate.server.name)
+                            Text(candidate.exclusion ?? "")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Состав «Авто»")
     }
 }
 
@@ -3200,26 +3403,34 @@ struct ServersView: View {
     /// List-строка активирует сразу все кнопки при тапе в любое место.
     private func subscriptionHeaderCard(_ sub: Subscription, collapsed: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 10) {
-                Button {
-                    vm.toggleCollapsed(sub.id)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(sub.title.isEmpty ? hostOf(sub.url) : sub.title)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                    }
-                    .padding(.vertical, 4)
+            Button {
+                vm.toggleCollapsed(sub.id)
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text(sub.title.isEmpty ? hostOf(sub.url) : sub.title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.borderless)
-                Spacer()
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityValue(collapsed ? Text("Свёрнута") : Text("Развёрнута"))
+
+            HStack(spacing: 10) {
                 // Диагностика описаний: N = серверы с непустым desc
                 Text("\(sub.servers.isEmpty ? "" : serverCountText(sub.servers.count)) · ⓘ \(sub.servers.filter { !($0.desc ?? "").isEmpty }.count)")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
                 Button {
                     vm.setActiveSub(sub.id)
                 } label: {
@@ -3228,37 +3439,41 @@ struct ServersView: View {
                         .font(.caption)
                         .foregroundStyle(vm.activeSubID == sub.id
                             ? theme.accentColor : .secondary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Активная подписка")
+                .accessibilityAddTraits(vm.activeSubID == sub.id ? .isSelected : [])
                 if !sub.url.isEmpty {
                     Button {
                         vm.refreshSubscription(sub.id)
                     } label: {
-                        if vm.refreshingSubID == sub.id {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .frame(width: 32, height: 32)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .frame(width: 32, height: 32)
-                                .contentShape(Rectangle())
+                        Group {
+                            if vm.refreshingSubID == sub.id {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
                         }
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .disabled(vm.refreshingSubID != nil)
+                    .accessibilityLabel("Обновить подписку")
                 }
                 Button {
                     pendingDeleteSub = sub
                 } label: {
                     Image(systemName: "trash")
                         .foregroundStyle(.red)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("Удалить подписку")
             }
             if sub.servers.isEmpty {
                 Text("Нет серверов — обновите подписку")
@@ -3289,6 +3504,19 @@ struct ServersView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
                     .lineLimit(2)
+            } else if let changes = vm.subChanges[sub.id] {
+                Text(changes.title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if vm.canApplySubscriptionUpdate(sub.id) {
+                Text("Новые настройки вступят в силу при следующем подключении")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Переподключить сейчас") {
+                    vm.reconnect()
+                }
+                .buttonStyle(.borderless)
             }
         }
         .padding(8)
@@ -4138,6 +4366,12 @@ struct SettingsView: View {
                         .cardRow()
                     hint("Применяется при следующем подключении")
                         .cardRow()
+                    NavigationLink {
+                        CustomRoutingRulesView()
+                    } label: {
+                        Label("Свои правила (\(vm.routingDNS.customRules.count))", systemImage: "list.bullet")
+                    }
+                    .cardRow()
                     settingRow("network") {
                         Toggle("IPv6", isOn: $vm.routingDNS.ipv6Enabled)
                     }
