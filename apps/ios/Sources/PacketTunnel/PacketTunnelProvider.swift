@@ -203,13 +203,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             return
         }
-        guard previousPath != path else { return }
-
         let from = Self.linkType(previousPath)
         let to = Self.linkType(path)
-        if from != .offline || to != .offline {
-            recordEvent(TunnelSessionEvent(to == .offline ? .networkLost : .networkChanged, from: from, to: to))
-        }
+        // shortcut: сети одного типа считаем одним подключением, пока нет надёжного признака смены интерфейса.
+        guard from != to else { return }
+        recordEvent(TunnelSessionEvent(to == .offline ? .networkLost : .networkChanged, from: from, to: to))
         if recoveryStartedAt == nil { recoveryStartedAt = .now() }
 
         // Запоминаем и короткие провалы сети, откладываем только сам перезапуск.
