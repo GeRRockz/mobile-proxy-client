@@ -88,11 +88,20 @@ type Balancer struct {
 	ohm         outbound.Manager
 	fallbackTag string
 
-	override override
+	override   override
+	lastPickMu sync.Mutex
+	lastPicked string
 }
 
 // PickOutbound picks the tag of a outbound
-func (b *Balancer) PickOutbound() (string, error) {
+func (b *Balancer) PickOutbound() (tag string, err error) {
+	defer func() {
+		if err == nil && tag != "" {
+			b.lastPickMu.Lock()
+			b.lastPicked = tag
+			b.lastPickMu.Unlock()
+		}
+	}()
 	candidates, err := b.SelectOutbounds()
 	if err != nil {
 		if b.fallbackTag != "" {
@@ -101,7 +110,6 @@ func (b *Balancer) PickOutbound() (string, error) {
 		}
 		return "", err
 	}
-	var tag string
 	if o := b.override.Get(); o != "" {
 		tag = o
 	} else {
@@ -132,6 +140,16 @@ func (b *Balancer) SelectOutbounds() ([]string, error) {
 	}
 	tags := hs.Select(b.selectors)
 	return tags, nil
+}
+
+// GetCurrentTarget returns the last tag picked for a route.
+func (r *Router) GetCurrentTarget(tag string) (string, error) {
+	if b, ok := (*r.balancers.Load())[tag]; ok {
+		b.lastPickMu.Lock()
+		defer b.lastPickMu.Unlock()
+		return b.lastPicked, nil
+	}
+	return "", errors.New("cannot find tag")
 }
 
 // GetPrincipleTarget implements routing.BalancerPrincipleTarget

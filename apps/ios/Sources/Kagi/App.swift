@@ -95,6 +95,11 @@ struct FetchError: Error {
     @Published private(set) var activeServerID: UUID?
     @Published private(set) var activeOpenFluxServerID: UUID?
     private var activeAutoSubID: UUID?
+    @Published private var autoPreferences: [UUID: AutoPreferences] = [:] {
+        didSet {
+            UserDefaults.standard.set(try? JSONEncoder().encode(autoPreferences), forKey: "autoPreferences")
+        }
+    }
     /// Армер автоперезапуска: ставится только в reconnect(), ждёт .disconnected
     @Published private var restartAfterStop = false
     @Published var subs: [Subscription] = [] {
@@ -250,6 +255,10 @@ struct FetchError: Error {
         sendHWID = UserDefaults.standard.bool(forKey: "sendHWID")
         subUserAgent = UserDefaults.standard.string(forKey: "subUserAgent") ?? "Happ/1.0"
         routingDNS = RoutingDNSSettings.load()
+        if let data = UserDefaults.standard.data(forKey: "autoPreferences"),
+           let saved = try? JSONDecoder().decode([UUID: AutoPreferences].self, from: data) {
+            autoPreferences = saved
+        }
         let legacyKeys = ["servers", "subURL", "subTitle", "subInfo"]
         var legacyMigrated = false
         if let data = UserDefaults.standard.data(forKey: "subscriptions") {
@@ -833,6 +842,7 @@ struct FetchError: Error {
         subErrors[id] = nil
         subChanges[id] = nil
         pendingSubUpdates[id] = nil
+        autoPreferences[id] = nil
         pingGeneration += 1
         for sid in removedIDs {
             pings[sid] = nil
@@ -859,7 +869,10 @@ struct FetchError: Error {
 
     func canApplySubscriptionUpdate(_ id: UUID) -> Bool {
         guard isConnected, !starting, selectedID == activeServerID, pendingSubUpdates[id] != nil else { return false }
-        return isAutoSelected ? activeAutoSubID == nil || activeAutoSubID == id : selectedServer?.subID == id
+        if isAutoSelected {
+            return (activeAutoSubID == nil || activeAutoSubID == id) && autoCandidates.contains { $0.exclusion == nil }
+        }
+        return selectedServer?.subID == id
     }
 
     /// Выбор «Авто» валиден, пока есть серверы; реальный сервер — пока он существует.
@@ -1183,44 +1196,115 @@ struct FetchError: Error {
         return items
     }
 
+    private struct AutoPreferences: Codable {
+        var excluded: Set<UUID> = []
+        var preferredAdapters: [String: UUID] = [:]
+    }
+
     struct AutoCandidate: Identifiable {
         let server: ServerItem
         let kind: Kind
+        let exclusion: String?
         var id: UUID { server.id }
 
         enum Kind {
             case adapter(String, [String: Any])
-            case xray([String: Any], [String: Any]?)
-            case excluded(String)
+            case xray([String: Any], [String: Any])
+            case unavailable
         }
 
-        var exclusion: String? {
-            switch kind {
-            case .excluded(let reason): return reason
-            case .xray(_, .none): return "Нет прокси в конфиге"
-            default: return nil
-            }
+        var canChangeParticipation: Bool {
+            if case .unavailable = kind { return false }
+            return true
         }
     }
 
     var autoCandidates: [AutoCandidate] {
-        var seenWrappers: Set<String> = []
-        return activeServers.map { server in
-            let kind: AutoCandidate.Kind
-            if let root = (try? JSONSerialization.jsonObject(with: Data(server.configJSON.utf8))) as? [String: Any] {
-                if ShareLinkParser.fedarishaOutbound(of: root) != nil {
-                    kind = .excluded("Проверки S3 могут быть платными")
-                } else if let type = ShareLinkParser.wrapperType(in: root), let section = root[type] as? [String: Any] {
-                    kind = seenWrappers.insert(type).inserted
-                        ? .adapter(type, section) : .excluded("В «Авто» участвует один сервер этого протокола")
-                } else {
-                    kind = .xray(root, ShareLinkParser.firstProxyOutbound(in: root))
-                }
-            } else {
-                kind = .excluded("Некорректный JSON")
+        var selectedAdapters: [String: UUID] = [:]
+        var explicitlySelected: Set<String> = []
+        let candidates = activeServers.map { server -> AutoCandidate in
+            guard let root = (try? JSONSerialization.jsonObject(with: Data(server.configJSON.utf8))) as? [String: Any] else {
+                return AutoCandidate(server: server, kind: .unavailable, exclusion: "Некорректный JSON")
             }
-            return AutoCandidate(server: server, kind: kind)
+            if ShareLinkParser.fedarishaOutbound(of: root) != nil {
+                return AutoCandidate(server: server, kind: .unavailable, exclusion: "Проверки S3 могут быть платными")
+            }
+            let settings = autoPreferences[server.subID]
+            let isExcluded = settings?.excluded.contains(server.id) == true
+            let exclusion = isExcluded ? "Исключён вами" : nil
+            if let type = ShareLinkParser.wrapperType(in: root), let section = root[type] as? [String: Any] {
+                if !isExcluded {
+                    if settings?.preferredAdapters[type] == server.id, explicitlySelected.insert(type).inserted {
+                        selectedAdapters[type] = server.id
+                    } else if selectedAdapters[type] == nil {
+                        selectedAdapters[type] = server.id
+                    }
+                }
+                return AutoCandidate(server: server, kind: .adapter(type, section), exclusion: exclusion)
+            }
+            guard let outbound = ShareLinkParser.firstProxyOutbound(in: root) else {
+                return AutoCandidate(server: server, kind: .unavailable, exclusion: "Нет прокси в конфиге")
+            }
+            return AutoCandidate(server: server, kind: .xray(root, outbound), exclusion: exclusion)
         }
+        return candidates.map { candidate in
+            if candidate.exclusion == nil, case .adapter(let type, _) = candidate.kind,
+               selectedAdapters[type] != candidate.id {
+                return AutoCandidate(server: candidate.server, kind: candidate.kind,
+                                     exclusion: "В «Авто» участвует один сервер этого протокола")
+            }
+            return candidate
+        }
+    }
+
+    func setAutoParticipation(_ candidate: AutoCandidate, enabled: Bool) {
+        guard candidate.canChangeParticipation else { return }
+        let subID = candidate.server.subID
+        var settings = autoPreferences[subID, default: AutoPreferences()]
+        if enabled {
+            settings.excluded.remove(candidate.id)
+            if case .adapter(let type, _) = candidate.kind {
+                settings.preferredAdapters[type] = candidate.id
+            }
+        } else {
+            settings.excluded.insert(candidate.id)
+            if case .adapter(let type, _) = candidate.kind, settings.preferredAdapters[type] == candidate.id {
+                settings.preferredAdapters[type] = nil
+            }
+        }
+        autoPreferences[subID] = settings
+    }
+
+    private var activeAutoHosts: [String: [String: String]] {
+        let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol
+        return proto?.providerConfiguration?["autoHosts"] as? [String: [String: String]] ?? [:]
+    }
+
+    var isShowingActiveAuto: Bool { isConnected && isAutoSelected && activeServerID == Self.autoServerID }
+
+    func activeAutoFlag(for tag: String?) -> String? {
+        guard isShowingActiveAuto, activeAutoSubID == activeSubID, let tag else { return nil }
+        return activeAutoHosts[tag]?["flag"]
+    }
+
+    func hasPendingAutoComposition(_ included: [AutoCandidate]) -> Bool {
+        guard isShowingActiveAuto else { return false }
+        if activeAutoSubID != activeSubID { return true }
+        let activeIDs = Set(activeAutoHosts.values.compactMap { $0["id"] })
+        return activeIDs != Set(included.map { $0.id.uuidString })
+    }
+
+    var canApplyAutoComposition: Bool { isShowingActiveAuto && !starting && !restartAfterStop }
+
+    private func checkAutoComposition(_ candidates: [AutoCandidate]) -> Bool {
+        if candidates.contains(where: { $0.exclusion == nil }) { return true }
+        pendingReconnect = false
+        if !activeServers.isEmpty, activeServers.allSatisfy({ ShareLinkParser.isFedarishaConfig($0.configJSON) }) {
+            errorText = "«Авто» недоступен: в подписке только S3-серверы (Experimental). Выберите сервер вручную"
+        } else {
+            errorText = "«Авто» недоступен: включите сервер в составе «Авто» или выберите его вручную"
+        }
+        return false
     }
 
     /// Авто-конфиг: база — JSON первого Xray-сервера (если Xray-серверов нет,
@@ -1237,8 +1321,7 @@ struct FetchError: Error {
     /// S3-серверы (fedarisha) не участвуют: observatory балансира пингует
     /// каждый outbound — это платные S3-запросы (см. isFedarishaConfig).
     /// Любая ошибка парсинга/сборки -> nil; nil и при пустом наборе серверов.
-    func buildAutoConfig() -> (xray: String, adapters: [[String: Any]], cookieServerIDs: [UUID], openFluxServerID: UUID?)? {
-        let candidates = autoCandidates
+    private func buildAutoConfig(_ candidates: [AutoCandidate]) -> (xray: String, adapters: [[String: Any]], cookieServerIDs: [UUID], openFluxServerID: UUID?, hosts: [String: [String: String]])? {
 
         // Обёртки: первый сервер каждого типа (адаптеры синглтоны), секция
         // config — вложенный объект {"naive":{...}} обёртки сервера;
@@ -1248,17 +1331,21 @@ struct FetchError: Error {
         var openFluxServerID: UUID?
         var xrayBase: [String: Any]?
         var balanceOutbounds: [[String: Any]] = []
-        for candidate in candidates {
-            if case let .xray(root, outbound) = candidate.kind {
-                if var outbound {
-                    if xrayBase == nil { xrayBase = root }
-                    outbound["tag"] = "BALANCE-\(balanceOutbounds.count + 1)"
-                    balanceOutbounds.append(outbound)
-                }
+        var hosts: [String: [String: String]] = [:]
+        for candidate in candidates where candidate.exclusion == nil {
+            let item = candidate.server
+            var host = ["id": item.id.uuidString]
+            host["flag"] = ShareLinkParser.countryFlag(in: item.name)
+            if case let .xray(root, originalOutbound) = candidate.kind {
+                if xrayBase == nil { xrayBase = root }
+                let tag = "BALANCE-\(balanceOutbounds.count + 1)"
+                var outbound = originalOutbound
+                outbound["tag"] = tag
+                balanceOutbounds.append(outbound)
+                hosts[tag] = host
                 continue
             }
             guard case .adapter(let type, var section) = candidate.kind else { continue }
-            let item = candidate.server
             if type == "openflux" {
                 openFluxServerID = item.id
                 section["profileID"] = item.id.uuidString
@@ -1270,6 +1357,7 @@ struct FetchError: Error {
                 cookieServerIDs.append(item.id)
             }
             adapters.append(["type": type, "config": section])
+            hosts["BALANCE-A\(adapters.count)"] = host
         }
 
         if balanceOutbounds.isEmpty && adapters.isEmpty { return nil }
@@ -1418,7 +1506,7 @@ struct FetchError: Error {
         guard let data = try? JSONSerialization.data(withJSONObject: base),
               let json = String(data: data, encoding: .utf8)
         else { return nil }
-        return (json, adapters, cookieServerIDs, openFluxServerID)
+        return (json, adapters, cookieServerIDs, openFluxServerID, hosts)
     }
 
     /// Сброс результатов пинга: id серверов после обновления подписки могут смениться
@@ -1442,6 +1530,8 @@ struct FetchError: Error {
 
     /// Устанавливает выбранный сервер и сохраняет его id в UserDefaults
     private func setSelected(_ id: UUID?) {
+        if id == Self.autoServerID, (isConnected || isTransitioning || starting),
+           !checkAutoComposition(autoCandidates) { return }
         selectedID = id
         if isConnected || isTransitioning {
             // Выбор расходится с реально работающим конфигом: при живом
@@ -1870,6 +1960,7 @@ struct FetchError: Error {
     func reconnect() {
         if starting { return }
         if isConnected || vpnStatus == .reasserting {
+            if isAutoSelected, !checkAutoComposition(autoCandidates) { return }
             restartAfterStop = true
             stopTunnel()
         } else {
@@ -1896,6 +1987,8 @@ struct FetchError: Error {
     }
 
     func start() {
+        let candidates = isAutoSelected ? autoCandidates : []
+        if isAutoSelected, !checkAutoComposition(candidates) { return }
         startGeneration += 1
         let gen = startGeneration
         // Этот старт собирает конфиг из актуального json выбранного сервера:
@@ -1925,16 +2018,9 @@ struct FetchError: Error {
         let wrapperType: String?
         let openFluxServerID: UUID?
         var wrapperNeedsGeoData = false
+        var autoHosts: [String: [String: String]] = [:]
         if isAutoSelected {
-            // Активная подписка только из s3: авто честно отказывается, а не
-            // собирает пустой конфиг (s3 не участвует в автовыборе — платные
-            // S3-запросы при каждой проверке балансира)
-            if !activeServers.isEmpty,
-               activeServers.allSatisfy({ ShareLinkParser.isFedarishaConfig($0.configJSON) }) {
-                errorText = "«Авто» недоступен: в подписке только S3-серверы (Experimental). Выберите сервер вручную"
-                return
-            }
-            guard let auto = buildAutoConfig() else {
+            guard let auto = buildAutoConfig(candidates) else {
                 errorText = "Не удалось собрать авто-конфиг"
                 return
             }
@@ -1942,6 +2028,7 @@ struct FetchError: Error {
             wrapperType = nil
             openFluxServerID = auto.openFluxServerID
             pendingCookieServerIDs = auto.cookieServerIDs
+            autoHosts = auto.hosts
             if auto.adapters.isEmpty {
                 // авто без обёрток — обычная строка Xray-конфига
                 config = auto.xray
@@ -2040,6 +2127,7 @@ struct FetchError: Error {
             "geoAutoUpdate": routingDNS.geoAutoUpdate,
             "geoUpdateIntervalDays": routingDNS.geoUpdateIntervalDays,
             "wrapperNeedsGeoData": wrapperNeedsGeoData,
+            "autoHosts": autoHosts,
         ]
         mgr.protocolConfiguration = proto
         mgr.localizedDescription = "Kagi"
@@ -2618,6 +2706,7 @@ struct HomeView: View {
     @EnvironmentObject private var theme: ThemeSettings
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var traffic = TrafficStatsModel()
+    @State private var autoTargetTag: String?
     @State private var sessionEvents: [TunnelSessionEvent] = []
 
     private var ringColor: Color {
@@ -2659,6 +2748,16 @@ struct HomeView: View {
             .onAppear { syncTraffic() }
             .onDisappear { traffic.stop() }
             .onChange(of: vm.vpnStatus) { _, _ in syncTraffic() }
+            .task(id: vm.isShowingActiveAuto && scenePhase == .active) {
+                autoTargetTag = nil
+                guard vm.isShowingActiveAuto, scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    let target: [String: String]? = await DiagHTTP.get("/auto-target", timeout: 1)
+                    guard !Task.isCancelled else { return }
+                    autoTargetTag = target?["tag"]
+                    try? await Task.sleep(for: .seconds(4))
+                }
+            }
             .task(id: scenePhase == .active ? vm.vpnStatus : nil) {
                 guard scenePhase == .active else { return }
                 while !Task.isCancelled {
@@ -2809,7 +2908,7 @@ struct HomeView: View {
             MetricCard(title: "Сервер", icon: "server.rack") {
                 if vm.isAutoSelected, let auto = vm.autoServer {
                     HStack(spacing: 6) {
-                        Text("🚀")
+                        Text(vm.activeAutoFlag(for: autoTargetTag) ?? "🚀")
                         Text(auto.name)
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
@@ -2819,10 +2918,17 @@ struct HomeView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else if let server = vm.selectedServer {
+                    let flag = ShareLinkParser.countryFlag(in: server.name)
+                    let name = flag.flatMap { flag in
+                        server.name.range(of: flag).map {
+                            server.name.replacingCharacters(in: $0, with: "").trimmingCharacters(in: .whitespaces)
+                        }
+                    } ?? server.name
                     HStack(spacing: 6) {
+                        if let flag { Text(flag) }
                         ProtocolBadge(name: server.protocolName)
                         if server.protocolName == "s3" { ExperimentalBadge() }
-                        Text(server.name)
+                        Text(name)
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
                     }
@@ -3143,33 +3249,62 @@ private struct AutoCompositionView: View {
         let included = candidates.filter { $0.exclusion == nil }
         let excluded = candidates.filter { $0.exclusion != nil }
         List {
+            if vm.hasPendingAutoComposition(included) {
+                Section {
+                    Button("Применить сейчас") { vm.reconnect() }
+                        .disabled(included.isEmpty || !vm.canApplyAutoComposition)
+                } footer: {
+                    Text(included.isEmpty
+                         ? "Включите хотя бы один сервер, чтобы подключиться в «Авто»."
+                         : "Кнопка переподключит VPN с новым составом.")
+                }
+            }
             Section {
                 if included.isEmpty {
-                    Text("В этой подписке нет серверов для автовыбора")
+                    Text("Нет включённых серверов")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(included) { candidate in
-                    Text(candidate.server.name)
+                    row(candidate)
                 }
             } header: {
                 Text("Участвуют · \(included.count)")
             } footer: {
-                Text("Состав при следующем подключении")
+                Text("Изменения вступят в силу при следующем подключении.")
             }
             if !excluded.isEmpty {
                 Section("Исключены · \(excluded.count)") {
                     ForEach(excluded) { candidate in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(candidate.server.name)
-                            Text(candidate.exclusion ?? "")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                        row(candidate)
                     }
                 }
             }
         }
         .navigationTitle("Состав «Авто»")
+    }
+
+    @ViewBuilder private func row(_ candidate: VM.AutoCandidate) -> some View {
+        if candidate.canChangeParticipation {
+            Toggle(isOn: Binding(
+                get: { candidate.exclusion == nil },
+                set: { vm.setAutoParticipation(candidate, enabled: $0) }
+            )) {
+                title(candidate)
+            }
+        } else {
+            title(candidate)
+        }
+    }
+
+    private func title(_ candidate: VM.AutoCandidate) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(candidate.server.name)
+            if let reason = candidate.exclusion {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 

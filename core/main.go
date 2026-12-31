@@ -37,6 +37,7 @@ var (
 	instance         *core.Instance
 	tunInboundTag    string   // тег инбаунда TUN текущего инстанса (для trafficTotals)
 	xrayOutboundTags []string // теги outbound'ов конфига (сумма outbound-счётчиков)
+	autoFallbackTag  string
 )
 
 // setTunFd передаёт Xray файловый дескриптор utun-интерфейса.
@@ -542,10 +543,12 @@ func startXrayInternal(cfg string) error {
 	}
 	tunTag := ""
 	var obTags []string
+	var fallbackTag string
 	var fedarishaCfg map[string]any
 	if parsed := map[string]any{}; json.Unmarshal([]byte(cfg), &parsed) == nil && parsed != nil {
 		tunTag = findTunInboundTag(parsed)
 		obTags = xrayOutboundTagsOf(parsed)
+		fallbackTag = autoBalancerFallback(parsed)
 		if hasFedarishaOutbound(parsed) && !containsString(obTags, "fedarisha") {
 			// fedarisha-профиль: outbound считает свой трафик сам с
 			// фиксированным тегом "fedarisha" (proxy/fedarisha/outbound.go
@@ -588,6 +591,7 @@ func startXrayInternal(cfg string) error {
 	instance = server
 	tunInboundTag = tunTag
 	xrayOutboundTags = obTags
+	autoFallbackTag = fallbackTag
 	go trafficStatsDiagLoop(server)
 	// s3-probe: активная диагностика S3-endpoint'а fedarisha из процесса
 	// расширения (не блокирует старт, завершается по таймаутам шагов).
@@ -689,6 +693,7 @@ func stopXray() {
 	}
 	tunInboundTag = ""
 	xrayOutboundTags = nil
+	autoFallbackTag = ""
 }
 
 // xrayRunning возвращает 1, если экземпляр запущен.

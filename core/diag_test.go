@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	xraynet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/routing"
+	routingSession "github.com/xtls/xray-core/features/routing/session"
 )
 
 // TestStartDiagServerImpl: сервер на свободном порту (port 0), GET /log с
@@ -124,6 +130,81 @@ func TestStartDiagServerImpl(t *testing.T) {
 	if port2 != port {
 		t.Fatalf("second call port = %d, want %d", port2, port)
 	}
+}
+
+func TestDiagAutoTargetEndpoint(t *testing.T) {
+	stopDiagServerImpl()
+	stopXray()
+	port, err := startDiagServerImpl(0, "auto-token", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopDiagServerImpl()
+	defer stopXray()
+	url := "http://127.0.0.1:" + strconv.Itoa(port) + "/auto-target"
+	getTarget := func(token string, wantCode int, wantTag string) {
+		t.Helper()
+		resp, err := http.Get(url + "?token=" + token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != wantCode {
+			t.Fatalf("status = %d, want %d", resp.StatusCode, wantCode)
+		}
+		if wantCode == http.StatusOK {
+			var body map[string]string
+			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body["tag"] != wantTag {
+				t.Fatalf("target = %q, want %q (decode: %v)", body["tag"], wantTag, err)
+			}
+		}
+	}
+	getTarget("wrong", http.StatusForbidden, "")
+	getTarget("auto-token", http.StatusOK, "")
+
+	const config = `{
+		"outbounds": [{"tag":"BALANCE-1","protocol":"freedom"},{"tag":"BALANCE-A1","protocol":"freedom"}],
+		"observatory": {},
+		"routing": {
+			"rules": [{"type":"field","network":"tcp,udp","balancerTag":"balance"}],
+			"balancers": [{"tag":"balance","selector":["BALANCE"],"strategy":{"type":"leastPing"},"fallbackTag":"BALANCE-A1"}]
+		}
+	}`
+	if err := startXrayInternal(config); err != nil {
+		t.Fatal(err)
+	}
+	getTarget("auto-token", http.StatusOK, "")
+	router := instance.GetFeature(routing.RouterType()).(routing.Router)
+	overrides := router.(routing.BalancerOverrider)
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+		Target: xraynet.TCPDestination(xraynet.DomainAddress("example.test"), 443),
+	}})
+	pick := func(wantTag string) {
+		t.Helper()
+		result, err := router.PickRoute(routingSession.AsRoutingContext(ctx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := result.GetOutboundTag(); got != wantTag {
+			t.Fatalf("routed to %q, want %q", got, wantTag)
+		}
+	}
+	pick("BALANCE-A1")
+	getTarget("auto-token", http.StatusOK, "BALANCE-A1")
+	if err := overrides.SetOverrideTarget("balance", "BALANCE-1"); err != nil {
+		t.Fatal(err)
+	}
+	getTarget("auto-token", http.StatusOK, "BALANCE-A1")
+	pick("BALANCE-1")
+	getTarget("auto-token", http.StatusOK, "BALANCE-1")
+	if err := overrides.SetOverrideTarget("balance", ""); err != nil {
+		t.Fatal(err)
+	}
+	getTarget("auto-token", http.StatusOK, "BALANCE-1")
+	pick("BALANCE-A1")
+	getTarget("auto-token", http.StatusOK, "BALANCE-A1")
+	stopXray()
+	getTarget("auto-token", http.StatusOK, "")
 }
 
 // TestDiagTrafficEndpoint: GET /traffic?token=... — та же семантика, что

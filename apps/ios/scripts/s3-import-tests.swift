@@ -94,6 +94,11 @@ struct S3ImportTests {
     }
 
     static func main() {
+        expectEqual(ShareLinkParser.countryFlag(in: "Берлин 🇩🇪 · 🇳🇱"), "🇩🇪",
+                    "из названия берётся первый флаг страны")
+        expect(ShareLinkParser.countryFlag(in: "🏳️‍🌈 Узел 🇩") == nil,
+               "одиночная буква и составной эмодзи не считаются флагами страны")
+
         // Валидный конфиг принимается (обе сигнатуры: словарь и строка)
         expect(ShareLinkParser.validateFedarishaConfig(validFedConfig) == nil,
                "валидный fedarisha JSON проходит валидацию (словарь)")

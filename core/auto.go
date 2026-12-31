@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/xtls/xray-core/features/routing"
 )
 
 // autoAdapterSpec — элемент "adapters" payload авто-туннеля: тип адаптера
@@ -29,6 +31,56 @@ type autoTunnelPayload struct {
 	AutoTunnel bool              `json:"autoTunnel"`
 	Adapters   []autoAdapterSpec `json:"adapters"`
 	Xray       json.RawMessage   `json:"xray"`
+}
+
+func autoBalancerFallback(cfg map[string]any) string {
+	router, _ := cfg["routing"].(map[string]any)
+	balancers, _ := router["balancers"].([]any)
+	for _, raw := range balancers {
+		balancer, _ := raw.(map[string]any)
+		strategy, _ := balancer["strategy"].(map[string]any)
+		if balancer["tag"] == "balance" && strategy["type"] == "leastPing" {
+			tag, _ := balancer["fallbackTag"].(string)
+			return tag
+		}
+	}
+	return ""
+}
+
+func activeAutoTarget() string {
+	mu.Lock()
+	defer mu.Unlock()
+	if instance == nil || autoFallbackTag == "" {
+		return ""
+	}
+	router := instance.GetFeature(routing.RouterType())
+	if current, ok := router.(routing.BalancerCurrentTarget); ok {
+		tag, err := current.GetCurrentTarget("balance")
+		if err == nil && tag != "" && containsString(xrayOutboundTags, tag) {
+			return tag
+		}
+		return ""
+	}
+	var tag string
+	if tag == "" {
+		if overrides, ok := router.(routing.BalancerOverrider); ok {
+			tag, _ = overrides.GetOverrideTarget("balance")
+		}
+	}
+	if tag == "" {
+		if selector, ok := router.(routing.BalancerPrincipleTarget); ok {
+			if tags, err := selector.GetPrincipleTarget("balance"); err == nil && len(tags) == 1 {
+				tag = tags[0]
+			}
+		}
+	}
+	if tag == "" {
+		tag = autoFallbackTag
+	}
+	if containsString(xrayOutboundTags, tag) {
+		return tag
+	}
+	return ""
 }
 
 // assembleAutoConfig стартует адаптеры payload (naive/mieru/awg/openflux, по

@@ -90,6 +90,11 @@ func diagServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var path string
 	switch r.URL.Path {
+	case "/auto-target":
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]string{"tag": activeAutoTarget()})
+		return
 	case "/session-events":
 		if logPath == "" {
 			w.WriteHeader(http.StatusNotFound)

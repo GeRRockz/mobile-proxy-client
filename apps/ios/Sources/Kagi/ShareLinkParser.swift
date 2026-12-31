@@ -134,6 +134,13 @@ struct SavedServer: Codable, Identifiable {
 
 enum ShareLinkParser {
 
+    static func countryFlag(in name: String) -> String? {
+        name.first { character in
+            let scalars = character.unicodeScalars
+            return scalars.count == 2 && scalars.allSatisfy { (0x1F1E6...0x1F1FF).contains($0.value) }
+        }.map(String.init)
+    }
+
     /// proxyOutbound + tag "proxy" (для outbounds-массива готового конфига).
     static func proxyOutboundWithTag(_ outbound: [String: Any]) -> [String: Any] {
         var copy = outbound
