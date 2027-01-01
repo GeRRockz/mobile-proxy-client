@@ -24,9 +24,7 @@
 | `apps/ios/scripts/` | `patch-ipa.sh`, Linux-тест Swift-парсера |
 | `patches/` | Патч xtool |
 | `testfixtures/` | Тестовые фикстуры (конфиги, ссылки, подписки) |
-| `PLAN.md` | План проекта |
 | `SETUP.md` | Воспроизведение окружения сборки |
-| `TODO.md` | Статус работ |
 
 ## Сборка
 
@@ -42,17 +40,7 @@
 - `make test-go` — `go test ./...` в `core/` (~2 мин): unit-тесты Go-ядра.
 - `make test-swift` — `apps/ios/scripts/test-s3-import.sh` (~2 с): 95 проверок Swift-парсера подписок через swiftc.
 
-## Навигация по коду для агентов (RepoMap)
-
-[RepoMap](https://www.npmjs.com/package/@sylphx/repomap) — карта кода вместо чтения файлов целиком. Установка: `npm i -g @sylphx/repomap` (или разово `npx -y @sylphx/repomap`).
-
-- `make map` — карта репозитория (`TOKENS=1200`, переопределяется).
-- `make context QUERY="..."` — контекст под задачу.
-- `make impact` / `make impact-tests` — что затронула правка / какие тесты.
-- `make agent-score` — оценка качества карты.
-
-Локальная конфигурация: MCP-сервер `.kimi-code/mcp.json` (deferred, read-only) и проектный скилл `.agents/skills/repomap/SKILL.md`. `.repomapignore` исключает рабочие журналы (`PLAN.md`, `TODO.md` и др.) и `third_party/`.
 
 ## Лицензия
 
-Открытая сборка: MIT/MPL/GPL-зависимости с нотисами (`core/go.mod`, `core/go.sum`).
+Собственный исходный код Kagi: [GNU GPL v3.0-only](LICENSE). Сторонние компоненты сохраняют исходные лицензии; перечень зависимостей, ссылки и тексты лицензий приведены в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
