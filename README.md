@@ -1,46 +1,41 @@
-# VPN Client (iOS + Android)
+# Kagi — Mobile Proxy Client
 
-Мультиплатформенный VPN-клиент с мультипротокольными ядрами: общий Go-код (`core/`), iOS-клиент на SwiftUI, Android-клиент на Kotlin. iOS-IPA собирается на Linux через [xtool](https://github.com/xtool-org/xtool), подпись на устройстве через GBox (см. `SETUP.md`).
+[Русская версия](README.ru.md)
 
-## Стек
+Kagi is a native mobile client for proxy and VPN-compatible networking protocols. It brings a shared Go networking core to iOS and Android through platform-specific user interfaces and system tunnel APIs. The project is under active development; the Android port is still being stabilized.
 
-- **SwiftUI** — UI приложения (`apps/ios/Sources/Kagi/`)
-- **Network Extension (PacketTunnel)** — системный VPN-туннель iOS
-- **Kotlin** — Android-клиент (`apps/android/`): Gradle-модули `app`, `storage`, `vpn`, `corebridge`, `ui`
-- **Xray-core** — ядро, обёрнутое в Go-библиотеку (`core/`): iOS — XCFramework (c-archive), Android — JNI-мост (`apps/android/corebridge`)
-- **xtool** — кросс-сборка IPA на Linux, патч `-all_load` для app extensions (`patches/`)
+## Architecture
 
-## Структура
+- **Shared core:** Go code in `core/`, integrating Xray-core and protocol adapters, with automated tests.
+- **iOS:** SwiftUI application and Network Extension packet tunnel in `apps/ios/`.
+- **Android:** Kotlin application, storage, VPN service, JNI bridge and UI modules in `apps/android/`.
+- **Build tooling:** reproducible core builds, Linux-based iOS build workflow via [xtool](https://github.com/xtool-org/xtool), and Android Gradle builds.
+- **Testing:** Go unit and integration test coverage, plus Swift subscription-parser tests.
 
-| Путь | Назначение |
-|------|------------|
-| `core/` | Go-обёртка над Xray-core, корень Go-модуля, unit-тесты `*_test.go` |
-| `apps/ios/Sources/Kagi` | SwiftUI UI: главная, серверы, настройки |
-| `apps/ios/Sources/PacketTunnel` | PacketTunnel — системный VPN-туннель |
-| `apps/ios/Sources/GeoDataShared` | Общие geo-данные (UI + туннель) |
-| `apps/android/corebridge` | JNI-мост Android к тому же Go-ядру `core/` |
-| `apps/android/` | Модули `app`, `storage` (парсеры ссылок, БД), `vpn` (VPN-сервис), `ui` |
-| `core/scripts/` | Кросс-сборка ядра: `build-ios.sh`, `build-android.sh` |
-| `apps/ios/scripts/` | `patch-ipa.sh`, Linux-тест Swift-парсера |
-| `patches/` | Патч xtool |
-| `testfixtures/` | Тестовые фикстуры (конфиги, ссылки, подписки) |
-| `SETUP.md` | Воспроизведение окружения сборки |
+## Build and test
 
-## Сборка
+See [SETUP.md](SETUP.md) for the existing toolchain and build instructions. The iOS build requires a suitable Darwin SDK and device-signing workflow. Android requires the JDK and Android SDK.
 
-См. `SETUP.md` — шаги по установке xtool, сборке ядра и сборке IPA. Кратко:
+```sh
+make test-go
+make test-swift
+make build-core-ios
+make build-ios
+```
 
-- iOS-ядро: `make build-core-ios` → XCFramework в `build/ios/`.
-- Полный IPA: `make build-ios` (ядро + копирование XCFramework + `xtool dev build --ipa` + `patch-ipa.sh`; требует xtool и Darwin SDK; `patch-ipa.sh` заменяет исходный `xtool/Kagi.ipa` на `Kagi-<дата>.ipa`).
-- Android: `cd apps/android && ./gradlew assembleDebug` (нужны JDK и Android SDK).
+Android debug build:
 
-## Тесты
+```sh
+cd apps/android
+./gradlew assembleDebug
+```
 
-- `make test` — полный прогон: Go-тесты ядра + Swift-тест парсера (~2 мин).
-- `make test-go` — `go test ./...` в `core/` (~2 мин): unit-тесты Go-ядра.
-- `make test-swift` — `apps/ios/scripts/test-s3-import.sh` (~2 с): 95 проверок Swift-парсера подписок через swiftc.
+Manual integration tests that require real services must receive their configuration from local environment variables; do not commit service credentials or subscription links.
 
+## Contributions
 
-## Лицензия
+Issues and pull requests are welcome. Please keep changes focused, include tests where practical, and use synthetic credentials and example endpoints in fixtures. See [PUBLICATION.md](PUBLICATION.md) for the source and publication security boundary.
 
-Собственный исходный код Kagi: [GNU GPL v3.0-only](LICENSE). Сторонние компоненты сохраняют исходные лицензии; перечень зависимостей, ссылки и тексты лицензий приведены в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## License
+
+Kagi's original source code is licensed under [GNU GPL v3.0-only](LICENSE). Third-party components retain their original licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream links, versions and license texts.
